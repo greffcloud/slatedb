@@ -150,12 +150,6 @@ pub(crate) struct TransactionState {
     /// domain; as `read_keys`, for tests of the manager alone.
     /// Only used in Serializable Snapshot Isolation mode to detect range-based conflicts.
     read_ranges: Vec<BytesRange>,
-    /// Whether the transaction reads at `started_seq`, so that compaction must retain the
-    /// versions visible there (see [`TransactionManager::min_active_seq`]). False for a
-    /// transaction begun at an explicit sequence number
-    /// ([`TransactionManager::new_transaction_at_seq`]), which cannot read: it only pins the
-    /// conflict window.
-    retain_for_compaction: bool,
 }
 
 impl TransactionState {
@@ -325,6 +319,10 @@ struct TransactionManagerInner {
     /// number above it is in `recent_committed_txns` and `window_writes`, so a transaction
     /// that started at or after it can be checked; one that started before it conflicts.
     window_floor_seq: u64,
+    /// The started sequence numbers that flushes and compaction retain what they see of, by
+    /// transaction id: a transaction's, from its start until it ends, or until the last
+    /// iterator of its scans drops if one outlives it (see `RetentionPin`).
+    retained: HashMap<Uuid, u64>,
     /// The oracle for tracking the last committed sequence number.
     oracle: Arc<DbOracle>,
 }
@@ -350,6 +348,7 @@ impl TransactionManager {
                 window_sorted: true,
                 conflict_window_commits,
                 window_floor_seq: 0,
+                retained: HashMap::new(),
                 oracle,
             })),
             db_rand,
@@ -404,7 +403,6 @@ impl TransactionManager {
                 write_recompute: HashSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
-                retain_for_compaction: false,
             },
         );
         Ok(txn_id)
@@ -429,9 +427,9 @@ impl TransactionManager {
                 write_recompute: HashSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
-                retain_for_compaction: true,
             },
         );
+        inner.retained.insert(txn_id, seq);
         (txn_id, seq)
     }
 
@@ -446,26 +444,45 @@ impl TransactionManager {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         };
 
         {
             let mut inner = self.inner.write();
             inner.active_txns.insert(txn_id, txn_state);
+            inner.retained.insert(txn_id, seq);
         }
 
         txn_id
     }
 
+    /// [`Self::drop_txn_with`], ending the transaction's retention too.
+    #[cfg(test)]
+    pub(crate) fn drop_txn(&self, txn_id: &Uuid) {
+        self.drop_txn_with(txn_id, true);
+    }
+
     /// Remove a transaction state when it's dropped. If the txn has not been committed,
     /// it should be considered as rolled back, no side effect should be produced.
-    /// Please note that a committed txn can also run into drop_txn() on `drop()`, this
+    /// Please note that a committed txn can also run into drop_txn_with() on `drop()`, this
     /// method does nothing on such case.
     /// Here's a chance to recycle the recent committed txns.
-    pub(crate) fn drop_txn(&self, txn_id: &Uuid) {
+    ///
+    /// It also ends the retention of the transaction's sequence number if
+    /// `release_retention`; otherwise an iterator of one of its scans still holds it, and the
+    /// last such iterator ends it ([`Self::release_retention`]).
+    pub(crate) fn drop_txn_with(&self, txn_id: &Uuid, release_retention: bool) {
         let mut inner = self.inner.write();
         inner.active_txns.remove(txn_id);
+        if release_retention {
+            inner.retained.remove(txn_id);
+        }
         inner.recycle_recent_committed_txns();
+    }
+
+    /// Ends the retention of the sequence number of the transaction `txn_id`, after the
+    /// transaction and every iterator of its scans dropped. Does nothing if it ended already.
+    pub(crate) fn release_retention(&self, txn_id: &Uuid) {
+        self.inner.write().retained.remove(txn_id);
     }
 
     /// Track write keys for a transaction, with every conflict domain. See
@@ -611,9 +628,24 @@ impl TransactionManager {
         inner.has_masked_read_write_conflict(&read_keys, &read_ranges, txn_state.started_seq)
     }
 
+    /// [`Self::track_recent_committed_txn_with`], ending the transaction's retention too.
+    #[cfg(test)]
+    pub(crate) fn track_recent_committed_txn(&self, txn_id: &Uuid, committed_seq: u64) {
+        self.track_recent_committed_txn_with(txn_id, committed_seq, true);
+    }
+
     /// Record a recent committed transaction for conflict detection.
     /// This method should be called after confirming no conflicts exist.
-    pub(crate) fn track_recent_committed_txn(&self, txn_id: &Uuid, committed_seq: u64) {
+    ///
+    /// It also ends the retention of the transaction's sequence number if
+    /// `release_retention`; otherwise an iterator of one of its scans still holds it (see
+    /// [`Self::drop_txn_with`]).
+    pub(crate) fn track_recent_committed_txn_with(
+        &self,
+        txn_id: &Uuid,
+        committed_seq: u64,
+        release_retention: bool,
+    ) {
         // remove the transaction from active_txns, and add it to recent_committed_txns
         let mut inner = self.inner.write();
 
@@ -621,6 +653,9 @@ impl TransactionManager {
         if let Some(mut txn_state) = inner.active_txns.remove(txn_id) {
             txn_state.mark_as_committed(committed_seq);
             inner.track_recent_committed_state(txn_state);
+        }
+        if release_retention {
+            inner.retained.remove(txn_id);
         }
 
         // update the last_committed_seq, so the writes will be visible to the readers.
@@ -650,17 +685,16 @@ impl TransactionManager {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         });
 
         // update the last_committed_seq, so the writes will be visible to the readers.
         inner.oracle.advance_committed_seq(committed_seq);
     }
 
-    /// The min started_seq of all active transactions. This value
-    /// is useful to inform the compactor about the min seq of data still needed to be
-    /// retained for active transactions, so that the compactor can avoid deleting the
-    /// data that is still needed.
+    /// The min started_seq of all active transactions, and of the ended ones that an iterator
+    /// of their scans still reads in. This value is useful to inform the compactor about the
+    /// min seq of data still needed to be retained for active transactions, so that the
+    /// compactor can avoid deleting the data that is still needed.
     ///
     /// The manifest writer samples this value for `recent_snapshot_min_seq`
     /// before each manifest write.
@@ -669,12 +703,7 @@ impl TransactionManager {
     /// read, so compaction need not retain the versions visible at their start.
     pub(crate) fn min_active_seq(&self) -> Option<u64> {
         let inner = self.inner.read();
-        inner
-            .active_txns
-            .values()
-            .filter(|state| state.retain_for_compaction)
-            .map(|state| state.started_seq)
-            .min()
+        inner.retained.values().copied().min()
     }
 }
 
@@ -1154,7 +1183,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key3", "key4"],
         current_started_seq: 100,
@@ -1170,7 +1198,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key1"],
         current_started_seq: 100,
@@ -1187,7 +1214,6 @@ mod tests {
                 write_recompute: HashSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
-                retain_for_compaction: true,
             },
             TransactionState {
                 started_seq: 80,
@@ -1197,7 +1223,6 @@ mod tests {
                 write_recompute: HashSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
-                retain_for_compaction: true,
             },
         ],
         current_write_keys: vec!["key1", "key2"],
@@ -1214,7 +1239,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key1"],
         current_started_seq: 100,
@@ -1230,7 +1254,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key1"],
         current_started_seq: 100,
@@ -1249,7 +1272,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key3", "key4", "key5"],
         current_started_seq: 100,
@@ -1265,7 +1287,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }],
         current_write_keys: vec!["key1"],
         current_started_seq: u64::MAX - 1,
@@ -1370,7 +1391,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }),
         expected_recent_committed_txns_len: 1,
         expected_active_txns_len: 1, // Only the other transaction remains
@@ -1407,7 +1427,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }),
         expected_recent_committed_txns_len: 1,
         expected_active_txns_len: 1, // Now we have the active transaction remaining
@@ -1441,7 +1460,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }),
         expected_recent_committed_txns_len: 1,
         expected_active_txns_len: 1, // Only the other transaction remains
@@ -1612,7 +1630,6 @@ mod tests {
                 write_recompute: HashSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
-                retain_for_compaction: true,
             });
             inner.rebuild_window_writes();
         }
@@ -2811,7 +2828,6 @@ mod tests {
             write_recompute: HashSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
-            retain_for_compaction: true,
         }
     }
 
