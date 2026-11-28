@@ -81,6 +81,7 @@ pub use types::KeyValue;
 pub use types::{RowEntry, ValueDeletable};
 pub use wal::slatedb::writer::stats as wal_buffer_stats;
 pub use wal_reader::{WalFile, WalFileIterator, WalReader};
+pub use write_observer::WriteObserver;
 
 pub mod admin;
 pub mod clock;
@@ -97,6 +98,7 @@ pub mod prefix_extractor;
 pub mod seq_tracker;
 pub mod size_tiered_compaction;
 pub mod wal;
+pub mod write_observer;
 
 mod batch;
 #[cfg(feature = "bench-internal")]

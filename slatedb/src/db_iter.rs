@@ -350,7 +350,7 @@ impl DbIterator {
     ///
     /// Returns [`Error`] if the iterator has been invalidated due to an underlying error.
     pub async fn next(&mut self) -> Result<Option<KeyValue>, crate::Error> {
-        let entry_opt = self.next_entry().await?;
+        let entry_opt = self.next_entry_internal().await?;
         match entry_opt {
             Some(entry) => {
                 if entry.value.is_tombstone() {
@@ -362,7 +362,19 @@ impl DbIterator {
         }
     }
 
-    pub(crate) async fn next_entry(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+    /// Returns the next resolved [`RowEntry`], skipping tombstones.
+    ///
+    /// Preserves [`ValueDeletable::Merge`] on unbased merge results and row metadata such as
+    /// expiration timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`](crate::Error) if the iterator is invalidated by an underlying error.
+    pub async fn next_entry(&mut self) -> Result<Option<RowEntry>, crate::Error> {
+        self.next_entry_internal().await.map_err(Into::into)
+    }
+
+    pub(crate) async fn next_entry_internal(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         let read_span = self.read_span.clone();
         self.next_entry_inner().instrument(read_span).await
     }

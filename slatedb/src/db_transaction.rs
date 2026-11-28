@@ -10,6 +10,7 @@ use crate::config::{MergeOptions, PutOptions, ReadOptions, ScanOptions, WriteOpt
 use crate::db::DbInner;
 use crate::db::WriteHandle;
 use crate::db_iter::{DbIterator, DbIteratorRangeTracker};
+use crate::db_snapshot::DbSnapshot;
 use crate::error::SlateDBError;
 use crate::iter::IterationOrder;
 use crate::reader::ScanContext;
@@ -452,6 +453,22 @@ impl DbTransaction {
         Ok(())
     }
 
+    /// Marks `range` as read for conflict detection without scanning it.
+    ///
+    /// Like [`Self::mark_read`], this tracks `range` regardless of isolation level. An empty range
+    /// marks nothing.
+    pub fn mark_read_range<T>(&self, range: T) -> Result<(), crate::Error>
+    where
+        T: ByteRangeBounds,
+    {
+        let start = range.start_bound().map(Bytes::copy_from_slice);
+        let end = range.end_bound().map(Bytes::copy_from_slice);
+        if let Some(range) = BytesRange::try_new(start, end) {
+            self.txn_manager.track_read_range(&self.txn_id, range);
+        }
+        Ok(())
+    }
+
     /// Mark written keys as untracked for conflict detection.
     ///
     /// Keys marked with this method are still written atomically with the rest of the
@@ -667,6 +684,18 @@ impl DbTransaction {
     /// by the transaction manager.
     pub fn id(&self) -> Uuid {
         self.txn_id
+    }
+
+    /// Creates a [`DbSnapshot`] reading committed state at [`Self::seqnum`].
+    ///
+    /// The snapshot does not include this transaction's uncommitted writes and stays valid after
+    /// this transaction commits or rolls back.
+    pub fn snapshot(&self) -> Result<Arc<DbSnapshot>, crate::Error> {
+        self.db_inner.check_closed()?;
+        Ok(DbSnapshot::new(
+            Arc::clone(&self.db_inner),
+            Some(self.started_seq),
+        ))
     }
 }
 

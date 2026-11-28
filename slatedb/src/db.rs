@@ -62,13 +62,16 @@ use crate::memtable_flusher::{FlushResult, FlushTarget, MemtableFlusher};
 use crate::merge_operator::{instrument_merge_operator, MergeOperatorType};
 use crate::oracle::{DbOracle, Oracle};
 use crate::prefix_extractor::PrefixExtractor;
+use crate::read_trace::ReadTrace;
 use crate::reader::{Reader, ScanContext};
 use crate::snapshot_manager::SnapshotManager;
+use crate::sst_reader::SstIndex;
 use crate::tablestore::TableStore;
 use crate::transaction_manager::TransactionManager;
 use crate::types::KeyValue;
 use crate::utils::{format_bytes_si, SafeSender, WatchableOnceCellReader};
 use crate::wal_replay::{WalReplayIterator, WalReplayOptions};
+use crate::write_observer::{feed_tables_to_write_observer, WriteObserver};
 use crate::{DbCacheManagerOps, DbMetadataOps, DbReadOps, DbWriteOps};
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::MetricsRecorderHelper;
@@ -447,7 +450,11 @@ impl DbInner {
         }
     }
 
-    async fn replay_wal(&self, wal_iterator: Box<dyn WalIterator>) -> Result<(), SlateDBError> {
+    async fn replay_wal(
+        &self,
+        wal_iterator: Box<dyn WalIterator>,
+        mut write_observer: Option<&mut dyn WriteObserver>,
+    ) -> Result<(), SlateDBError> {
         let mut current_memtable_wal_id = self
             .state
             .read()
@@ -469,6 +476,9 @@ impl DbInner {
         };
 
         let db_state = self.state.read().state().core().clone();
+        if let Some(observer) = write_observer.as_deref_mut() {
+            observer.open(db_state.last_l0_seq);
+        }
         let mut replay_iter = WalReplayIterator::for_wal_iterator(
             wal_iterator,
             &db_state,
@@ -524,6 +534,17 @@ impl DbInner {
             self.maybe_freeze_memtable(current_memtable_wal_id);
             self.maybe_apply_backpressure().await?;
             let replayed_table_last_wal_id = replayed_table.last_wal_id;
+            if let Some(observer) = write_observer.as_deref_mut() {
+                let prev_seq = self.oracle.last_committed_seq();
+                let last_written = feed_tables_to_write_observer(
+                    observer,
+                    std::iter::once(replayed_table.table.table().as_ref()),
+                    prev_seq,
+                );
+                if replayed_table.last_seq > last_written {
+                    observer.write(replayed_table.last_seq, &[]);
+                }
+            }
             self.replay_memtable(current_memtable_wal_id, replayed_table)?;
             current_memtable_wal_id = replayed_table_last_wal_id;
         }
@@ -2050,6 +2071,24 @@ impl Db {
     /// See [`DbMetadataOps::status`].
     pub fn status(&self) -> DbStatus {
         <Self as DbMetadataOps>::status(self)
+    }
+
+    /// Returns the newest committed sequence number without locking.
+    #[inline]
+    pub fn last_committed_seq(&self) -> u64 {
+        self.inner.oracle.last_committed_seq()
+    }
+
+    /// Reads the zero-copy block index of `handle` through this database's table store and block
+    /// cache.
+    pub async fn read_sst_index(&self, handle: &SsTableHandle) -> Result<SstIndex, crate::Error> {
+        self.inner.check_closed()?;
+        let index = self
+            .inner
+            .table_store
+            .read_index(handle, true, Some(Bytes::new()), &ReadTrace::none(), None)
+            .await?;
+        Ok(SstIndex::from_owned(index))
     }
 }
 
@@ -5947,7 +5986,7 @@ mod tests {
                 handle,
                 true,
                 Some(Bytes::new()),
-                &crate::read_trace::ReadTrace::new(None),
+                &ReadTrace::new(None),
                 None,
             )
             .await

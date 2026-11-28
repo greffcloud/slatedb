@@ -19,15 +19,18 @@ use {
         },
         mem_table::{ImmutableMemtable, KVTable, WritableKVTable},
         merge_operator::MergeOperatorType,
-        oracle::DbReaderOracle,
+        oracle::{DbReaderOracle, Oracle},
         prefix_extractor::PrefixExtractor,
+        read_trace::ReadTrace,
         reader::{DbStateReader, Reader, ScanContext},
+        sst_reader::SstIndex,
         tablestore::TableStore,
         types::KeyValue,
         utils::IdGenerator,
         wal::slatedb::store::WalTableStore,
         wal::WalReader as WalReaderTrait,
         wal_replay::{WalReplayIterator, WalReplayOptions},
+        write_observer::{feed_tables_to_write_observer, KeyRange, WriteObserver},
         Checkpoint, DbCacheManagerOps, DbIterator, DbMetadataOps, DbReadOps,
     },
     async_trait::async_trait,
@@ -38,7 +41,7 @@ use {
     parking_lot::RwLock,
     slatedb_common::{clock::SystemClock, DbRand},
     std::{
-        collections::{BTreeSet, VecDeque},
+        collections::{BTreeSet, HashSet, VecDeque},
         ops::Sub,
         sync::{Arc, LazyLock},
     },
@@ -113,6 +116,9 @@ pub struct DbReader {
     /// Sends messages to the manifest poller. `None` in [`DbReaderMode::Checkpoint`], which has
     /// no poller.
     poller: Option<async_channel::Sender<DbReaderMessage>>,
+    /// Holds the observer for [`DbReaderMode::Checkpoint`], where no poller task exists.
+    /// Dropped in [`DbReader::close`] or when the reader drops.
+    checkpoint_observer: parking_lot::Mutex<Option<Box<dyn WriteObserver>>>,
 }
 
 pub(crate) struct DbReaderInner {
@@ -469,6 +475,7 @@ impl DbReaderInner {
     async fn replace_and_reestablish_checkpoint(
         &self,
         stored_manifest: &mut StoredManifest,
+        write_observer: Option<&mut dyn WriteObserver>,
     ) -> Result<(), SlateDBError> {
         let current_checkpoint_id = self
             .state
@@ -487,7 +494,8 @@ impl DbReaderInner {
         let checkpoint = self
             .replace_checkpoint(stored_manifest, current_checkpoint_id, keep)
             .await?;
-        self.reestablish_checkpoint(checkpoint).await?;
+        self.reestablish_checkpoint(checkpoint, write_observer)
+            .await?;
         replacement.installed = true;
         Ok(())
     }
@@ -514,25 +522,81 @@ impl DbReaderInner {
         }
     }
 
-    async fn reestablish_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), SlateDBError> {
+    async fn reestablish_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        write_observer: Option<&mut dyn WriteObserver>,
+    ) -> Result<(), SlateDBError> {
         let new_state = self.rebuild_checkpoint_state(checkpoint).await?;
-        self.install_state(new_state);
+        self.install_state(new_state, write_observer);
         Ok(())
     }
 
-    fn install_state(&self, new_state: ReaderState) {
-        let durable_seq = new_state.last_remote_persisted_seq;
-        let versioned_manifest = VersionedManifest::from(&new_state);
+    fn install_state(
+        &self,
+        new_state: ReaderState,
+        write_observer: Option<&mut dyn WriteObserver>,
+    ) {
+        self.publish_state(new_state, true, write_observer);
+    }
+
+    fn publish_state(
+        &self,
+        new_state: ReaderState,
+        report_manifest: bool,
+        write_observer: Option<&mut dyn WriteObserver>,
+    ) {
+        let final_seq = new_state.seq();
+        let versioned_manifest = report_manifest.then(|| VersionedManifest::from(&new_state));
         let touched_segments = collect_touched_segments(&new_state);
-        self.oracle.advance_durable_seq(durable_seq);
+        if let Some(observer) = write_observer {
+            self.feed_write_observer(&new_state, observer);
+        }
+        self.oracle.advance_durable_seq(final_seq);
         let mut write_guard = self.state.write();
         *write_guard = Arc::new(new_state);
         drop(write_guard);
-        self.status_manager
-            .report_manifest_and_memtable_segments(versioned_manifest, touched_segments);
+        if let Some(versioned_manifest) = versioned_manifest {
+            self.status_manager
+                .report_manifest_and_memtable_segments(versioned_manifest, touched_segments);
+        } else {
+            self.status_manager
+                .report_memtable_segments(touched_segments);
+        }
     }
 
-    async fn maybe_replay_new_wals(&self) -> Result<(), SlateDBError> {
+    fn feed_write_observer(&self, new_state: &ReaderState, observer: &mut dyn WriteObserver) {
+        let prev_state = Arc::clone(&self.state.read());
+        let mut prev_seq = self.oracle.last_committed_seq();
+        let new_l0_seq = new_state.core().last_l0_seq;
+        if new_l0_seq > prev_seq {
+            match unreplayed_l0_ranges(prev_state.core(), new_state.core()) {
+                Some(owned) => {
+                    let ranges: Vec<KeyRange<'_>> =
+                        owned.iter().map(KeyRange::from_bytes_range).collect();
+                    observer.mark_changed(new_l0_seq, &ranges);
+                }
+                None => {
+                    observer.mark_changed(new_l0_seq, &[KeyRange::all()]);
+                }
+            }
+            prev_seq = new_l0_seq;
+        }
+        let last_written = feed_tables_to_write_observer(
+            observer,
+            new_state.imm_memtable.iter().map(|t| t.table()),
+            prev_seq,
+        );
+        let final_seq = new_state.seq();
+        if final_seq > last_written {
+            observer.write(final_seq, &[]);
+        }
+    }
+
+    async fn maybe_replay_new_wals(
+        &self,
+        write_observer: Option<&mut dyn WriteObserver>,
+    ) -> Result<(), SlateDBError> {
         if self.options.skip_wal_replay {
             return Ok(());
         }
@@ -550,19 +614,18 @@ impl DbReaderInner {
         .await?;
 
         if last_wal_id > current_state.last_wal_id {
-            self.oracle.advance_durable_seq(last_committed_seq);
-            let mut write_guard = self.state.write();
-            *write_guard = Arc::new(ReaderState {
-                manifest_id: current_state.manifest_id,
-                checkpoint: current_state.checkpoint.clone(),
-                manifest: current_state.manifest.clone(),
-                imm_memtable,
-                last_wal_id,
-                last_remote_persisted_seq: last_committed_seq,
-            });
-            drop(write_guard);
-            self.status_manager
-                .report_memtable_segments(collect_touched_segments(self.state.read().as_ref()));
+            self.publish_state(
+                ReaderState {
+                    manifest_id: current_state.manifest_id,
+                    checkpoint: current_state.checkpoint.clone(),
+                    manifest: current_state.manifest.clone(),
+                    imm_memtable,
+                    last_wal_id,
+                    last_remote_persisted_seq: last_committed_seq,
+                },
+                false,
+                write_observer,
+            );
         }
         Ok(())
     }
@@ -663,24 +726,29 @@ impl DbReaderInner {
         })
     }
 
-    async fn refresh_latest_manifest(&self) -> Result<(), SlateDBError> {
+    async fn refresh_latest_manifest(
+        &self,
+        write_observer: Option<&mut dyn WriteObserver>,
+    ) -> Result<(), SlateDBError> {
         let latest_manifest = self.manifest_store.read_latest_manifest().await?;
-        self.apply_latest_manifest(latest_manifest).await
+        self.apply_latest_manifest(latest_manifest, write_observer)
+            .await
     }
 
     async fn apply_latest_manifest(
         &self,
         latest_manifest: VersionedManifest,
+        write_observer: Option<&mut dyn WriteObserver>,
     ) -> Result<(), SlateDBError> {
         let manifest_id = latest_manifest.id;
         if manifest_id <= self.state.read().manifest_id {
-            return self.maybe_replay_new_wals().await;
+            return self.maybe_replay_new_wals(write_observer).await;
         }
 
         let new_state = self
             .rebuild_state(None, manifest_id, latest_manifest.manifest)
             .await?;
-        self.install_state(new_state);
+        self.install_state(new_state, write_observer);
         info!("refreshed reader to latest manifest [manifest_id={manifest_id}]");
         Ok(())
     }
@@ -688,6 +756,7 @@ impl DbReaderInner {
     async fn maybe_refresh_checkpoint(
         &self,
         stored_manifest: &mut StoredManifest,
+        write_observer: Option<&mut dyn WriteObserver>,
     ) -> Result<(), SlateDBError> {
         let checkpoint = self
             .state
@@ -719,7 +788,7 @@ impl DbReaderInner {
                     // The snapshots of the lost checkpoint's state fail their reads from now on.
                     self.snapshots.lapse(id);
                     return self
-                        .replace_and_reestablish_checkpoint(stored_manifest)
+                        .replace_and_reestablish_checkpoint(stored_manifest, write_observer)
                         .await;
                 }
                 Err(e) => return Err(e),
@@ -798,9 +867,11 @@ impl DbReaderInner {
     fn spawn_manifest_poller(
         self: &Arc<Self>,
         task_executor: &MessageHandlerExecutor,
+        write_observer: Option<Box<dyn WriteObserver>>,
     ) -> Result<async_channel::Sender<DbReaderMessage>, SlateDBError> {
         let poller = ManifestPoller {
             inner: Arc::clone(self),
+            write_observer,
         };
         // The sender carries on-demand refreshes (`DbReader::refresh`); the ticker drives the
         // periodic polls.
@@ -956,8 +1027,58 @@ impl DbReaderInner {
     }
 }
 
+fn unreplayed_l0_ranges(prev: &ManifestCore, new: &ManifestCore) -> Option<Vec<BytesRange>> {
+    if new.tree.last_compacted_l0_sst_view_id != prev.tree.last_compacted_l0_sst_view_id
+        || new.tree.compacted != prev.tree.compacted
+    {
+        return None;
+    }
+    for prev_seg in &prev.segments {
+        let new_seg = new.segments.iter().find(|s| s.prefix == prev_seg.prefix)?;
+        if new_seg.tree.last_compacted_l0_sst_view_id != prev_seg.tree.last_compacted_l0_sst_view_id
+            || new_seg.tree.compacted != prev_seg.tree.compacted
+        {
+            return None;
+        }
+    }
+    for new_seg in &new.segments {
+        if !prev.segments.iter().any(|s| s.prefix == new_seg.prefix)
+            && (!new_seg.tree.compacted.is_empty()
+                || new_seg.tree.last_compacted_l0_sst_view_id.is_some())
+        {
+            return None;
+        }
+    }
+
+    let prev_ids: HashSet<ulid::Ulid> = prev
+        .tree
+        .l0
+        .iter()
+        .chain(prev.segments.iter().flat_map(|s| s.tree.l0.iter()))
+        .map(|v| v.id)
+        .collect();
+
+    let mut ranges = Vec::new();
+    for view in new
+        .tree
+        .l0
+        .iter()
+        .chain(new.segments.iter().flat_map(|s| s.tree.l0.iter()))
+    {
+        if !prev_ids.contains(&view.id) {
+            let range = view.compacted_effective_range();
+            if !range.non_empty() {
+                return None;
+            }
+            ranges.push(range.clone());
+        }
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
 struct ManifestPoller {
     inner: Arc<DbReaderInner>,
+    write_observer: Option<Box<dyn WriteObserver>>,
 }
 
 #[async_trait]
@@ -1001,6 +1122,8 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
         _messages: BoxStream<'async_trait, DbReaderMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
+        // Drop the observer as soon as the poller stops so its Drop hook runs on close or error.
+        self.write_observer.take();
         if self.inner.mode != DbReaderMode::ManagedCheckpoint {
             return Ok(());
         }
@@ -1038,7 +1161,7 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
 
 impl ManifestPoller {
     /// One poll: what a tick of the poller does, and what [`DbReader::refresh`] asks for.
-    async fn poll(&self) -> Result<(), SlateDBError> {
+    async fn poll(&mut self) -> Result<(), SlateDBError> {
         match self.inner.mode {
             DbReaderMode::ManagedCheckpoint => {
                 let mut manifest = StoredManifest::load(
@@ -1056,18 +1179,29 @@ impl ManifestPoller {
                     .should_reestablish_checkpoint(&latest_manifest.core)
                 {
                     self.inner
-                        .replace_and_reestablish_checkpoint(&mut manifest)
+                        .replace_and_reestablish_checkpoint(
+                            &mut manifest,
+                            self.write_observer.as_deref_mut(),
+                        )
                         .await?;
                 } else {
-                    self.inner.maybe_replay_new_wals().await?;
+                    self.inner
+                        .maybe_replay_new_wals(self.write_observer.as_deref_mut())
+                        .await?;
                 }
 
-                self.inner.maybe_refresh_checkpoint(&mut manifest).await?;
+                self.inner
+                    .maybe_refresh_checkpoint(&mut manifest, self.write_observer.as_deref_mut())
+                    .await?;
                 self.inner
                     .maintain_retained_checkpoints(&mut manifest)
                     .await
             }
-            DbReaderMode::FollowLatest => self.inner.refresh_latest_manifest().await,
+            DbReaderMode::FollowLatest => {
+                self.inner
+                    .refresh_latest_manifest(self.write_observer.as_deref_mut())
+                    .await
+            }
             // No polling is needed for a pinned checkpoint, so we just return Ok(()).
             DbReaderMode::Checkpoint(_) => Ok(()),
         }
@@ -1182,6 +1316,7 @@ impl DbReader {
         system_clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
         recorder: slatedb_common::metrics::MetricsRecorderHelper,
+        mut write_observer: Option<Box<dyn WriteObserver>>,
     ) -> Result<Self, SlateDBError> {
         Self::validate_options(mode, &options)?;
 
@@ -1212,23 +1347,39 @@ impl DbReader {
             )
             .await?,
         );
+        if let Some(observer) = write_observer.as_deref_mut() {
+            let initial_state = Arc::clone(&inner.state.read());
+            let last_l0_seq = initial_state.core().last_l0_seq;
+            let initial_seq = initial_state.seq();
+            observer.open(last_l0_seq);
+            let last_written = feed_tables_to_write_observer(
+                observer,
+                initial_state.imm_memtable.iter().map(|t| t.table()),
+                last_l0_seq,
+            );
+            if initial_seq > last_written {
+                observer.write(initial_seq, &[]);
+            }
+        }
         let task_executor = MessageHandlerExecutor::new(
             Arc::new(inner.status_manager.clone()),
             system_clock.clone(),
         );
 
-        // Pinned checkpoints never advance. Managed checkpoints and unprotected readers both
-        // poll for newer database state according to `DbReaderOptions`.
-        let poller = if matches!(mode, DbReaderMode::Checkpoint(_)) {
-            None
+        let (poller, checkpoint_observer) = if matches!(mode, DbReaderMode::Checkpoint(_)) {
+            (None, parking_lot::Mutex::new(write_observer))
         } else {
-            Some(inner.spawn_manifest_poller(&task_executor)?)
+            (
+                Some(inner.spawn_manifest_poller(&task_executor, write_observer)?),
+                parking_lot::Mutex::new(None),
+            )
         };
 
         Ok(Self {
             inner,
             task_executor,
             poller,
+            checkpoint_observer,
         })
     }
 
@@ -1688,6 +1839,8 @@ impl DbReader {
             .await
             .map_err(Into::<crate::Error>::into)?;
 
+        self.checkpoint_observer.lock().take();
+
         if let Err(e) = self.inner.table_store.close_cache().await {
             warn!("failed to close block cache [error={:?}]", e);
         }
@@ -1768,6 +1921,24 @@ impl DbReader {
     /// See [`DbMetadataOps::status`].
     pub fn status(&self) -> DbStatus {
         <Self as DbMetadataOps>::status(self)
+    }
+
+    /// Returns the durable sequence number of the current reader state without locking.
+    #[inline]
+    pub fn last_committed_seq(&self) -> u64 {
+        self.inner.oracle.last_committed_seq()
+    }
+
+    /// Reads the zero-copy block index of `handle` through this reader's table store and block
+    /// cache.
+    pub async fn read_sst_index(&self, handle: &SsTableHandle) -> Result<SstIndex, crate::Error> {
+        self.inner.check_closed()?;
+        let index = self
+            .inner
+            .table_store
+            .read_index(handle, true, Some(Bytes::new()), &ReadTrace::none(), None)
+            .await?;
+        Ok(SstIndex::from_owned(index))
     }
 }
 
@@ -2011,6 +2182,7 @@ mod tests {
             test_provider.system_clock.clone(),
             test_provider.rand.clone(),
             slatedb_common::metrics::MetricsRecorderHelper::noop(),
+            None,
         )
         .await
         .unwrap();
@@ -2323,6 +2495,7 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            write_observer: None,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -2335,7 +2508,7 @@ mod tests {
         let refreshed_manifest_id = reader.manifest().id();
         reader
             .inner
-            .apply_latest_manifest(initial_manifest)
+            .apply_latest_manifest(initial_manifest, None)
             .await
             .unwrap();
         assert_eq!(reader.manifest().id(), refreshed_manifest_id);
@@ -2375,6 +2548,7 @@ mod tests {
             test_provider.system_clock.clone(),
             test_provider.rand.clone(),
             slatedb_common::metrics::MetricsRecorderHelper::noop(),
+            None,
         )
         .await
         .unwrap();
@@ -2397,6 +2571,7 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            write_observer: None,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -2596,7 +2771,7 @@ mod tests {
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest)
+            .maybe_refresh_checkpoint(&mut stored_manifest, None)
             .await
             .unwrap();
 
@@ -2612,7 +2787,7 @@ mod tests {
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest)
+            .maybe_refresh_checkpoint(&mut stored_manifest, None)
             .await
             .unwrap();
 
@@ -2692,7 +2867,7 @@ mod tests {
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest)
+            .maybe_refresh_checkpoint(&mut stored_manifest, None)
             .await
             .unwrap();
 
@@ -3445,6 +3620,7 @@ mod tests {
                 self.system_clock.clone(),
                 self.rand.clone(),
                 slatedb_common::metrics::MetricsRecorderHelper::noop(),
+                None,
             )
             .await
         }
@@ -4373,6 +4549,7 @@ mod tests {
         let inner = reader_inner_without_poller(&reader).await;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&inner),
+            write_observer: None,
         };
 
         counting.take();
@@ -4464,6 +4641,7 @@ mod tests {
         let inner = reader_inner_without_poller(&test_provider).await;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&inner),
+            write_observer: None,
         };
 
         let stale = inner.snapshot().await.unwrap();
@@ -4503,6 +4681,7 @@ mod tests {
         let inner = reader_inner_without_poller(&test_provider).await;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&inner),
+            write_observer: None,
         };
         let snapshot = inner.snapshot().await.unwrap();
         let kept_id = inner.state.read().checkpoint.as_ref().unwrap().id;
@@ -4557,6 +4736,7 @@ mod tests {
         let inner = reader_inner_without_poller(&test_provider).await;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&inner),
+            write_observer: None,
         };
         let held = inner.snapshot().await.unwrap();
         let checkpoint_id = inner.state.read().checkpoint.as_ref().unwrap().id;

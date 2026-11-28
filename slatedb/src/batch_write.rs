@@ -42,6 +42,7 @@ use crate::oracle::Oracle;
 use crate::types::RowEntry;
 use crate::utils::WatchableOnceCellReader;
 use crate::wal::{FlushResultFuture, WalWriter};
+use crate::write_observer::WriteObserver;
 use crate::{batch::WriteBatch, db::DbInner, db::WriteHandle, error::SlateDBError};
 use bytes::Bytes;
 use parking_lot::RwLockWriteGuard;
@@ -71,6 +72,8 @@ pub(crate) enum BatchWriterMessage {
         /// Sends the cursor after the writer processes this message.
         done: oneshot::Sender<Result<CheckpointCursor, SlateDBError>>,
     },
+    /// Transfer the [`WriteObserver`] from startup WAL replay to the batch writer task.
+    AttachWriteObserver(Box<dyn WriteObserver>),
 }
 
 pub(crate) struct WriteBatchRequest {
@@ -103,6 +106,7 @@ impl std::fmt::Debug for BatchWriterMessage {
                 .debug_struct("ForceFlush")
                 .field("freeze_memtable", freeze_memtable)
                 .finish(),
+            BatchWriterMessage::AttachWriteObserver(_) => f.write_str("AttachWriteObserver"),
         }
     }
 }
@@ -110,6 +114,7 @@ impl std::fmt::Debug for BatchWriterMessage {
 pub(crate) struct WriteBatchEventHandler {
     db_inner: Arc<DbInner>,
     wal_writer: Option<Box<dyn WalWriter>>,
+    write_observer: Option<Box<dyn WriteObserver>>,
 }
 
 impl WriteBatchEventHandler {
@@ -117,6 +122,7 @@ impl WriteBatchEventHandler {
         Self {
             db_inner,
             wal_writer,
+            write_observer: None,
         }
     }
 }
@@ -125,6 +131,10 @@ impl WriteBatchEventHandler {
 impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
     async fn handle(&mut self, message: BatchWriterMessage) -> Result<(), SlateDBError> {
         match message {
+            BatchWriterMessage::AttachWriteObserver(observer) => {
+                self.write_observer = Some(observer);
+                Ok(())
+            }
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
                 batch,
                 options,
@@ -132,9 +142,10 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                 txn,
             }) => {
                 let wal_writer = self.wal_writer.as_deref_mut();
+                let write_observer = self.write_observer.as_deref_mut();
                 let result = self
                     .db_inner
-                    .write_batch(batch, &options, txn.as_ref(), wal_writer)
+                    .write_batch(batch, &options, txn.as_ref(), wal_writer, write_observer)
                     .await;
                 match result {
                     Ok(write_result) => {
@@ -193,9 +204,14 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
         mut messages: BoxStream<'async_trait, BatchWriterMessage>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
+        // Drop the observer before failing remaining queued writes so its Drop hook runs on stop.
+        self.write_observer.take();
         let error = result.clone().err().unwrap_or(SlateDBError::Closed);
         while let Some(msg) = messages.next().await {
             match msg {
+                BatchWriterMessage::AttachWriteObserver(observer) => {
+                    drop(observer);
+                }
                 BatchWriterMessage::WriteBatch(req) => {
                     let _ = req.done.send(Err(error.clone()));
                 }
@@ -229,6 +245,7 @@ impl DbInner {
         options: &WriteOptions,
         txn: Option<&DbTransaction>,
         mut wal_writer: Option<&mut (dyn WalWriter + 'static)>,
+        mut write_observer: Option<&mut (dyn WriteObserver + 'static)>,
     ) -> Result<WriteBatchResult, SlateDBError> {
         let _options = options;
         #[cfg(not(dst))]
@@ -286,6 +303,7 @@ impl DbInner {
             return Ok(Err(error));
         }
 
+        let observer_entries = write_observer.is_some().then(|| entries.clone());
         if let Some(wal_writer) = wal_writer.as_mut() {
             assert!(self.wal_enabled);
             // WAL entries must be appended to the wal buffer atomically. Otherwise,
@@ -312,6 +330,11 @@ impl DbInner {
             "write-batch-pre-commit",
             |_| { Err(SlateDBError::from(std::io::Error::other("oops"))) }
         );
+
+        if let Some(observer) = write_observer.as_deref_mut() {
+            let entries = observer_entries.as_deref().unwrap_or(&[]);
+            observer.write(commit_seq, entries);
+        }
 
         // track the recent committed txn for conflict check. if a txn is not supplied,
         // we still consider this as an transaction commit.

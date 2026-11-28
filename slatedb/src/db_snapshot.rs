@@ -8,6 +8,7 @@ use crate::db_iter::DbIterator;
 use crate::types::KeyValue;
 
 use crate::db::DbInner;
+use crate::oracle::Oracle;
 use crate::reader::ScanContext;
 use crate::DbReadOps;
 
@@ -32,6 +33,24 @@ impl DbSnapshot {
     /// for reads in this snapshot.
     pub fn seq(&self) -> u64 {
         self.started_seq
+    }
+
+    /// Creates a snapshot at `seq`, retained by this snapshot.
+    ///
+    /// `seq` must be at or above [`Self::seq`] and at or below
+    /// [`Db::last_committed_seq`](crate::Db::last_committed_seq). Because this snapshot retains
+    /// versions at or above [`Self::seq`], the derived snapshot retains `seq` after this snapshot
+    /// drops.
+    pub fn at_seq(&self, seq: u64) -> Result<Arc<Self>, crate::Error> {
+        self.db_inner.check_closed()?;
+        let committed = self.db_inner.oracle.last_committed_seq();
+        if seq < self.started_seq || seq > committed {
+            return Err(crate::Error::invalid(format!(
+                "sequence number {seq} is outside retained snapshot range {}..={committed}",
+                self.started_seq
+            )));
+        }
+        Ok(Self::new(Arc::clone(&self.db_inner), Some(seq)))
     }
 
     /// Get a value from the snapshot with default read options.

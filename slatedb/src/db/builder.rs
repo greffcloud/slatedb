@@ -115,8 +115,7 @@ use rand::Rng;
 use tokio::runtime::Handle;
 
 use crate::admin::{Admin, AdminWal};
-use crate::batch_write::WriteBatchEventHandler;
-use crate::batch_write::WRITE_BATCH_TASK_NAME;
+use crate::batch_write::{BatchWriterMessage, WriteBatchEventHandler, WRITE_BATCH_TASK_NAME};
 use crate::block_cache_policy::BlockCachePolicy;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
 #[cfg(feature = "compaction_filters")]
@@ -164,6 +163,7 @@ use crate::wal::slatedb::admin::SlateDbWalAdmin;
 use crate::wal::slatedb::store::WalTableStore;
 use crate::wal::wal_disabled::DisabledWalObserver;
 use crate::wal::{WalAdmin, WalGc, WalObserver};
+use crate::write_observer::WriteObserver;
 use slatedb_common::clock::DefaultSystemClock;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::MetricsRecorder;
@@ -199,6 +199,7 @@ pub struct DbBuilder<P: Into<Path>> {
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
     epoch_claim: EpochClaim,
+    write_observer: Option<Box<dyn WriteObserver>>,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -232,6 +233,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             segment_extractor: None,
             wal_writer_init: None,
             epoch_claim: EpochClaim::default(),
+            write_observer: None,
         }
     }
 
@@ -493,10 +495,45 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Attaches a synchronous [`WriteObserver`] that receives committed writes in sequence order.
+    ///
+    /// SlateDB owns the observer and drops it when the database stops. Do not combine a
+    /// [`WriteObserver`] with compaction filters or segment drains. See [`crate::write_observer`]
+    /// for lifecycle and threading guarantees.
+    pub fn with_write_observer(mut self, observer: Box<dyn WriteObserver>) -> Self {
+        self.write_observer = Some(observer);
+        self
+    }
+
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
         validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
+        if self.write_observer.is_some() {
+            #[cfg(feature = "compaction_filters")]
+            if self
+                .compactor_builder
+                .as_ref()
+                .is_some_and(|b| b.compaction_filter_supplier.is_some())
+            {
+                return Err(SlateDBError::InvalidConfiguration(
+                    "write observer cannot be used with compaction filters".to_string(),
+                )
+                .into());
+            }
+            if self.segment_extractor.is_some()
+                && self
+                    .compactor_builder
+                    .as_ref()
+                    .is_some_and(|b| b.scheduler_supplier.is_some())
+            {
+                return Err(SlateDBError::InvalidConfiguration(
+                    "write observer cannot be used with a segment extractor and custom compaction scheduler"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
 
         let path = self.path.into();
         // TODO: proper URI generation, for now it works just as a flag
@@ -870,7 +907,15 @@ impl<P: Into<Path>> DbBuilder<P> {
         task_executor.monitor_on(&tokio_handle)?;
 
         // Replay WAL
-        inner.replay_wal(replay_iterator).await?;
+        let mut write_observer = self.write_observer;
+        inner
+            .replay_wal(replay_iterator, write_observer.as_deref_mut())
+            .await?;
+        if let Some(observer) = write_observer {
+            inner
+                .write_notifier
+                .send(BatchWriterMessage::AttachWriteObserver(observer))?;
+        }
 
         // Create and return the Db instance
         Ok(Db {
@@ -1832,6 +1877,7 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
+    write_observer: Option<Box<dyn WriteObserver>>,
 }
 
 impl<P: Into<Path>> DbReaderBuilder<P> {
@@ -1852,6 +1898,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             system_clock: Arc::new(DefaultSystemClock::default()),
             rand: Arc::new(DbRand::default()),
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
+            write_observer: None,
         }
     }
 
@@ -1982,6 +2029,16 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self
     }
 
+    /// Attaches a synchronous [`WriteObserver`] that receives replayed WAL writes and unreplayed
+    /// L0 changed ranges on the manifest poller task.
+    ///
+    /// SlateDB owns the observer and drops it when the reader stops. See [`crate::write_observer`]
+    /// for lifecycle and threading guarantees.
+    pub fn with_write_observer(mut self, observer: Box<dyn WriteObserver>) -> Self {
+        self.write_observer = Some(observer);
+        self
+    }
+
     /// Builds and returns a DbReader instance.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
@@ -2091,6 +2148,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             self.system_clock,
             self.rand,
             recorder,
+            self.write_observer,
         )
         .await
         .map_err(crate::Error::from)

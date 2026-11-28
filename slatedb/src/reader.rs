@@ -296,7 +296,7 @@ impl Reader {
         .await?;
 
         iterator
-            .next_entry()
+            .next_entry_internal()
             .await?
             .map(|entry| {
                 if entry.value.is_tombstone() {
@@ -2172,7 +2172,7 @@ mod tests {
                         )
                         .await?;
                     assert_eq!(
-                        iter.next_entry().await?.map(|entry| entry.value),
+                        iter.next_entry_internal().await?.map(|entry| entry.value),
                         Some(ValueDeletable::Value(Bytes::from_static(
                             b"sst-value1memtable-value3memtable-value2"
                         )))
@@ -2276,7 +2276,7 @@ mod tests {
                     )
                     .await?;
                 assert_eq!(
-                    iter.next_entry().await?.map(|entry| entry.value),
+                    iter.next_entry_internal().await?.map(|entry| entry.value),
                     Some(ValueDeletable::Value(Bytes::from_static(
                         b"sst-value1memtable-value3memtable-value2"
                     )))

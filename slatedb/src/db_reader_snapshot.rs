@@ -31,6 +31,7 @@ use crate::db_iter::DbIterator;
 use crate::db_reader::{DbReaderInner, ReaderState};
 use crate::error::SlateDBError;
 use crate::manifest::ManifestCore;
+use crate::reader::DbStateReader;
 use crate::types::KeyValue;
 use crate::{Checkpoint, DbReadOps};
 
@@ -70,8 +71,18 @@ impl DbReaderSnapshot {
         state: Arc<ReaderState>,
         lease: Option<Arc<CheckpointLease>>,
     ) -> Self {
+        let seq = state.seq();
+        Self::new_at(inner, state, lease, seq)
+    }
+
+    fn new_at(
+        inner: Arc<DbReaderInner>,
+        state: Arc<ReaderState>,
+        lease: Option<Arc<CheckpointLease>>,
+        seq: u64,
+    ) -> Self {
         Self {
-            seq: state.seq(),
+            seq,
             state,
             lease,
             inner,
@@ -82,6 +93,31 @@ impl DbReaderSnapshot {
     /// state it was taken from.
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Creates a snapshot reading the same reader state capped at `seq`.
+    ///
+    /// `seq` must be at or below [`Self::seq`] and at or above the state's `last_l0_seq` (the
+    /// oldest sequence whose versions remain retained in this state). The derived snapshot shares
+    /// this snapshot's checkpoint lease and stays valid after this snapshot drops.
+    pub fn at_seq(&self, seq: u64) -> Result<Arc<Self>, crate::Error> {
+        self.inner.check_closed()?;
+        let min_seq = self.state.core().last_l0_seq;
+        if seq < min_seq || seq > self.seq {
+            return Err(crate::Error::invalid(format!(
+                "sequence number {seq} is outside retained reader snapshot range {min_seq}..={}",
+                self.seq
+            )));
+        }
+        self.inner
+            .snapshots
+            .register_derived(seq, self.lease.as_ref(), self.inner.now_millis())?;
+        Ok(Arc::new(Self::new_at(
+            Arc::clone(&self.inner),
+            Arc::clone(&self.state),
+            self.lease.clone(),
+            seq,
+        )))
     }
 
     /// Get a value from the snapshot with default read options.
@@ -448,6 +484,27 @@ impl SnapshotRegistry {
         *inner.seqs.entry(state.seq()).or_default() += 1;
         self.publish_min_seq(&inner);
         Ok((state, lease))
+    }
+
+    /// Registers a derived snapshot at `seq` sharing an already-held `lease`.
+    pub(crate) fn register_derived(
+        &self,
+        seq: u64,
+        lease: Option<&Arc<CheckpointLease>>,
+        now_millis: i64,
+    ) -> Result<(), SlateDBError> {
+        let mut inner = self.inner.lock();
+        if let Some(lease) = lease {
+            lease.check(now_millis, seq)?;
+            if let Some(leased) = inner.leases.get_mut(&lease.id) {
+                if Arc::ptr_eq(&leased.lease, lease) {
+                    leased.holders += 1;
+                }
+            }
+        }
+        *inner.seqs.entry(seq).or_default() += 1;
+        self.publish_min_seq(&inner);
+        Ok(())
     }
 
     /// Releases a snapshot at `seq` and its lease.
