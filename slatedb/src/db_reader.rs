@@ -552,9 +552,12 @@ impl DbReaderInner {
         if let Some(observer) = write_observer {
             self.feed_write_observer(&new_state, observer);
         }
-        self.oracle.advance_durable_seq(final_seq);
+        // Install the new state and advance the oracle under the same write lock, so no reader
+        // can observe `last_committed_seq() == final_seq` while still reading the older state.
+        // `feed_write_observer` above takes `self.state.read()`, so it must run before this.
         let mut write_guard = self.state.write();
         *write_guard = Arc::new(new_state);
+        self.oracle.advance_durable_seq(final_seq);
         drop(write_guard);
         if let Some(versioned_manifest) = versioned_manifest {
             self.status_manager
@@ -1480,8 +1483,9 @@ impl DbReader {
     /// `None` if no snapshot is live. Takes no lock.
     ///
     /// A snapshot taken later reads at the sequence number of the reader state current at that
-    /// time. That state is installed just after the reader advances its durable sequence number,
-    /// so for a short time a new snapshot can read below the durable sequence number.
+    /// time. The reader installs a new state and advances its durable sequence number together,
+    /// under the state's write lock, so a new snapshot never reads below a durable sequence
+    /// number that [`DbReader::last_committed_seq`] has already reported.
     pub fn min_snapshot_seq(&self) -> Option<u64> {
         self.inner.snapshots.min_seq()
     }
@@ -4620,6 +4624,54 @@ mod tests {
         );
         assert_eq!(kept.get("put manifest"), Some(&1), "{kept:?}");
         assert_eq!(released.get("put manifest"), Some(&1), "{released:?}");
+        db.close().await.unwrap();
+    }
+
+    /// `publish_state` installs the new state and advances the oracle together: while a read of
+    /// the current state is in progress, the oracle does not report a sequence number above that
+    /// state's, so no read pairs a newer `last_committed_seq` with an older state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_state_should_advance_the_oracle_with_the_state() {
+        use crate::oracle::Oracle;
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from(format!(
+            "/tmp/test_reader_publish_atomic_{}",
+            Uuid::new_v4()
+        ));
+        let test_provider = TestProvider::new(path, Arc::clone(&object_store));
+        let db = test_provider.new_db(quiet_writer_settings()).await.unwrap();
+        put_durable(&db, b"1").await;
+        let inner = reader_inner_without_poller(&test_provider).await;
+
+        let old_seq = inner.state.read().seq();
+        assert_eq!(inner.oracle.last_committed_seq(), old_seq);
+        let mut newer = ReaderState::clone(&inner.state.read());
+        newer.last_remote_persisted_seq = old_seq + 5;
+        let new_seq = newer.seq();
+        assert!(new_seq > old_seq);
+
+        // A read of the current state holds its lock while the poller publishes a newer one.
+        let publisher = {
+            let read_guard = inner.state.read();
+            let publisher = {
+                let inner = Arc::clone(&inner);
+                std::thread::spawn(move || inner.publish_state(newer, false, None))
+            };
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                assert_eq!(
+                    inner.oracle.last_committed_seq(),
+                    read_guard.seq(),
+                    "the oracle advanced past the state a read still sees"
+                );
+                std::thread::yield_now();
+            }
+            publisher
+        };
+        publisher.join().unwrap();
+
+        assert_eq!(inner.state.read().seq(), new_seq);
+        assert_eq!(inner.oracle.last_committed_seq(), new_seq);
         db.close().await.unwrap();
     }
 

@@ -1031,6 +1031,9 @@ impl DbTransaction {
     /// The snapshot does not include this transaction's uncommitted writes and stays valid after
     /// this transaction commits or rolls back.
     pub fn snapshot(&self) -> Result<Arc<DbSnapshot>, crate::Error> {
+        if self.reads_disabled {
+            return Err(SlateDBError::TransactionReadsDisabled.into());
+        }
         self.db_inner.check_closed()?;
         Ok(DbSnapshot::new(
             Arc::clone(&self.db_inner),
@@ -3645,6 +3648,7 @@ mod tests {
             assert_invalid(txn.get_key_value(b"a").await);
             assert_invalid(txn.scan(..).await);
             assert_invalid(txn.scan_prefix(b"a", ..).await);
+            assert_invalid(txn.snapshot());
             assert!(txn.read_set().keys.is_empty() && txn.range_trackers.lock().is_empty());
             assert_eq!(db.inner.txn_manager.min_active_seq(), None);
             txn.mark_read([b"a"]).unwrap();

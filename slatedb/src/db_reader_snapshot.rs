@@ -165,7 +165,7 @@ impl DbReaderSnapshot {
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<KeyValue>, crate::Error> {
-        self.check_readable()?;
+        self.check_readable_inner()?;
         self.inner
             .get_key_value_at(&self.state, self.seq, key, options)
             .await
@@ -268,7 +268,7 @@ impl DbReaderSnapshot {
         options: &ScanOptions,
         prefix: Option<Bytes>,
     ) -> Result<DbIterator, crate::Error> {
-        self.check_readable()?;
+        self.check_readable_inner()?;
         self.inner
             .scan_at(&self.state, self.seq, range, options, prefix)
             .await
@@ -282,7 +282,11 @@ impl DbReaderSnapshot {
 
     /// Fails if the reader is closed, or if the checkpoint that protects this snapshot's files
     /// lapsed.
-    fn check_readable(&self) -> Result<(), SlateDBError> {
+    pub fn check_readable(&self) -> Result<(), crate::Error> {
+        self.check_readable_inner().map_err(Into::into)
+    }
+
+    fn check_readable_inner(&self) -> Result<(), SlateDBError> {
         self.inner.check_closed()?;
         if let Some(lease) = &self.lease {
             lease.check(self.inner.now_millis(), self.seq)?;
@@ -685,6 +689,60 @@ impl RegistryInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `check_readable` passes on a live snapshot, fails as unavailable once the checkpoint that
+    /// protects the snapshot's files lapses, and fails as closed once the reader closes.
+    #[tokio::test]
+    async fn check_readable_should_report_lapse_and_close() {
+        use crate::config::Settings;
+        use crate::{Db, DbReader, ErrorKind};
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from(format!("/tmp/test_check_readable_{}", Uuid::new_v4()));
+        let db = Db::builder(path.clone(), Arc::clone(&object_store))
+            .with_settings(Settings {
+                flush_interval: None,
+                compactor_options: None,
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        db.put(b"key", b"1").await.unwrap();
+        db.flush().await.unwrap();
+        let reader = DbReader::builder(path, Arc::clone(&object_store))
+            .build()
+            .await
+            .unwrap();
+
+        let lapsing = reader.snapshot().await.unwrap();
+        lapsing.check_readable().unwrap();
+        // What the poller does when the checkpoint is gone or its expiry time passed.
+        lapsing
+            .lease
+            .as_ref()
+            .expect("a managed reader leases")
+            .lapse();
+        assert_eq!(
+            lapsing.check_readable().unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            lapsing.get(b"key").await.unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+
+        let closing = reader.snapshot().await.unwrap();
+        closing.check_readable().unwrap();
+        reader.close().await.unwrap();
+        assert!(matches!(
+            closing.check_readable().unwrap_err().kind(),
+            ErrorKind::Closed(_)
+        ));
+        db.close().await.unwrap();
+    }
 
     #[test]
     fn should_report_the_lowest_live_seq() {
