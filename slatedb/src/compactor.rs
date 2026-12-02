@@ -79,7 +79,7 @@ use crate::compactor_state_protocols::CompactorStateWriter;
 use crate::config::CompactorOptions;
 use crate::db_state::{SortedRun, SsTableId, SsTableView};
 use crate::db_status::ClosedResultWriter;
-use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef};
+use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef, Notifier};
 use crate::error::{Error, SlateDBError};
 use crate::format::sst::{validate_block_alignment, SsTableFormat};
 use crate::incremental_progress::IncrementalProgress;
@@ -665,23 +665,6 @@ impl DeferredCompactorEventHandler {
     pub(crate) fn new(init: DeferredCompactorInit) -> Self {
         Self::Uninitialized(init)
     }
-
-    fn tickers_for_options(options: &CompactorOptions) -> Vec<MessageTickerDef<CompactorMessage>> {
-        vec![
-            MessageTickerDef::new(
-                options.poll_interval,
-                Box::new(|| CompactorMessage::PollManifest),
-            ),
-            MessageTickerDef::new(
-                Duration::from_secs(10),
-                Box::new(|| CompactorMessage::LogStats),
-            ),
-            MessageTickerDef::new(
-                options.commit_compacted_interval,
-                Box::new(|| CompactorMessage::CommitCompacted),
-            ),
-        ]
-    }
 }
 
 #[async_trait]
@@ -713,17 +696,27 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
     fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
         match self {
             Self::Ready(handler) => handler.tickers(),
-            Self::Uninitialized(cfg) => Self::tickers_for_options(&cfg.options),
+            Self::Uninitialized(_) => {
+                unreachable!("MessageDispatcher calls init before tickers")
+            }
+        }
+    }
+
+    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CompactorMessage>>> {
+        match self {
+            Self::Ready(handler) => handler.notifiers(),
+            Self::Uninitialized(_) => {
+                unreachable!("MessageDispatcher calls init before notifiers")
+            }
         }
     }
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
-        if matches!(self, Self::Uninitialized(_)) {
-            self.init().await?;
-        }
         match self {
             Self::Ready(handler) => handler.handle(message).await,
-            Self::Uninitialized(_) => unreachable!("init must transition handler to Ready"),
+            Self::Uninitialized(_) => {
+                unreachable!("MessageDispatcher calls init before handle")
+            }
         }
     }
 
