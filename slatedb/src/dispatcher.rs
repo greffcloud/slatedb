@@ -280,6 +280,17 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     /// A [Result] containing `Ok(())` on clean shutdown, or an error if the handler
     /// fails for any reason.
     async fn run(&mut self) -> Result<(), SlateDBError> {
+        // Run optional handler initialization before starting tickers and notifiers.
+        // Cancel initialization immediately if shutdown arrives first.
+        tokio::select! {
+            biased;
+            _ = self.cancellation_token.cancelled() => {
+                return Ok(());
+            }
+            res = self.handler.init() => {
+                res?;
+            }
+        }
         let mut tickers = self
             .handler
             .tickers()
@@ -458,6 +469,14 @@ impl<'a, T: Send> MessageDispatcherTicker<'a, T> {
 /// [MessageHandlerExecutor] will handle them appropriately.
 #[async_trait]
 pub(crate) trait MessageHandler<T: Send>: Send {
+    /// Runs optional asynchronous setup before the dispatcher starts tickers, notifiers, and
+    /// message handling.
+    ///
+    /// The dispatcher cancels this future if the task's cancellation token fires.
+    async fn init(&mut self) -> Result<(), SlateDBError> {
+        Ok(())
+    }
+
     /// Defines message ticker schedules. [MessageDispatcher::run] instantiates a
     /// [MessageDispatcherTicker] for each ticker defined here. Whenever each ticker
     /// ticks, the message factory generates a message, and [MessageDispatcher] sends the
@@ -2263,5 +2282,108 @@ mod test {
             .expect("dispatcher did not stop in time")
             .expect("join failed");
         assert!(matches!(result, Ok(())));
+    }
+
+    struct DeferredInitHandler {
+        init_started: Arc<tokio::sync::Notify>,
+        init_release: Arc<tokio::sync::Notify>,
+        init_result: Option<Result<(), SlateDBError>>,
+        cleanup_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageHandler<TestMessage> for DeferredInitHandler {
+        async fn init(&mut self) -> Result<(), SlateDBError> {
+            self.init_started.notify_one();
+            self.init_release.notified().await;
+            self.init_result.take().unwrap_or(Ok(()))
+        }
+
+        async fn handle(&mut self, _message: TestMessage) -> Result<(), SlateDBError> {
+            Ok(())
+        }
+
+        async fn cleanup(
+            &mut self,
+            _messages: BoxStream<'async_trait, TestMessage>,
+            _result: Result<(), SlateDBError>,
+        ) -> Result<(), SlateDBError> {
+            self.cleanup_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dispatcher_cancels_in_flight_init_and_runs_cleanup() {
+        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let closed_result = Arc::new(WatchableOnceCell::new());
+        let executor = MessageHandlerExecutor::new(closed_result.clone(), clock);
+        let init_started = Arc::new(tokio::sync::Notify::new());
+        let init_release = Arc::new(tokio::sync::Notify::new());
+        let cleanup_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_tx, rx) = async_channel::unbounded();
+
+        executor
+            .add_handler(
+                "deferred".to_string(),
+                Box::new(DeferredInitHandler {
+                    init_started: init_started.clone(),
+                    init_release: init_release.clone(),
+                    init_result: Some(Ok(())),
+                    cleanup_called: cleanup_called.clone(),
+                }),
+                rx,
+                &Handle::current(),
+            )
+            .unwrap();
+        let monitor = executor.monitor_on(&Handle::current()).unwrap();
+
+        init_started.notified().await;
+        // Shut down while init is still blocked on init_release.
+        let shutdown_res = timeout(Duration::from_secs(5), executor.shutdown_task("deferred"))
+            .await
+            .expect("shutdown timed out during blocked init");
+        assert!(shutdown_res.is_ok());
+        assert!(cleanup_called.load(std::sync::atomic::Ordering::SeqCst));
+        monitor.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dispatcher_init_error_surfaces_to_closed_result() {
+        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let closed_result = Arc::new(WatchableOnceCell::new());
+        let executor = MessageHandlerExecutor::new(closed_result.clone(), clock);
+        let init_started = Arc::new(tokio::sync::Notify::new());
+        let init_release = Arc::new(tokio::sync::Notify::new());
+        let cleanup_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_tx, rx) = async_channel::unbounded();
+
+        executor
+            .add_handler(
+                "deferred".to_string(),
+                Box::new(DeferredInitHandler {
+                    init_started: init_started.clone(),
+                    init_release: init_release.clone(),
+                    init_result: Some(Err(SlateDBError::Fenced)),
+                    cleanup_called: cleanup_called.clone(),
+                }),
+                rx,
+                &Handle::current(),
+            )
+            .unwrap();
+        let monitor = executor.monitor_on(&Handle::current()).unwrap();
+
+        init_started.notified().await;
+        init_release.notify_one();
+
+        let err = executor.join_task("deferred").await.unwrap_err();
+        assert!(matches!(err, SlateDBError::Fenced));
+        assert!(matches!(
+            closed_result.reader().read(),
+            Some(Err(SlateDBError::Fenced))
+        ));
+        assert!(cleanup_called.load(std::sync::atomic::Ordering::SeqCst));
+        monitor.await.unwrap();
     }
 }

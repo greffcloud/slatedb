@@ -194,6 +194,9 @@ pub(crate) struct CompactionWorkerHandler {
     /// [`Self::heartbeat_owned_jobs`]); progress reports themselves never
     /// write.
     job_progress: BTreeMap<Ulid, Option<CompactionContext>>,
+    /// Readiness signal from an embedded coordinator using deferred startup.
+    /// When set, `init` waits for the coordinator before starting poll ticks.
+    coordinator_ready: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl CompactionWorkerHandler {
@@ -218,7 +221,17 @@ impl CompactionWorkerHandler {
             rand,
             fp_registry,
             job_progress: BTreeMap::new(),
+            coordinator_ready: None,
         }
+    }
+
+    /// Waits for `ready_rx` to report `true` before starting worker poll ticks.
+    pub(crate) fn with_coordinator_ready(
+        mut self,
+        ready_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        self.coordinator_ready = Some(ready_rx);
+        self
     }
 
     /// Builds the worker's [`CompactionWorkerHandler`] and the receiver that
@@ -707,6 +720,17 @@ impl CompactionWorkerHandler {
 
 #[async_trait]
 impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
+    async fn init(&mut self) -> Result<(), SlateDBError> {
+        if let Some(ready_rx) = self.coordinator_ready.as_mut() {
+            if ready_rx.wait_for(|&ready| ready).await.is_err() {
+                // Coordinator exited before becoming ready. Wait for task
+                // cancellation instead of writing Ok(()) to closed_result.
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(())
+    }
+
     fn tickers(&mut self) -> Vec<MessageTickerDef<WorkerMessage>> {
         // RFC-0025: spread `.compactions` polls across workers so they don't
         // synchronize on the same read cadence. Each poll waits a random

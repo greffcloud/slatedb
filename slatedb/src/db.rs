@@ -595,6 +595,10 @@ impl DbInner {
     pub(crate) fn manifest(&self) -> VersionedManifest {
         self.state.read().state().manifest.clone().into()
     }
+
+    pub(crate) fn current_manifest_id(&self) -> u64 {
+        self.state.read().state().manifest.id.into()
+    }
 }
 
 #[derive(Clone)]
@@ -2120,6 +2124,14 @@ impl Db {
     /// See [`DbMetadataOps::manifest`].
     pub fn manifest(&self) -> VersionedManifest {
         <Self as DbMetadataOps>::manifest(self)
+    }
+
+    /// Returns the ID of the current in-memory manifest without cloning the manifest.
+    ///
+    /// Pass this ID to [`DbBuilder::with_manifest_id_hint`] on graceful handoff to skip a full
+    /// manifest directory listing when opening the next owner.
+    pub fn current_manifest_id(&self) -> u64 {
+        self.inner.current_manifest_id()
     }
 
     /// See [`DbMetadataOps::subscribe`].

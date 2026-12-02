@@ -783,6 +783,8 @@ impl ManifestWriterHandler {
             }));
         }
         self.manifest.update(dirty).await?;
+        let committed = self.manifest.prepare_dirty()?;
+        self.merge_remote_manifest(committed);
         Ok(checkpoint_results)
     }
 
@@ -822,8 +824,9 @@ impl ManifestWriterHandler {
 
     async fn write_current_manifest(&mut self) -> Result<(), SlateDBError> {
         let dirty = self.prepare_local_manifest_for_write(None)?;
-        self.manifest.update(dirty.clone()).await?;
-        self.db.status_manager.report_manifest(dirty.into());
+        self.manifest.update(dirty).await?;
+        let committed = self.manifest.prepare_dirty()?;
+        self.merge_remote_manifest(committed);
         Ok(())
     }
 

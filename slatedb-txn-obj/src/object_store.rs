@@ -483,13 +483,41 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         }
     }
 
+    async fn try_read_listed_unchecked(
+        &self,
+        id: MonotonicId,
+    ) -> Result<Option<T>, TransactionalObjectError> {
+        let cached = self.latest.lock().clone();
+        let bytes = match cached {
+            Some((cached_id, bytes)) if cached_id == id => Some(bytes),
+            _ => self.try_read_bytes_unchecked(id).await?,
+        };
+        match bytes {
+            Some(bytes) => self.codec.decode(&bytes).map(Some).map_err(CallbackError),
+            None => Ok(None),
+        }
+    }
+
     // List files for this object type within an id range
     async fn list(
         &self,
         from: Bound<MonotonicId>,
         to: Bound<MonotonicId>,
     ) -> Result<Vec<IdentifiedObjectMetadata<MonotonicId>>, TransactionalObjectError> {
-        let mut files_stream = self.object_store.list(Some(&self.dir_path));
+        // Use `list_with_offset` when a lower bound exists so stores like S3 skip older keys.
+        let mut files_stream = match from {
+            Bound::Excluded(id) => {
+                let offset = self.path_for(id);
+                self.object_store
+                    .list_with_offset(Some(&self.dir_path), &offset)
+            }
+            Bound::Included(id) if id.id() > 0 => {
+                let offset = self.path_for(MonotonicId::new(id.id() - 1));
+                self.object_store
+                    .list_with_offset(Some(&self.dir_path), &offset)
+            }
+            Bound::Included(_) | Unbounded => self.object_store.list(Some(&self.dir_path)),
+        };
         let mut items = Vec::new();
         let id_range = (from, to);
         while let Some(file) = match files_stream.next().await.transpose() {
@@ -672,8 +700,10 @@ mod tests {
     struct CountingGetStore {
         inner: InMemory,
         get_opts_calls: AtomicUsize,
+        object_get_calls: AtomicUsize,
         if_none_match_gets: AtomicUsize,
         list_calls: AtomicUsize,
+        list_with_offset_calls: AtomicUsize,
         list_empty: AtomicBool,
         blocking_not_found: StdMutex<Option<BlockingNotFoundGet>>,
     }
@@ -683,11 +713,21 @@ mod tests {
             Self {
                 inner: InMemory::new(),
                 get_opts_calls: AtomicUsize::new(0),
+                object_get_calls: AtomicUsize::new(0),
                 if_none_match_gets: AtomicUsize::new(0),
                 list_calls: AtomicUsize::new(0),
+                list_with_offset_calls: AtomicUsize::new(0),
                 list_empty: AtomicBool::new(false),
                 blocking_not_found: StdMutex::new(None),
             }
+        }
+
+        fn reset_counts(&self) {
+            self.get_opts_calls.store(0, Ordering::SeqCst);
+            self.object_get_calls.store(0, Ordering::SeqCst);
+            self.if_none_match_gets.store(0, Ordering::SeqCst);
+            self.list_calls.store(0, Ordering::SeqCst);
+            self.list_with_offset_calls.store(0, Ordering::SeqCst);
         }
 
         fn block_next_get_opts_with_not_found(&self) -> (Arc<Notify>, Arc<Notify>) {
@@ -732,6 +772,9 @@ mod tests {
             options: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
             self.get_opts_calls.fetch_add(1, Ordering::SeqCst);
+            if !location.as_ref().ends_with(".boundary") {
+                self.object_get_calls.fetch_add(1, Ordering::SeqCst);
+            }
             if options.if_none_match.is_some() {
                 self.if_none_match_gets.fetch_add(1, Ordering::SeqCst);
             }
@@ -763,6 +806,18 @@ mod tests {
                 return stream::empty().boxed();
             }
             self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
+            if self.list_empty.load(Ordering::SeqCst) {
+                return stream::empty().boxed();
+            }
+            self.inner.list_with_offset(prefix, offset)
         }
 
         async fn list_with_delimiter(
@@ -1351,5 +1406,394 @@ mod tests {
             flaky_store.list_calls.load(Ordering::SeqCst) >= 2,
             "expected try_read_latest to retry after a missing read"
         );
+    }
+
+    struct CountingBoundary {
+        boundary: std::sync::atomic::AtomicU64,
+        checks: AtomicUsize,
+    }
+
+    impl CountingBoundary {
+        fn new(boundary: u64) -> Self {
+            Self {
+                boundary: std::sync::atomic::AtomicU64::new(boundary),
+                checks: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BoundaryObject for CountingBoundary {
+        async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            if id <= MonotonicId::new(self.boundary.load(Ordering::SeqCst)) {
+                return Err(TransactionalObjectError::ObjectVersionExists);
+            }
+            Ok(())
+        }
+
+        async fn advance(&self, boundary: MonotonicId) -> Result<(), TransactionalObjectError> {
+            self.boundary.fetch_max(boundary.id(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refresh_unchanged_uses_list_with_offset_and_zero_object_gets() {
+        let (counting_store, store) = new_counting_protocol();
+        let mut obj = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 1,
+                payload: 10,
+            },
+        )
+        .await
+        .unwrap();
+
+        counting_store.reset_counts();
+        let refreshed = obj.refresh().await.unwrap();
+        assert_eq!(
+            &TestVal {
+                epoch: 1,
+                payload: 10,
+            },
+            refreshed
+        );
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(0, counting_store.object_get_calls.load(Ordering::SeqCst));
+
+        // With an in-memory boundary object, refresh issues zero object-store GETs total.
+        let counting_store_inmem = Arc::new(CountingGetStore::new());
+        let boundary = Arc::new(CountingBoundary::new(0));
+        let bounded_protocol = Arc::new(ObjectStoreSequencedStorageProtocol::new_with_boundary(
+            &Path::from("/root"),
+            counting_store_inmem.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+            boundary.clone(),
+        ));
+        let mut bounded_obj = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&bounded_protocol)
+                as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 1,
+                payload: 20,
+            },
+        )
+        .await
+        .unwrap();
+        counting_store_inmem.reset_counts();
+        let checks_before = boundary.checks.load(Ordering::SeqCst);
+
+        bounded_obj.refresh().await.unwrap();
+        assert_eq!(0, counting_store_inmem.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store_inmem
+                .list_with_offset_calls
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            0,
+            counting_store_inmem.get_opts_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(checks_before + 1, boundary.checks.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_loads_highest_concurrent_version_and_fences() {
+        let counting_store = Arc::new(CountingGetStore::new());
+        let object_store: Arc<dyn ObjectStore> = counting_store.clone();
+        let store_a = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            object_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        let store_b = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            object_store,
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+
+        let init_a = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store_a) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 0,
+                payload: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let mut fenced_a = crate::FenceableTransactionalObject::init(
+            init_a,
+            tokio::time::Duration::from_secs(5),
+            Arc::new(slatedb_common::clock::DefaultSystemClock::new()),
+            |v: &TestVal| v.epoch,
+            |v: &mut TestVal, e| v.epoch = e,
+        )
+        .await
+        .unwrap();
+        assert_eq!(2, fenced_a.id());
+
+        // Write versions 3 and 4 from a separate store instance so store_a's cache is cold.
+        store_b
+            .write(
+                Some(MonotonicId::new(2)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 3,
+                },
+            )
+            .await
+            .unwrap();
+        store_b
+            .write(
+                Some(MonotonicId::new(3)),
+                &TestVal {
+                    epoch: 2,
+                    payload: 4,
+                },
+            )
+            .await
+            .unwrap();
+
+        counting_store.reset_counts();
+        let err = fenced_a.refresh().await.unwrap_err();
+        assert!(matches!(err, TransactionalObjectError::Fenced));
+        assert_eq!(4, fenced_a.id());
+        assert_eq!(4, fenced_a.object().payload);
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            1,
+            counting_store.object_get_calls.load(Ordering::SeqCst),
+            "refresh must GET only the highest listed version"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refresh_detects_boundary_violation() {
+        let counting_store = Arc::new(CountingGetStore::new());
+        let boundary = Arc::new(CountingBoundary::new(0));
+        let store = Arc::new(ObjectStoreSequencedStorageProtocol::new_with_boundary(
+            &Path::from("/root"),
+            counting_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+            boundary.clone(),
+        ));
+
+        let mut obj = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 1,
+                payload: 10,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Advance boundary past self.id with no newer object: refresh must report the violation.
+        boundary.advance(MonotonicId::new(1)).await.unwrap();
+        let err = obj.refresh().await.unwrap_err();
+        assert!(matches!(err, TransactionalObjectError::ObjectVersionExists));
+
+        // Write a newer version above the boundary: refresh must advance to it.
+        store
+            .write(
+                Some(MonotonicId::new(1)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 20,
+                },
+            )
+            .await
+            .unwrap();
+        let refreshed = obj.refresh().await.unwrap();
+        assert_eq!(20, refreshed.payload);
+        assert_eq!(2, obj.id());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_retries_missing_listed_file_on_gc_race() {
+        let expected = TestVal {
+            epoch: 2,
+            payload: 99,
+        };
+        let inner = InMemory::new();
+        let codec = TestValCodec;
+        inner
+            .put(
+                &Path::from(format!("{:020}.val", 1u64)),
+                PutPayload::from_bytes(codec.encode(&TestVal {
+                    epoch: 1,
+                    payload: 1,
+                })),
+            )
+            .await
+            .unwrap();
+        inner
+            .put(
+                &Path::from(format!("{:020}.val", 3u64)),
+                PutPayload::from_bytes(codec.encode(&expected)),
+            )
+            .await
+            .unwrap();
+
+        // First list returns missing id 2; second list returns present id 3.
+        let flaky_store = Arc::new(FlakyListStore::new(inner, 2, 3, "val"));
+        let store = Arc::new(ObjectStoreSequencedStorageProtocol {
+            object_store: flaky_store.clone(),
+            dir_path: Path::default(),
+            codec: Box::new(TestValCodec),
+            file_suffix: "val",
+            boundary: Arc::new(CountingBoundary::new(0)),
+            latest: parking_lot::Mutex::new(None),
+        });
+
+        let mut obj = SimpleTransactionalObject {
+            id: MonotonicId::new(1),
+            object: TestVal {
+                epoch: 1,
+                payload: 1,
+            },
+            ops: Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            invariants: Vec::new(),
+        };
+
+        let refreshed = obj.refresh().await.unwrap();
+        assert_eq!(&expected, refreshed);
+        assert_eq!(3, obj.id());
+        assert!(flaky_store.list_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_try_load_with_hint_exact_stale_future_and_empty() {
+        let (counting_store, store) = new_counting_protocol();
+
+        // Empty store with hint falls back cleanly to None.
+        let empty = SimpleTransactionalObject::<TestVal>::try_load_with_hint(
+            Arc::clone(&store) as Arc<dyn SequencedStorageProtocol<TestVal>>,
+            MonotonicId::new(5),
+        )
+        .await
+        .unwrap();
+        assert!(empty.is_none());
+
+        // Populate versions 1, 2, 3.
+        for id in 1..=3u64 {
+            let prev = (id > 1).then(|| MonotonicId::new(id - 1));
+            store
+                .write(
+                    prev,
+                    &TestVal {
+                        epoch: id,
+                        payload: id * 10,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Exact hint: 1 list_with_offset, 0 plain lists, 1 object GET.
+        let cold_store = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            counting_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        counting_store.reset_counts();
+        let exact = SimpleTransactionalObject::<TestVal>::try_load_with_hint(
+            Arc::clone(&cold_store) as Arc<dyn SequencedStorageProtocol<TestVal>>,
+            MonotonicId::new(3),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(3, exact.id());
+        assert_eq!(30, exact.object().payload);
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(1, counting_store.object_get_calls.load(Ordering::SeqCst));
+
+        // Simulate checkpoint pinning version 1 while GC deleted version 2 (leaving gap 1, 3).
+        store.delete_unchecked(MonotonicId::new(2)).await.unwrap();
+        let cold_store_gap = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            counting_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        counting_store.reset_counts();
+        let stale_gap = SimpleTransactionalObject::<TestVal>::try_load_with_hint(
+            Arc::clone(&cold_store_gap) as Arc<dyn SequencedStorageProtocol<TestVal>>,
+            MonotonicId::new(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(3, stale_gap.id());
+        assert_eq!(30, stale_gap.object().payload);
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+
+        // Same stale checkpoint-pinned gap with durable boundary advanced to 2.
+        store.advance(MonotonicId::new(2)).await.unwrap();
+        let cold_store_bounded = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            counting_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        let stale_bounded = SimpleTransactionalObject::<TestVal>::try_load_with_hint(
+            Arc::clone(&cold_store_bounded) as Arc<dyn SequencedStorageProtocol<TestVal>>,
+            MonotonicId::new(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(3, stale_bounded.id());
+        assert_eq!(30, stale_bounded.object().payload);
+
+        // Future hint falls back cleanly to latest version 3.
+        let cold_store_future = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            counting_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        let future = SimpleTransactionalObject::<TestVal>::try_load_with_hint(
+            Arc::clone(&cold_store_future) as Arc<dyn SequencedStorageProtocol<TestVal>>,
+            MonotonicId::new(99),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(3, future.id());
+        assert_eq!(30, future.object().payload);
     }
 }

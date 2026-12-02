@@ -300,6 +300,26 @@ impl StoredManifest {
         Ok(Some(Self::new(inner, clock)))
     }
 
+    /// Loads the latest manifest using `hint_id` as an optimistic version hint.
+    ///
+    /// Falls back to a full latest read when `hint_id` is missing, stale, or behind the durable
+    /// boundary. Returns `Ok(None)` when the database does not exist yet.
+    pub(crate) async fn try_load_with_hint(
+        store: Arc<ManifestStore>,
+        clock: Arc<dyn SystemClock>,
+        hint_id: u64,
+    ) -> Result<Option<Self>, SlateDBError> {
+        let Some(inner) = SimpleTransactionalObject::<Manifest>::try_load_with_hint(
+            Arc::clone(&store.inner),
+            MonotonicId::new(hint_id),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(inner, clock)))
+    }
+
     /// Load the current manifest from the supplied manifest store. If successful,
     /// this method returns a [`Result`] with an instance of [`StoredManifest`].
     /// If no manifests could be found, the error [`LatestTransactionalObjectVersionMissing`] is returned.
@@ -1912,5 +1932,63 @@ mod tests {
             Some(SlateDBError::Fenced)
         ));
         assert!(fm_a.refresh().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_try_load_with_hint_handles_checkpoint_pinned_stale_hint_safely() {
+        let os = Arc::new(InMemory::new());
+        let ms = Arc::new(ManifestStore::new(&Path::from(ROOT), os.clone()));
+        let clock = Arc::new(DefaultSystemClock::new());
+
+        // Empty store with hint returns None.
+        assert!(
+            StoredManifest::try_load_with_hint(ms.clone(), clock.clone(), 5)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Create manifests 1, 2, 3. Pin manifest 1 (as a checkpoint would) and delete manifest 2
+        // with boundary advanced to 2, leaving 1 and 3 physically present.
+        let mut sm = StoredManifest::create_new_db(ms.clone(), ManifestCore::new(), clock.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, sm.id());
+        sm.update(sm.prepare_dirty().unwrap()).await.unwrap();
+        assert_eq!(2, sm.id());
+        sm.update(sm.prepare_dirty().unwrap()).await.unwrap();
+        assert_eq!(3, sm.id());
+        ms.advance_boundary(2).await.unwrap();
+        ms.delete_manifest_unchecked(2).await.unwrap();
+
+        // Hinting the checkpoint-pinned stale id 1 must detect 3 and never recreate id 2.
+        let fresh_ms = Arc::new(ManifestStore::new(&Path::from(ROOT), os.clone()));
+        let mut loaded = StoredManifest::try_load_with_hint(fresh_ms.clone(), clock.clone(), 1)
+            .await
+            .unwrap()
+            .expect("manifest must load");
+        assert_eq!(3, loaded.id());
+        loaded
+            .update(loaded.prepare_dirty().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(4, loaded.id());
+        assert!(fresh_ms.try_read_manifest(2).await.unwrap().is_none());
+
+        // Exact hint 4 loads 4 directly.
+        let exact_ms = Arc::new(ManifestStore::new(&Path::from(ROOT), os.clone()));
+        let exact = StoredManifest::try_load_with_hint(exact_ms, clock.clone(), 4)
+            .await
+            .unwrap()
+            .expect("exact hint must load");
+        assert_eq!(4, exact.id());
+
+        // Future hint 99 falls back cleanly to latest manifest 4.
+        let future_ms = Arc::new(ManifestStore::new(&Path::from(ROOT), os));
+        let future = StoredManifest::try_load_with_hint(future_ms, clock, 99)
+            .await
+            .unwrap()
+            .expect("future hint must fall back to latest");
+        assert_eq!(4, future.id());
     }
 }

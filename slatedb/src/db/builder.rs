@@ -129,7 +129,9 @@ use crate::compactor::CompactorEventHandler;
 use crate::compactor::CompactorMessage;
 use crate::compactor::SizeTieredCompactionSchedulerSupplier;
 use crate::compactor::COMPACTOR_TASK_NAME;
-use crate::compactor::{CompactionSchedulerSupplier, Compactor};
+use crate::compactor::{
+    CompactionSchedulerSupplier, Compactor, DeferredCompactorEventHandler, DeferredCompactorInit,
+};
 use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
@@ -140,7 +142,7 @@ use crate::db_cache::SplitCache;
 use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, UnownedDbCache};
 use crate::db_reader::{DbReader, DbReaderMode};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
-use crate::dispatcher::MessageHandlerExecutor;
+use crate::dispatcher::{MessageHandler, MessageHandlerExecutor};
 use crate::error::SlateDBError;
 use crate::fence::{WriterFenceResult, WriterFencer};
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy};
@@ -201,6 +203,8 @@ pub struct DbBuilder<P: Into<Path>> {
     epoch_claim: EpochClaim,
     write_observer: Option<Box<dyn WriteObserver>>,
     conflict_window_commits: usize,
+    deferred_compactor_init: bool,
+    manifest_id_hint: Option<u64>,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -236,6 +240,8 @@ impl<P: Into<Path>> DbBuilder<P> {
             epoch_claim: EpochClaim::default(),
             write_observer: None,
             conflict_window_commits: 0,
+            deferred_compactor_init: false,
+            manifest_id_hint: None,
         }
     }
 
@@ -526,6 +532,29 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Defers embedded compactor initialization to its background task instead of blocking
+    /// [`DbBuilder::build`].
+    ///
+    /// When `deferred` is `true`, [`DbBuilder::build`] returns without waiting for the embedded
+    /// compactor to fence `.manifest` and `.compactions`. If deferred initialization fails (for
+    /// example with [`crate::CloseReason::Fenced`]), SlateDB reports the error through the
+    /// database close status just like a running compactor failure. Defaults to `false`.
+    pub fn with_deferred_compactor_init(mut self, deferred: bool) -> Self {
+        self.deferred_compactor_init = deferred;
+        self
+    }
+
+    /// Supplies an optimistic manifest version ID hint for opening an existing database.
+    ///
+    /// [`DbBuilder::build`] reads `manifest_id` in parallel with listing versions strictly above
+    /// `manifest_id` and checking the durable GC boundary. When `manifest_id` is still latest,
+    /// opening finishes manifest discovery in one object-store round trip. Stale, missing, or
+    /// future hints fall back safely to the latest manifest or fresh database creation.
+    pub fn with_manifest_id_hint(mut self, manifest_id: u64) -> Self {
+        self.manifest_id_hint = Some(manifest_id);
+        self
+    }
+
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
@@ -644,8 +673,17 @@ impl<P: Into<Path>> DbBuilder<P> {
             &path,
             retrying_main_object_store.clone(),
         ));
-        let latest_manifest =
-            StoredManifest::try_load(manifest_store.clone(), system_clock.clone()).await?;
+        let latest_manifest = match self.manifest_id_hint {
+            Some(hint_id) => {
+                StoredManifest::try_load_with_hint(
+                    manifest_store.clone(),
+                    system_clock.clone(),
+                    hint_id,
+                )
+                .await?
+            }
+            None => StoredManifest::try_load(manifest_store.clone(), system_clock.clone()).await?,
+        };
 
         if let Some(latest_manifest) = &latest_manifest {
             latest_manifest
@@ -836,16 +874,24 @@ impl<P: Into<Path>> DbBuilder<P> {
                 TableStoreKind::Compactor,
                 self.block_cache_policy.clone(),
             ));
-            let compactor_handlers = builder
-                .build_handler(
+            let compactor_handlers = if self.deferred_compactor_init {
+                builder.build_handler_deferred(
                     compactor_table_store,
                     manifest_store.clone(),
                     compactions_store.clone(),
                 )
-                .await?;
+            } else {
+                builder
+                    .build_handler(
+                        compactor_table_store,
+                        manifest_store.clone(),
+                        compactions_store.clone(),
+                    )
+                    .await?
+            };
             task_executor.add_handler(
                 COMPACTOR_TASK_NAME.to_string(),
-                Box::new(compactor_handlers.handler),
+                compactor_handlers.handler,
                 compactor_handlers.rx,
                 &tokio_handle,
             )?;
@@ -1298,7 +1344,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
 /// with the task executor in `DbBuilder::build`.
 pub(crate) struct CompactorHandlers {
     /// The coordinator event handler.
-    pub(crate) handler: CompactorEventHandler,
+    pub(crate) handler: Box<dyn MessageHandler<CompactorMessage>>,
     /// Receiver for the coordinator's messages.
     pub(crate) rx: async_channel::Receiver<CompactorMessage>,
     /// The embedded worker handler and its receiver, present when
@@ -1617,10 +1663,79 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             )
         });
         Ok(CompactorHandlers {
-            handler,
+            handler: Box::new(handler),
             rx,
             worker,
         })
+    }
+
+    /// Builds a deferred coordinator handler and optional embedded worker without performing
+    /// object-store I/O.
+    ///
+    /// The coordinator initializes [`crate::compactor_state_protocols::CompactorStateWriter`]
+    /// inside its background task before starting ticks. When an embedded worker is enabled, the
+    /// worker waits for the coordinator to finish initialization before polling `.compactions`.
+    pub(crate) fn build_handler_deferred(
+        self,
+        table_store: Arc<TableStore>,
+        manifest_store: Arc<ManifestStore>,
+        compactions_store: Arc<CompactionsStore>,
+    ) -> CompactorHandlers {
+        let recorder = MetricsRecorderHelper::new(
+            self.metrics_recorder,
+            self.options.metric_level.unwrap_or_default(),
+        );
+        let options = Arc::new(self.options);
+        let scheduler_supplier = self
+            .scheduler_supplier
+            .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
+        let (_tx, rx) = async_channel::unbounded();
+        let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
+        let stats = Arc::new(CompactionStats::new(&recorder));
+        let (ready_tx, ready_rx) = if options.worker.is_some() {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let handler = DeferredCompactorEventHandler::new(DeferredCompactorInit {
+            manifest_store: manifest_store.clone(),
+            compactions_store: compactions_store.clone(),
+            options: options.clone(),
+            scheduler,
+            rand: self.rand.clone(),
+            stats: stats.clone(),
+            system_clock: self.system_clock.clone(),
+            recorder: recorder.clone(),
+            expected_epoch: self.expected_epoch,
+            ready_tx,
+        });
+        let worker = options.worker.clone().map(|worker_options| {
+            let (mut worker_handler, worker_rx) = CompactionWorkerHandler::build_worker_handler(
+                manifest_store,
+                compactions_store,
+                table_store,
+                Arc::new(worker_options),
+                self.compaction_runtime,
+                self.rand,
+                stats,
+                recorder.clone(),
+                self.system_clock,
+                self.fp_registry,
+                self.merge_operator,
+                #[cfg(feature = "compaction_filters")]
+                self.compaction_filter_supplier,
+            );
+            if let Some(ready_rx) = ready_rx {
+                worker_handler = worker_handler.with_coordinator_ready(ready_rx);
+            }
+            (worker_handler, worker_rx)
+        });
+        CompactorHandlers {
+            handler: Box::new(handler),
+            rx,
+            worker,
+        }
     }
 }
 
@@ -3167,5 +3282,772 @@ mod tests {
 
         compactor.stop().await.expect("failed to stop compactor");
         db.close().await.expect("failed to close db");
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct OpCounts {
+        list: usize,
+        list_with_offset: usize,
+        get: usize,
+        head: usize,
+        put: usize,
+        manifest_list: usize,
+        manifest_list_with_offset: usize,
+        manifest_get: usize,
+        manifest_put: usize,
+        compactions_list: usize,
+        compactions_list_with_offset: usize,
+        compactions_get: usize,
+        compactions_put: usize,
+        boundary_get: usize,
+        wal_head: usize,
+        wal_put: usize,
+    }
+
+    #[derive(Debug)]
+    struct CountingGatedStore {
+        inner: Arc<dyn ObjectStore>,
+        counts: parking_lot::Mutex<OpCounts>,
+        rtt_delay: Option<std::time::Duration>,
+        block_compactions: Arc<AtomicBool>,
+        compactions_blocked_entered: Arc<tokio::sync::Notify>,
+        compactions_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl CountingGatedStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                counts: parking_lot::Mutex::new(OpCounts::default()),
+                rtt_delay: None,
+                block_compactions: Arc::new(AtomicBool::new(false)),
+                compactions_blocked_entered: Arc::new(tokio::sync::Notify::new()),
+                compactions_release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        fn with_rtt_delay(mut self, delay: std::time::Duration) -> Self {
+            self.rtt_delay = Some(delay);
+            self
+        }
+
+        fn set_block_compactions(&self, block: bool) {
+            self.block_compactions.store(block, Ordering::SeqCst);
+            if !block {
+                self.compactions_release.notify_waiters();
+            }
+        }
+
+        fn counts(&self) -> OpCounts {
+            self.counts.lock().clone()
+        }
+
+        fn is_manifest(path: &str) -> bool {
+            path.contains("/manifest/")
+                || path.starts_with("manifest/")
+                || path.ends_with("/manifest")
+        }
+
+        fn is_compactions(path: &str) -> bool {
+            path.contains("/compactions/")
+                || path.starts_with("compactions/")
+                || path.ends_with("/compactions")
+        }
+
+        fn is_boundary(path: &str) -> bool {
+            path.ends_with(".boundary")
+        }
+
+        fn is_wal(path: &str) -> bool {
+            path.contains("/wal/") || path.starts_with("wal/") || path.ends_with("/wal")
+        }
+
+        async fn maybe_delay(&self) {
+            if let Some(delay) = self.rtt_delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        async fn maybe_wait_compactions_gate(&self, path: &str) {
+            if Self::is_compactions(path) && self.block_compactions.load(Ordering::SeqCst) {
+                self.compactions_blocked_entered.notify_waiters();
+                while self.block_compactions.load(Ordering::SeqCst) {
+                    self.compactions_release.notified().await;
+                }
+            }
+        }
+    }
+
+    impl std::fmt::Display for CountingGatedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingGatedStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingGatedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let path = location.as_ref();
+            self.maybe_wait_compactions_gate(path).await;
+            {
+                let mut counts = self.counts.lock();
+                counts.put += 1;
+                if Self::is_manifest(path) {
+                    counts.manifest_put += 1;
+                } else if Self::is_compactions(path) {
+                    counts.compactions_put += 1;
+                } else if Self::is_wal(path) {
+                    counts.wal_put += 1;
+                }
+            }
+            self.maybe_delay().await;
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.maybe_delay().await;
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let path = location.as_ref();
+            self.maybe_wait_compactions_gate(path).await;
+            {
+                let mut counts = self.counts.lock();
+                if options.head {
+                    counts.head += 1;
+                    if Self::is_wal(path) {
+                        counts.wal_head += 1;
+                    }
+                } else {
+                    counts.get += 1;
+                    if Self::is_manifest(path) {
+                        counts.manifest_get += 1;
+                    } else if Self::is_compactions(path) {
+                        counts.compactions_get += 1;
+                    } else if Self::is_boundary(path) {
+                        counts.boundary_get += 1;
+                    }
+                }
+            }
+            self.maybe_delay().await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            let prefix_str = prefix.map(|p| p.as_ref().to_string()).unwrap_or_default();
+            let block =
+                Self::is_compactions(&prefix_str) && self.block_compactions.load(Ordering::SeqCst);
+            let entered = self.compactions_blocked_entered.clone();
+            let release = self.compactions_release.clone();
+            let delay = self.rtt_delay;
+            let inner = self.inner.clone();
+            let prefix_owned = prefix.cloned();
+            let counts_flag = {
+                let mut counts = self.counts.lock();
+                counts.list += 1;
+                if Self::is_manifest(&prefix_str) {
+                    counts.manifest_list += 1;
+                } else if Self::is_compactions(&prefix_str) {
+                    counts.compactions_list += 1;
+                }
+                block
+            };
+            let is_compactions_blocked = self.block_compactions.clone();
+            let fut = async move {
+                if counts_flag {
+                    entered.notify_waiters();
+                    while is_compactions_blocked.load(Ordering::SeqCst) {
+                        release.notified().await;
+                    }
+                }
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                inner.list(prefix_owned.as_ref())
+            };
+            futures::StreamExt::boxed(futures::StreamExt::flatten(futures::stream::once(fut)))
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            let prefix_str = prefix.map(|p| p.as_ref().to_string()).unwrap_or_default();
+            let block =
+                Self::is_compactions(&prefix_str) && self.block_compactions.load(Ordering::SeqCst);
+            let entered = self.compactions_blocked_entered.clone();
+            let release = self.compactions_release.clone();
+            let delay = self.rtt_delay;
+            let inner = self.inner.clone();
+            let prefix_owned = prefix.cloned();
+            let offset_owned = offset.clone();
+            {
+                let mut counts = self.counts.lock();
+                counts.list_with_offset += 1;
+                if Self::is_manifest(&prefix_str) {
+                    counts.manifest_list_with_offset += 1;
+                } else if Self::is_compactions(&prefix_str) {
+                    counts.compactions_list_with_offset += 1;
+                }
+            }
+            let is_compactions_blocked = self.block_compactions.clone();
+            let fut = async move {
+                if block {
+                    entered.notify_waiters();
+                    while is_compactions_blocked.load(Ordering::SeqCst) {
+                        release.notified().await;
+                    }
+                }
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                inner.list_with_offset(prefix_owned.as_ref(), &offset_owned)
+            };
+            futures::StreamExt::boxed(futures::StreamExt::flatten(futures::stream::once(fut)))
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.maybe_delay().await;
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.maybe_delay().await;
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct RefreshingCustomWalInit;
+
+    #[async_trait::async_trait]
+    impl WriterInit for RefreshingCustomWalInit {
+        async fn fence_and_init(
+            &self,
+            manifest: &mut WriterManifest,
+        ) -> Result<WriterInitResult, WalError> {
+            // Mirrors a custom quorum WAL that refreshes the manifest after fencing.
+            manifest.refresh().await?;
+            let last_wal_id = manifest
+                .manifest()
+                .core()
+                .next_wal_sst_id
+                .saturating_sub(1)
+                .max(manifest.replay_after_wal_id());
+            Ok(WriterInitResult {
+                replay_iterator: Box::new(EmptyWalIterator),
+                wal_writer: Box::new(FakeWalWriter::new(last_wal_id)),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fast_open_build_s3_op_counts_before_vs_after() {
+        use crate::config::CloseOptions;
+        use std::time::Duration;
+
+        tokio::time::pause();
+
+        let path = "fast-open-counting";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let rtt = Duration::from_millis(50);
+
+        // Seed an existing database with an embedded compactor so both `.manifest` and
+        // `.compactions` exist before measuring reopen cost.
+        let seed_settings = Settings {
+            garbage_collector_options: None,
+            compactor_options: Some(CompactorOptions {
+                poll_interval: Duration::from_secs(3600),
+                commit_compacted_interval: Duration::from_secs(3600),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: Duration::from_secs(3600),
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            }),
+            manifest_poll_interval: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        let seed_db = crate::Db::builder(path, backing.clone())
+            .with_settings(seed_settings.clone())
+            .with_wal_writer(Box::new(RefreshingCustomWalInit))
+            .build()
+            .await
+            .expect("seed db build failed");
+        seed_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await
+            .expect("seed db close failed");
+
+        // 1. Baseline reopen: synchronous compactor init, no manifest ID hint.
+        let baseline_store = Arc::new(CountingGatedStore::new(backing.clone()).with_rtt_delay(rtt));
+        let t0 = tokio::time::Instant::now();
+        let baseline_db = crate::Db::builder(path, baseline_store.clone())
+            .with_settings(seed_settings.clone())
+            .with_wal_writer(Box::new(RefreshingCustomWalInit))
+            .build()
+            .await
+            .expect("baseline db build failed");
+        let baseline_elapsed = t0.elapsed();
+        let baseline_counts = baseline_store.counts();
+        baseline_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await
+            .expect("baseline db close failed");
+        let handoff_manifest_id = baseline_db.current_manifest_id();
+
+        // 2. Fast reopen: deferred compactor init + exact manifest ID hint from handoff.
+        // Gate `compactions/` during build so we also verify zero critical-path compactions wait.
+        let fast_store = Arc::new(CountingGatedStore::new(backing.clone()).with_rtt_delay(rtt));
+        fast_store.set_block_compactions(true);
+        let t1 = tokio::time::Instant::now();
+        let fast_db = crate::Db::builder(path, fast_store.clone())
+            .with_settings(seed_settings)
+            .with_wal_writer(Box::new(RefreshingCustomWalInit))
+            .with_deferred_compactor_init(true)
+            .with_manifest_id_hint(handoff_manifest_id)
+            .build()
+            .await
+            .expect("fast db build failed");
+        let fast_elapsed = t1.elapsed();
+        let fast_counts = fast_store.counts();
+
+        fast_store.set_block_compactions(false);
+        fast_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await
+            .expect("fast db close failed");
+
+        let baseline_rtts = baseline_elapsed.as_millis() / rtt.as_millis();
+        let fast_rtts = fast_elapsed.as_millis() / rtt.as_millis();
+        println!(
+            "baseline: rtts={baseline_rtts} counts={baseline_counts:?}\nfast:     rtts={fast_rtts} counts={fast_counts:?}"
+        );
+
+        // Baseline must pay full manifest LIST + compactions LIST/GET/PUT + compactor manifest PUT.
+        assert_eq!(baseline_counts.manifest_list, 1);
+        assert_eq!(baseline_counts.manifest_put, 2);
+        assert_eq!(baseline_counts.compactions_list, 1);
+        assert!(baseline_counts.compactions_get >= 1);
+        // Always-on Lever 1 optimization already skips the second compactions PUT!
+        assert_eq!(baseline_counts.compactions_put, 1);
+
+        // Fast open eliminates all full LISTs and all compactions GET/PUT from the critical path.
+        assert_eq!(fast_counts.manifest_list, 0);
+        assert!(fast_counts.manifest_list_with_offset >= 1);
+        assert_eq!(fast_counts.manifest_put, 1);
+        assert_eq!(fast_counts.compactions_get, 0);
+        assert_eq!(fast_counts.compactions_put, 0);
+
+        // Wall-clock RTTs drop dramatically (baseline >= 10 RTTs vs fast <= 5 RTTs).
+        assert!(
+            fast_rtts <= 5,
+            "expected fast open <= 5 simulated RTTs, got {fast_rtts} (baseline={baseline_rtts})"
+        );
+        assert!(
+            baseline_rtts >= fast_rtts * 2,
+            "expected at least 2x RTT reduction: baseline={baseline_rtts}, fast={fast_rtts}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_compactor_init_close_before_and_during_init() {
+        use std::time::Duration;
+
+        let path = "deferred-compactor-close";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let settings = Settings {
+            garbage_collector_options: None,
+            compactor_options: Some(CompactorOptions {
+                poll_interval: Duration::from_millis(50),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: Duration::from_millis(50),
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            }),
+            ..Settings::default()
+        };
+
+        // 1. Fresh DB: open with deferred compactor init and close immediately.
+        let fresh_db = crate::Db::builder(path, backing.clone())
+            .with_settings(settings.clone())
+            .with_deferred_compactor_init(true)
+            .build()
+            .await
+            .expect("fresh deferred build failed");
+        tokio::time::timeout(Duration::from_secs(5), fresh_db.close())
+            .await
+            .expect("fresh deferred close timed out")
+            .expect("fresh deferred close failed");
+
+        // 2. Deterministically block deferred compactor init mid-flight on `compactions/`.
+        let gated_store = Arc::new(CountingGatedStore::new(backing.clone()));
+        gated_store.set_block_compactions(true);
+        let entered = gated_store.compactions_blocked_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let db = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::Db::builder(path, gated_store.clone())
+                .with_settings(settings)
+                .with_deferred_compactor_init(true)
+                .build(),
+        )
+        .await
+        .expect("build must not block on deferred compactor init")
+        .expect("deferred build failed");
+
+        // Wait until the background compactor task is actively blocked inside init().
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("deferred compactor init never reached compactions gate");
+
+        // Close while the gate is STILL closed: cancellation must unwind init() cleanly.
+        tokio::time::timeout(Duration::from_secs(5), db.close())
+            .await
+            .expect("db.close() hung during mid-init shutdown")
+            .expect("db.close() failed during mid-init shutdown");
+
+        gated_store.set_block_compactions(false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_compactor_init_fenced_error_surfaces_to_db_status() {
+        use crate::{CloseReason, CompactorBuilder};
+        use std::time::Duration;
+
+        let path = "deferred-compactor-fenced";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // Seed an initial DB so manifest exists with compactor_epoch = 1.
+        let seed_db = crate::Db::builder(path, backing.clone())
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .expect("seed db build failed");
+        seed_db.close().await.expect("seed db close failed");
+
+        // Open with deferred compactor init and a mismatched expected_epoch so deferred init fails
+        // with SlateDBError::Fenced.
+        let compactor_builder = CompactorBuilder::new(path, backing.clone())
+            .with_expected_epoch(99)
+            .with_options(CompactorOptions {
+                poll_interval: Duration::from_millis(50),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: Duration::from_millis(50),
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            });
+        let build_result = crate::Db::builder(path, backing)
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .with_compactor_builder(compactor_builder)
+            .with_deferred_compactor_init(true)
+            .build()
+            .await;
+
+        match build_result {
+            // If deferred init failed before replay_wal finished, build itself surfaces Fenced.
+            Err(err) => {
+                assert_eq!(err.kind(), ErrorKind::Closed(CloseReason::Fenced));
+            }
+            // If build returned before deferred init failed, Db status and subsequent ops surface
+            // Fenced through the standard status_manager error path.
+            Ok(db) => {
+                let mut status_rx = db.subscribe();
+                let status = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    status_rx.wait_for(|s| s.close_reason.is_some()),
+                )
+                .await
+                .expect("timed out waiting for deferred compactor Fenced status")
+                .expect("status channel closed unexpectedly")
+                .clone();
+                assert_eq!(status.close_reason, Some(CloseReason::Fenced));
+
+                let get_err = db
+                    .get(b"k")
+                    .await
+                    .expect_err("get must fail with Fenced after deferred compactor fence");
+                assert_eq!(get_err.kind(), ErrorKind::Closed(CloseReason::Fenced));
+                db.close()
+                    .await
+                    .expect("close after fenced deferred compactor must succeed");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_compactor_init_end_to_end_write_flush_and_compaction() {
+        use crate::CompactorBuilder;
+        use std::time::Duration;
+
+        let path = "deferred-compactor-e2e";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        let compactor = CompactorBuilder::new(path, backing.clone())
+            .with_options(CompactorOptions {
+                poll_interval: Duration::from_millis(50),
+                commit_compacted_interval: Duration::from_millis(50),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: Duration::from_millis(50),
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            })
+            .with_scheduler_supplier(Arc::new(
+                crate::test_utils::OnDemandCompactionSchedulerSupplier::new(Arc::new(|state| {
+                    state.manifest().core().tree.l0.len() >= 2
+                })),
+            ));
+
+        let db = crate::Db::builder(path, backing.clone())
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .with_compactor_builder(compactor)
+            .with_deferred_compactor_init(true)
+            .build()
+            .await
+            .expect("deferred e2e build failed");
+
+        put_and_flush_l0(&db, b"k1").await;
+        put_and_flush_l0(&db, b"k2").await;
+
+        await_l0_compacted(path, backing, "deferred embedded compactor").await;
+        assert_eq!(
+            db.get(b"k1").await.unwrap().as_deref(),
+            Some(b"k1".as_ref())
+        );
+        assert_eq!(
+            db.get(b"k2").await.unwrap().as_deref(),
+            Some(b"k2".as_ref())
+        );
+        assert!(db.current_manifest_id() >= 3);
+
+        db.close().await.expect("deferred e2e close failed");
+    }
+
+    #[tokio::test]
+    async fn test_db_builder_with_manifest_id_hint_exact_stale_checkpoint_future_and_fresh() {
+        use crate::config::{CheckpointOptions, CloseOptions, FlushOptions, FlushType};
+
+        let path = "manifest-id-hint-e2e";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // 1. Fresh uninitialized DB with a hint falls back cleanly to create_new_db.
+        let db1 = crate::Db::builder(path, backing.clone())
+            .with_settings(no_background_tasks())
+            .with_manifest_id_hint(7)
+            .build()
+            .await
+            .expect("fresh db with hint must succeed");
+        db1.put(b"k1", b"v1").await.unwrap();
+        db1.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db1.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+        let exact_hint = db1.current_manifest_id();
+
+        // 2. Exact hint opens with parallel GET + empty list_with_offset (zero plain LISTs).
+        let counting = Arc::new(CountingGatedStore::new(backing.clone()));
+        let db2 = crate::Db::builder(path, counting.clone())
+            .with_settings(no_background_tasks())
+            .with_manifest_id_hint(exact_hint)
+            .build()
+            .await
+            .expect("exact hint open must succeed");
+        let counts = counting.counts();
+        assert_eq!(counts.manifest_list, 0);
+        assert!(counts.manifest_list_with_offset >= 1);
+        assert_eq!(counts.manifest_get, 1);
+        assert_eq!(
+            db2.get(b"k1").await.unwrap().as_deref(),
+            Some(b"v1".as_ref())
+        );
+
+        // 3. Stale checkpoint-pinned hint where hint + 1 is deleted by GC and hint + 2+ is latest.
+        let checkpoint = db2
+            .create_checkpoint(
+                crate::config::CheckpointScope::Durable,
+                &CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        let stale_pinned_id = checkpoint.manifest_id;
+        db2.put(b"k2", b"v2").await.unwrap();
+        db2.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        let deleted_mid_id = db2.current_manifest_id();
+        assert_eq!(deleted_mid_id, stale_pinned_id + 1);
+        db2.put(b"k3", b"v3").await.unwrap();
+        db2.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        assert_eq!(db2.current_manifest_id(), stale_pinned_id + 2);
+        db2.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+        let latest_before_gc = db2.current_manifest_id();
+        assert_eq!(latest_before_gc, stale_pinned_id + 3);
+
+        // Simulate GC advancing boundary and deleting `stale_pinned_id + 1` while checkpoint keeps
+        // `stale_pinned_id` alive and `latest_before_gc` is latest.
+        let manifest_store = Arc::new(ManifestStore::new(&Path::from(path), backing.clone()));
+        manifest_store
+            .advance_boundary(deleted_mid_id)
+            .await
+            .unwrap();
+        manifest_store
+            .delete_manifest_unchecked(deleted_mid_id)
+            .await
+            .unwrap();
+        assert!(manifest_store
+            .try_read_manifest(stale_pinned_id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(manifest_store
+            .try_read_manifest(deleted_mid_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let db3 = crate::Db::builder(path, backing.clone())
+            .with_settings(no_background_tasks())
+            .with_manifest_id_hint(stale_pinned_id)
+            .build()
+            .await
+            .expect("stale checkpoint-pinned hint must detect latest manifest");
+        assert_eq!(db3.current_manifest_id(), latest_before_gc + 1);
+        assert!(
+            manifest_store
+                .try_read_manifest(deleted_mid_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "stale hint must never recreate the deleted intermediate manifest"
+        );
+        assert_eq!(
+            db3.get(b"k3").await.unwrap().as_deref(),
+            Some(b"v3".as_ref())
+        );
+        db3.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+        let latest_id = db3.current_manifest_id();
+
+        // 4. Future/missing hint falls back cleanly to standard try_load.
+        let db4 = crate::Db::builder(path, backing)
+            .with_settings(no_background_tasks())
+            .with_manifest_id_hint(latest_id + 500)
+            .build()
+            .await
+            .expect("future hint must fall back to latest manifest");
+        assert_eq!(db4.current_manifest_id(), latest_id + 1);
+        assert_eq!(
+            db4.get(b"k3").await.unwrap().as_deref(),
+            Some(b"v3".as_ref())
+        );
+        db4.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_db_reopen_skips_redundant_compactions_update() {
+        use crate::config::CloseOptions;
+        use std::time::Duration;
+
+        let path = "reopen-compactions-skip";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let settings = Settings {
+            garbage_collector_options: None,
+            compactor_options: Some(CompactorOptions {
+                poll_interval: Duration::from_secs(3600),
+                commit_compacted_interval: Duration::from_secs(3600),
+                worker: None,
+                ..CompactorOptions::default()
+            }),
+            manifest_poll_interval: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+
+        let db1 = crate::Db::builder(path, backing.clone())
+            .with_settings(settings.clone())
+            .build()
+            .await
+            .expect("first open failed");
+        db1.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+
+        let counting = Arc::new(CountingGatedStore::new(backing.clone()));
+        let db2 = crate::Db::builder(path, counting.clone())
+            .with_settings(settings)
+            .build()
+            .await
+            .expect("second open failed");
+        let counts = counting.counts();
+        db2.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            counts.compactions_put, 1,
+            "reopening a DB with no scheduled or trimmable compactions must write only 1 compactions object"
+        );
     }
 }

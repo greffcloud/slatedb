@@ -137,10 +137,8 @@ impl CompactorStateWriter {
         rand: Arc<DbRand>,
         expected_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
-        let stored_manifest =
-            StoredManifest::load(manifest_store.clone(), system_clock.clone()).await?;
         let (manifest, mut compactions) = Self::fence(
-            stored_manifest,
+            manifest_store,
             compactions_store,
             system_clock.clone(),
             options,
@@ -150,6 +148,7 @@ impl CompactorStateWriter {
         let dirty_manifest = manifest.prepare_dirty()?;
         let dirty_compactions = loop {
             let mut dirty_compactions = compactions.prepare_dirty()?;
+            let mut changed = false;
             // Reset unclaimed scheduled compactions back to submitted on restart.
             // Scheduled compactions have no worker yet, so they always reset.
             // Stale Running compactions are left alone here: reclaim_stale_workers
@@ -159,11 +158,20 @@ impl CompactorStateWriter {
                 if matches!(c.status(), CompactionStatus::Scheduled) {
                     c.set_status(CompactionStatus::Submitted);
                     c.set_worker(None);
+                    changed = true;
                 }
             });
+            let before_retain = dirty_compactions.value.iter().count();
             dirty_compactions.value.retain_active_and_last_finished();
-            match compactions.update(dirty_compactions.clone()).await {
-                Ok(()) => break dirty_compactions,
+            if dirty_compactions.value.iter().count() != before_retain {
+                changed = true;
+            }
+            // Skip the extra write when startup cleanup leaves `.compactions` unchanged.
+            if !changed {
+                break dirty_compactions;
+            }
+            match compactions.update(dirty_compactions).await {
+                Ok(()) => break compactions.prepare_dirty()?,
                 Err(err) if err.is_sequenced_write_conflict() => {
                     compactions.refresh().await?;
                 }
@@ -181,31 +189,47 @@ impl CompactorStateWriter {
     }
 
     async fn fence(
-        stored_manifest: StoredManifest,
+        manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         system_clock: Arc<dyn SystemClock>,
         options: &CompactorOptions,
         expected_epoch: Option<u64>,
     ) -> Result<(FenceableManifest, FenceableCompactions), SlateDBError> {
-        let fenceable_manifest = FenceableManifest::init_compactor(
-            stored_manifest,
-            options.manifest_update_timeout,
-            system_clock.clone(),
-            expected_epoch,
+        // Overlap the read-only compactions load with manifest loading and fencing.
+        // We never write `.compactions` until the manifest fence succeeds.
+        let manifest_fence_fut = async {
+            let stored_manifest =
+                StoredManifest::load(manifest_store, system_clock.clone()).await?;
+            FenceableManifest::init_compactor(
+                stored_manifest,
+                options.manifest_update_timeout,
+                system_clock.clone(),
+                expected_epoch,
+            )
+            .await
+        };
+        let (fenceable_manifest, stored_compactions) = futures::future::try_join(
+            manifest_fence_fut,
+            StoredCompactions::try_load(compactions_store.clone()),
         )
         .await?;
-        let stored_compactions =
-            match StoredCompactions::try_load(compactions_store.clone()).await? {
-                Some(compactions) => compactions,
-                None => {
-                    info!("creating new compactions file [compactor_epoch=0]");
-                    StoredCompactions::create(compactions_store.clone(), 0).await?
+        let stored_compactions = match stored_compactions {
+            Some(compactions) => compactions,
+            None => {
+                info!("creating new compactions file [compactor_epoch=0]");
+                match StoredCompactions::create(compactions_store.clone(), 0).await {
+                    Ok(compactions) => compactions,
+                    Err(err) if err.is_sequenced_write_conflict() => {
+                        StoredCompactions::load(compactions_store).await?
+                    }
+                    Err(err) => return Err(err),
                 }
-            };
+            }
+        };
         let fenceable_compactions = FenceableCompactions::init_with_epoch(
             stored_compactions,
             options.manifest_update_timeout,
-            system_clock.clone(),
+            system_clock,
             fenceable_manifest.local_epoch(),
         )
         .await?;
@@ -1218,5 +1242,174 @@ mod tests {
         // So we do +1 for the first checkpoint, +1 for the external update, and +2 for
         // the successful retry.
         assert_eq!(final_id, start_id + 4);
+    }
+
+    #[tokio::test]
+    async fn test_new_skips_redundant_compactions_update_when_unchanged() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifest_store = Arc::new(ManifestStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&object_store),
+        ));
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&object_store),
+        ));
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+
+        StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            system_clock.clone(),
+        )
+        .await
+        .unwrap();
+
+        let options = CompactorOptions::default();
+        let rand = Arc::new(DbRand::new(7));
+
+        // First open creates compactions v1 (epoch 0) and fences it at v2 (epoch 1).
+        let _first = CompactorStateWriter::new(
+            manifest_store.clone(),
+            compactions_store.clone(),
+            system_clock.clone(),
+            &options,
+            Arc::clone(&rand),
+            None,
+        )
+        .await
+        .unwrap();
+        let id_after_first = compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(id_after_first, 2);
+
+        // Reopening with no Scheduled or trimmable entries writes only one compactions file.
+        let _second = CompactorStateWriter::new(
+            manifest_store,
+            compactions_store.clone(),
+            system_clock,
+            &options,
+            rand,
+            None,
+        )
+        .await
+        .unwrap();
+        let id_after_second = compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            id_after_second,
+            id_after_first + 1,
+            "reopening unchanged compactions must write only one object"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fence_writes_manifest_before_compactions() {
+        let inner_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifest_store = Arc::new(ManifestStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&inner_store),
+        ));
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&inner_store),
+        ));
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+
+        StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            system_clock.clone(),
+        )
+        .await
+        .unwrap();
+        StoredCompactions::create(compactions_store.clone(), 0)
+            .await
+            .unwrap();
+
+        let gated = Arc::new(GatedObjectStore::new(Arc::clone(&inner_store)));
+        let gated_manifest_store = Arc::new(ManifestStore::new(
+            &Path::from(ROOT),
+            gated.clone() as Arc<dyn ObjectStore>,
+        ));
+        let gated_compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from(ROOT),
+            gated.clone() as Arc<dyn ObjectStore>,
+        ));
+
+        // Block the manifest fence PUT and verify no compactions PUT arrives before it finishes.
+        gated.put_opts_gate.close();
+        let task = tokio::spawn({
+            let options = CompactorOptions::default();
+            let clock = system_clock.clone();
+            async move {
+                CompactorStateWriter::new(
+                    gated_manifest_store,
+                    gated_compactions_store,
+                    clock,
+                    &options,
+                    Arc::new(DbRand::new(7)),
+                    None,
+                )
+                .await
+            }
+        });
+
+        gated.put_opts_gate.wait_for_arrivals(1).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            gated.put_opts_gate.arrivals(),
+            1,
+            "compactions write must wait until the manifest fence completes"
+        );
+        assert_eq!(
+            compactions_store
+                .read_latest_compactions()
+                .await
+                .unwrap()
+                .compactions
+                .compactor_epoch,
+            0
+        );
+
+        // Admit the manifest fence PUT only; manifest must reach epoch 1 before compactions PUT.
+        gated.put_opts_gate.admit(1);
+        gated.put_opts_gate.wait_for_arrivals(2).await;
+        assert_eq!(
+            manifest_store
+                .read_latest_manifest()
+                .await
+                .unwrap()
+                .manifest
+                .compactor_epoch,
+            1
+        );
+        assert_eq!(
+            compactions_store
+                .read_latest_compactions()
+                .await
+                .unwrap()
+                .compactions
+                .compactor_epoch,
+            0
+        );
+
+        gated.put_opts_gate.release();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            compactions_store
+                .read_latest_compactions()
+                .await
+                .unwrap()
+                .compactions
+                .compactor_epoch,
+            1
+        );
     }
 }

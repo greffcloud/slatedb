@@ -639,6 +639,106 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     }
 }
 
+/// Parameters needed to construct [`CompactorEventHandler`] inside its background task.
+pub(crate) struct DeferredCompactorInit {
+    pub(crate) manifest_store: Arc<ManifestStore>,
+    pub(crate) compactions_store: Arc<CompactionsStore>,
+    pub(crate) options: Arc<CompactorOptions>,
+    pub(crate) scheduler: Arc<dyn CompactionScheduler + Send + Sync>,
+    pub(crate) rand: Arc<DbRand>,
+    pub(crate) stats: Arc<CompactionStats>,
+    pub(crate) system_clock: Arc<dyn SystemClock>,
+    pub(crate) recorder: MetricsRecorderHelper,
+    pub(crate) expected_epoch: Option<u64>,
+    pub(crate) ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+/// Lazily initialized wrapper around [`CompactorEventHandler`].
+///
+/// Defers [`CompactorStateWriter::new`] from `DbBuilder::build` into [`MessageHandler::init`].
+pub(crate) enum DeferredCompactorEventHandler {
+    Uninitialized(DeferredCompactorInit),
+    Ready(Box<CompactorEventHandler>),
+}
+
+impl DeferredCompactorEventHandler {
+    pub(crate) fn new(init: DeferredCompactorInit) -> Self {
+        Self::Uninitialized(init)
+    }
+
+    fn tickers_for_options(options: &CompactorOptions) -> Vec<MessageTickerDef<CompactorMessage>> {
+        vec![
+            MessageTickerDef::new(
+                options.poll_interval,
+                Box::new(|| CompactorMessage::PollManifest),
+            ),
+            MessageTickerDef::new(
+                Duration::from_secs(10),
+                Box::new(|| CompactorMessage::LogStats),
+            ),
+            MessageTickerDef::new(
+                options.commit_compacted_interval,
+                Box::new(|| CompactorMessage::CommitCompacted),
+            ),
+        ]
+    }
+}
+
+#[async_trait]
+impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
+    async fn init(&mut self) -> Result<(), SlateDBError> {
+        let Self::Uninitialized(cfg) = self else {
+            return Ok(());
+        };
+        // Borrow `cfg` across `.await` so cancellation leaves `self` valid.
+        let handler = CompactorEventHandler::new(
+            cfg.manifest_store.clone(),
+            cfg.compactions_store.clone(),
+            cfg.options.clone(),
+            cfg.scheduler.clone(),
+            cfg.rand.clone(),
+            cfg.stats.clone(),
+            cfg.system_clock.clone(),
+            cfg.recorder.clone(),
+            cfg.expected_epoch,
+        )
+        .await?;
+        if let Some(ready_tx) = cfg.ready_tx.as_ref() {
+            let _ = ready_tx.send(true);
+        }
+        *self = Self::Ready(Box::new(handler));
+        Ok(())
+    }
+
+    fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
+        match self {
+            Self::Ready(handler) => handler.tickers(),
+            Self::Uninitialized(cfg) => Self::tickers_for_options(&cfg.options),
+        }
+    }
+
+    async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
+        if matches!(self, Self::Uninitialized(_)) {
+            self.init().await?;
+        }
+        match self {
+            Self::Ready(handler) => handler.handle(message).await,
+            Self::Uninitialized(_) => unreachable!("init must transition handler to Ready"),
+        }
+    }
+
+    async fn cleanup(
+        &mut self,
+        messages: BoxStream<'async_trait, CompactorMessage>,
+        result: Result<(), SlateDBError>,
+    ) -> Result<(), SlateDBError> {
+        match self {
+            Self::Ready(handler) => handler.cleanup(messages, result).await,
+            Self::Uninitialized(_) => Ok(()),
+        }
+    }
+}
+
 impl CompactorEventHandler {
     pub(crate) async fn new(
         manifest_store: Arc<ManifestStore>,

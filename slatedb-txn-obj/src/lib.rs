@@ -525,6 +525,28 @@ impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
     }
 }
 
+impl<T: Clone + Send + Sync> SimpleTransactionalObject<T, MonotonicId> {
+    /// Loads the latest object using `hint_id` as an optimistic starting version.
+    ///
+    /// Returns `Ok(None)` when no object exists in storage. Falls back to a full latest read if
+    /// `hint_id` is missing, stale, or behind the durable boundary.
+    pub async fn try_load_with_hint(
+        store: Arc<dyn SequencedStorageProtocol<T>>,
+        hint_id: MonotonicId,
+    ) -> Result<Option<SimpleTransactionalObject<T, MonotonicId>>, TransactionalObjectError> {
+        let Some((id, val)) = store.try_read_latest_with_hint(hint_id).await? else {
+            return Ok(None);
+        };
+        let ops: Arc<dyn TransactionalStorageProtocol<T, MonotonicId>> = store;
+        Ok(Some(SimpleTransactionalObject {
+            id,
+            object: val,
+            ops,
+            invariants: Vec::new(),
+        }))
+    }
+}
+
 #[async_trait::async_trait]
 impl<T: Clone + Send + Sync, Id: Clone + PartialEq + Send + Sync> TransactionalObject<T, Id>
     for SimpleTransactionalObject<T, Id>
@@ -545,11 +567,10 @@ impl<T: Clone + Send + Sync, Id: Clone + PartialEq + Send + Sync> TransactionalO
     }
 
     async fn refresh(&mut self) -> Result<&T, TransactionalObjectError> {
-        let Some((id, new_val)) = self.ops.try_read_latest().await? else {
-            return Err(TransactionalObjectError::InvalidObjectState);
-        };
-        self.id = id;
-        self.object = new_val;
+        if let Some((id, new_val)) = self.ops.try_read_latest_after(&self.id).await? {
+            self.id = id;
+            self.object = new_val;
+        }
         Ok(&self.object)
     }
 
@@ -585,6 +606,24 @@ pub trait TransactionalStorageProtocol<T, Id>: Send + Sync {
     /// Read the latest version of the object and return it along with its version ID. If no
     /// object is found, returns `Ok(None)`
     async fn try_read_latest(&self) -> Result<Option<(Id, T)>, TransactionalObjectError>;
+
+    /// Reads the latest version when the caller already holds `current_id`.
+    ///
+    /// Returns `Ok(Some((id, value)))` when storage holds a newer version, or `Ok(None)` when
+    /// `current_id` is still the latest valid version. Returns
+    /// [`TransactionalObjectError::InvalidObjectState`] when storage holds no version.
+    async fn try_read_latest_after(
+        &self,
+        _current_id: &Id,
+    ) -> Result<Option<(Id, T)>, TransactionalObjectError>
+    where
+        Id: Sync,
+    {
+        match self.try_read_latest().await? {
+            Some(latest) => Ok(Some(latest)),
+            None => Err(TransactionalObjectError::InvalidObjectState),
+        }
+    }
 }
 
 /// A durable inclusive high-watermark for a sequenced object namespace.
@@ -655,6 +694,72 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
         id: MonotonicId,
     ) -> Result<Option<T>, TransactionalObjectError>;
 
+    /// Reads a version ID that a listing just observed in storage.
+    ///
+    /// Implementations may reuse a matching process-local cache entry. Do not insert into a
+    /// process-local cache here because callers race this read with a durable boundary check.
+    async fn try_read_listed_unchecked(
+        &self,
+        id: MonotonicId,
+    ) -> Result<Option<T>, TransactionalObjectError> {
+        self.try_read_unchecked(id).await
+    }
+
+    /// Reads the latest version using `hint_id` as an optimistic starting version.
+    ///
+    /// Runs `try_read_unchecked(hint_id)`, `list(Excluded(hint_id), Unbounded)`, and
+    /// `check(hint_id)` concurrently. If `list` is empty, `hint_id` exists, and `check(hint_id)`
+    /// passes, returns `hint_id` in one round trip. If `list` returns higher IDs, reads and
+    /// checks the highest listed ID directly. Falls back to
+    /// [`TransactionalStorageProtocol::try_read_latest`] when the hint is missing, stale, or
+    /// behind the durable boundary.
+    async fn try_read_latest_with_hint(
+        &self,
+        hint_id: MonotonicId,
+    ) -> Result<Option<(MonotonicId, T)>, TransactionalObjectError> {
+        let (read_res, files_res, check_res) = futures::future::join3(
+            self.try_read_unchecked(hint_id),
+            self.list(Bound::Excluded(hint_id), Bound::Unbounded),
+            self.check(hint_id),
+        )
+        .await;
+        let files = files_res?;
+
+        if let Some(latest_file) = files.last() {
+            let (latest_read_res, latest_check_res) = futures::future::join(
+                self.try_read_listed_unchecked(latest_file.id),
+                self.check(latest_file.id),
+            )
+            .await;
+            return match (latest_read_res?, latest_check_res) {
+                (Some(value), Ok(())) => Ok(Some((latest_file.id, value))),
+                (None, Ok(())) => {
+                    warn!(
+                        "listed file missing on hinted read, falling back to latest read [id={:?}]",
+                        latest_file.id,
+                    );
+                    self.try_read_latest().await
+                }
+                (_, Err(TransactionalObjectError::ObjectVersionExists)) => {
+                    warn!(
+                        "hinted read behind boundary, falling back to latest read [id={:?}]",
+                        latest_file.id,
+                    );
+                    self.try_read_latest().await
+                }
+                (_, Err(err)) => Err(err),
+            };
+        }
+
+        match (read_res?, check_res) {
+            (Some(value), Ok(())) => Ok(Some((hint_id, value))),
+            (None, Ok(())) | (_, Err(TransactionalObjectError::ObjectVersionExists)) => {
+                self.try_read_latest().await
+            }
+            (_, Err(err)) => Err(err),
+        }
+    }
+
     /// List stored object versions in ascending ID order over the supplied ID bounds.
     ///
     /// The returned metadata describes versions that are physically present in storage. This method
@@ -722,6 +827,73 @@ where
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+
+    async fn try_read_latest_after(
+        &self,
+        current_id: &MonotonicId,
+    ) -> Result<Option<(MonotonicId, T)>, TransactionalObjectError> {
+        let mut min_id = *current_id;
+        let mut saw_boundary_violation = false;
+        loop {
+            // Check versions strictly after `min_id`. On the first pass, check the durable
+            // boundary for `current_id` concurrently so an unchanged refresh takes one round trip
+            // and zero object GETs.
+            let (files, check_current) = if min_id == *current_id && !saw_boundary_violation {
+                let (files_res, check_res) = futures::future::join(
+                    self.list(Bound::Excluded(min_id), Bound::Unbounded),
+                    self.check(min_id),
+                )
+                .await;
+                (files_res?, Some(check_res))
+            } else {
+                (
+                    self.list(Bound::Excluded(min_id), Bound::Unbounded).await?,
+                    None,
+                )
+            };
+
+            if let Some(latest_file) = files.last() {
+                let (read_res, check_res) = futures::future::join(
+                    self.try_read_listed_unchecked(latest_file.id),
+                    self.check(latest_file.id),
+                )
+                .await;
+                match (read_res?, check_res) {
+                    (Some(value), Ok(())) => return Ok(Some((latest_file.id, value))),
+                    (None, Ok(())) => {
+                        warn!(
+                            "listed file missing on refresh, retrying [id={:?}]",
+                            latest_file.id,
+                        );
+                        continue;
+                    }
+                    (_, Err(TransactionalObjectError::ObjectVersionExists)) => {
+                        warn!("sequenced refresh behind boundary: id={:?}", latest_file.id);
+                        min_id = latest_file.id;
+                        saw_boundary_violation = true;
+                        continue;
+                    }
+                    (_, Err(err)) => return Err(err),
+                }
+            }
+
+            if let Some(check_res) = check_current {
+                match check_res {
+                    Ok(()) => return Ok(None),
+                    Err(TransactionalObjectError::ObjectVersionExists) => {
+                        // Re-list strictly after observing the boundary violation in case a newer
+                        // version and GC boundary advance raced with the initial list.
+                        warn!("sequenced refresh behind boundary: id={min_id:?}");
+                        saw_boundary_violation = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            return Err(TransactionalObjectError::ObjectVersionExists);
         }
     }
 }
