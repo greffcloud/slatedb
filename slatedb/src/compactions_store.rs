@@ -189,14 +189,24 @@ pub(crate) struct CompactionsStore {
 
 impl CompactionsStore {
     pub(crate) fn new(root_path: &Path, object_store: Arc<dyn ObjectStore>) -> Self {
-        let inner: Arc<dyn SequencedStorageProtocol<Compactions>> =
-            Arc::new(ObjectStoreSequencedStorageProtocol::<Compactions>::new(
+        Self::new_with_boundary_files(root_path, object_store, true)
+    }
+
+    pub(crate) fn new_with_boundary_files(
+        root_path: &Path,
+        object_store: Arc<dyn ObjectStore>,
+        boundary_files_enabled: bool,
+    ) -> Self {
+        let inner: Arc<dyn SequencedStorageProtocol<Compactions>> = Arc::new(
+            ObjectStoreSequencedStorageProtocol::<Compactions>::new(
                 root_path,
                 object_store,
                 "compactions",
                 "compactions",
                 Box::new(FlatBufferCompactionsCodec {}),
-            ));
+            )
+            .with_boundary_files_enabled(boundary_files_enabled),
+        );
         Self { inner }
     }
 

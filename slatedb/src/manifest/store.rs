@@ -576,14 +576,24 @@ pub(crate) struct ManifestStore {
 
 impl ManifestStore {
     pub(crate) fn new(root_path: &Path, object_store: Arc<dyn ObjectStore>) -> Self {
-        let inner: Arc<dyn SequencedStorageProtocol<Manifest>> =
-            Arc::new(ObjectStoreSequencedStorageProtocol::<Manifest>::new(
+        Self::new_with_boundary_files(root_path, object_store, true)
+    }
+
+    pub(crate) fn new_with_boundary_files(
+        root_path: &Path,
+        object_store: Arc<dyn ObjectStore>,
+        boundary_files_enabled: bool,
+    ) -> Self {
+        let inner: Arc<dyn SequencedStorageProtocol<Manifest>> = Arc::new(
+            ObjectStoreSequencedStorageProtocol::<Manifest>::new(
                 root_path,
                 object_store,
                 "manifest",
                 "manifest",
                 Box::new(FlatBufferManifestCodec {}),
-            ));
+            )
+            .with_boundary_files_enabled(boundary_files_enabled),
+        );
         Self { inner }
     }
 

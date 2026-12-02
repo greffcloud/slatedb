@@ -666,13 +666,26 @@ impl<P: Into<Path>> DbBuilder<P> {
         };
 
         // Setup the manifest store and load latest manifest
-        let manifest_store = Arc::new(ManifestStore::new(
+        let boundary_files_enabled = self
+            .gc_builder
+            .as_ref()
+            .map(|gc| gc.options.boundary_files_enabled)
+            .or_else(|| {
+                self.settings
+                    .garbage_collector_options
+                    .as_ref()
+                    .map(|gc| gc.boundary_files_enabled)
+            })
+            .unwrap_or(true);
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_files(
             &path,
             retrying_main_object_store.clone(),
+            boundary_files_enabled,
         ));
-        let compactions_store = Arc::new(CompactionsStore::new(
+        let compactions_store = Arc::new(CompactionsStore::new_with_boundary_files(
             &path,
             retrying_main_object_store.clone(),
+            boundary_files_enabled,
         ));
         let latest_manifest = match self.manifest_id_hint {
             Some(hint_id) => {
@@ -1303,13 +1316,15 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
                 self.options.object_store_max_retries,
             )
         });
-        let manifest_store = Arc::new(ManifestStore::new(
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_files(
             &path,
             retrying_main_object_store.clone(),
+            self.options.boundary_files_enabled,
         ));
-        let compactions_store = Arc::new(CompactionsStore::new(
+        let compactions_store = Arc::new(CompactionsStore::new_with_boundary_files(
             &path,
             retrying_main_object_store.clone(),
+            self.options.boundary_files_enabled,
         ));
         let table_store = Arc::new(TableStore::new(
             retrying_main_object_store.clone(),
@@ -4142,5 +4157,78 @@ mod tests {
             counts.compactions_put, 1,
             "reopening a DB with no scheduled or trimmable compactions must write only 1 compactions object"
         );
+    }
+
+    #[tokio::test]
+    async fn test_db_builder_boundary_files_disabled_survives_manifest_gc_gap() {
+        use crate::config::{CloseOptions, GarbageCollectorOptions};
+        use std::time::Duration;
+
+        let path = "boundary-disabled-gc-gap";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let settings = Settings {
+            garbage_collector_options: Some(GarbageCollectorOptions {
+                manifest_options: None,
+                wal_options: None,
+                compacted_options: None,
+                compactions_options: None,
+                boundary_files_enabled: false,
+                ..GarbageCollectorOptions::default()
+            }),
+            compactor_options: None,
+            manifest_poll_interval: Duration::from_millis(20),
+            ..Settings::default()
+        };
+
+        let db = crate::Db::builder(path, backing.clone())
+            .with_settings(settings)
+            .build()
+            .await
+            .expect("db build failed");
+        let start_id = db.current_manifest_id();
+        let mut status_rx = db.subscribe();
+
+        // Externally write start_id + 1 and start_id + 2, then delete start_id + 1 WITHOUT
+        // advancing the boundary file (mirroring GC with boundary_files_enabled = false).
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_files(
+            &Path::from(path),
+            backing,
+            false,
+        ));
+        let clock = Arc::new(DefaultSystemClock::new());
+        let mut external = StoredManifest::load(manifest_store.clone(), clock)
+            .await
+            .unwrap();
+        external
+            .update(external.prepare_dirty().unwrap())
+            .await
+            .unwrap();
+        let deleted_id = external.id();
+        assert_eq!(deleted_id, start_id + 1);
+        external
+            .update(external.prepare_dirty().unwrap())
+            .await
+            .unwrap();
+        let latest_id = external.id();
+        assert_eq!(latest_id, start_id + 2);
+        manifest_store
+            .delete_manifest_unchecked(deleted_id)
+            .await
+            .unwrap();
+
+        // The running DB's manifest poll must skip GET(start_id + 1) probing and observe
+        // latest_id across the GC gap even though no boundary file exists.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            status_rx.wait_for(|s| s.current_manifest.id() >= latest_id),
+        )
+        .await
+        .expect("timed out waiting for DB to observe manifest across GC gap without boundary file")
+        .expect("status channel closed unexpectedly");
+        assert_eq!(db.current_manifest_id(), latest_id);
+
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .expect("db close failed");
     }
 }

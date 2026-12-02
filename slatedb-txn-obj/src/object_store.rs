@@ -38,6 +38,7 @@ pub struct ObjectStoreSequencedStorageProtocol<T> {
     file_suffix: &'static str,
     boundary: Arc<dyn BoundaryObject>,
     latest: Mutex<Option<(MonotonicId, Bytes)>>,
+    boundary_files_enabled: bool,
 }
 
 impl<T> ObjectStoreSequencedStorageProtocol<T> {
@@ -78,7 +79,17 @@ impl<T> ObjectStoreSequencedStorageProtocol<T> {
             file_suffix,
             boundary,
             latest: Mutex::new(None),
+            boundary_files_enabled: true,
         }
+    }
+
+    /// Configures whether GC advances the durable boundary before deleting old versions.
+    ///
+    /// Defaults to `true`. Set this to `false` when GC deletes old versions without updating the
+    /// boundary object. Latest reads and refreshes then list storage instead of probing `id + 1`.
+    pub fn with_boundary_files_enabled(mut self, enabled: bool) -> Self {
+        self.boundary_files_enabled = enabled;
+        self
     }
 
     fn path_for(&self, id: MonotonicId) -> Path {
@@ -421,33 +432,35 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
     async fn try_read_latest_unchecked(
         &self,
     ) -> Result<Option<(MonotonicId, T)>, TransactionalObjectError> {
-        let cached = self.latest.lock().clone();
-        if let Some((mut id, mut bytes)) = cached {
-            for _ in 0..MAX_PROBES {
-                let next_id = id.next();
-                match self.try_read_bytes_unchecked(next_id).await? {
-                    Some(next_bytes) => {
-                        id = next_id;
-                        bytes = next_bytes;
-                        self.maybe_cache_latest(id, bytes.clone());
-                    }
-                    // IDs are consecutive, so a missing successor means the
-                    // cached object is the latest version.
-                    None => {
-                        return self
-                            .codec
-                            .decode(&bytes)
-                            .map(|value| Some((id, value)))
-                            .map_err(CallbackError);
+        if self.boundary_files_enabled {
+            let cached = self.latest.lock().clone();
+            if let Some((mut id, mut bytes)) = cached {
+                for _ in 0..MAX_PROBES {
+                    let next_id = id.next();
+                    match self.try_read_bytes_unchecked(next_id).await? {
+                        Some(next_bytes) => {
+                            id = next_id;
+                            bytes = next_bytes;
+                            self.maybe_cache_latest(id, bytes.clone());
+                        }
+                        // IDs are consecutive, so a missing successor means the
+                        // cached object is the latest version.
+                        None => {
+                            return self
+                                .codec
+                                .decode(&bytes)
+                                .map(|value| Some((id, value)))
+                                .map_err(CallbackError);
+                        }
                     }
                 }
+                debug!(
+                    "latest read probe limit reached, falling back to list [directory={}, last_seen_id={}, probes={}]",
+                    self.dir_path,
+                    id.id(),
+                    MAX_PROBES,
+                );
             }
-            debug!(
-                "latest read probe limit reached, falling back to list [directory={}, last_seen_id={}, probes={}]",
-                self.dir_path,
-                id.id(),
-                MAX_PROBES,
-            );
         }
 
         loop {
@@ -495,6 +508,10 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         }
     }
 
+    fn boundary_files_enabled(&self) -> bool {
+        self.boundary_files_enabled
+    }
+
     async fn try_read_latest_after_checked(
         &self,
         current_id: MonotonicId,
@@ -502,31 +519,36 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         let mut min_id = current_id;
         let mut prefetched: Option<(MonotonicId, Bytes)> = None;
         let mut saw_boundary_violation = false;
+        let skip_pass1 = !self.boundary_files_enabled || current_id.checked_next().is_none();
 
-        // Pass 1: probe `current_id + 1` in parallel with `check(current_id)` so an idle refresh
-        // finishes in one round trip at GET pricing with zero directory listings.
-        if let Some(next_id) = current_id.checked_next() {
-            let (next_res, check_res) = futures::future::join(
-                self.read_cached_or_fetch_bytes(next_id),
-                self.check(current_id),
-            )
-            .await;
-            match (next_res?, check_res) {
-                (None, Ok(())) => return Ok(None),
-                (Some(bytes), Ok(()))
-                | (Some(bytes), Err(TransactionalObjectError::ObjectVersionExists)) => {
-                    prefetched = Some((next_id, bytes));
+        // Pass 1: when boundary files are enabled, probe `current_id + 1` in parallel with
+        // `check(current_id)` so an idle refresh finishes in one round trip at GET pricing with
+        // zero directory listings.
+        if !skip_pass1 {
+            if let Some(next_id) = current_id.checked_next() {
+                let (next_res, check_res) = futures::future::join(
+                    self.read_cached_or_fetch_bytes(next_id),
+                    self.check(current_id),
+                )
+                .await;
+                match (next_res?, check_res) {
+                    (None, Ok(())) => return Ok(None),
+                    (Some(bytes), Ok(()))
+                    | (Some(bytes), Err(TransactionalObjectError::ObjectVersionExists)) => {
+                        prefetched = Some((next_id, bytes));
+                    }
+                    (None, Err(TransactionalObjectError::ObjectVersionExists)) => {
+                        warn!("sequenced refresh behind boundary: id={current_id:?}");
+                        saw_boundary_violation = true;
+                    }
+                    (_, Err(err)) => return Err(err),
                 }
-                (None, Err(TransactionalObjectError::ObjectVersionExists)) => {
-                    warn!("sequenced refresh behind boundary: id={current_id:?}");
-                    saw_boundary_violation = true;
-                }
-                (_, Err(err)) => return Err(err),
             }
         }
 
         // Pass 2: list versions strictly above `min_id` when a successor exists, `current_id`
-        // failed the boundary check, or `current_id` is `u64::MAX`.
+        // failed the boundary check, `boundary_files_enabled` is `false`, or `current_id` is
+        // `u64::MAX`.
         loop {
             let (files, prefetched_with_check) =
                 if let Some((prefetched_id, bytes)) = prefetched.take() {
@@ -536,10 +558,7 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
                     )
                     .await;
                     (files_res?, Some((prefetched_id, bytes, check_res)))
-                } else if min_id == current_id
-                    && current_id.checked_next().is_none()
-                    && !saw_boundary_violation
-                {
+                } else if skip_pass1 && min_id == current_id && !saw_boundary_violation {
                     let (files_res, check_res) = futures::future::join(
                         self.list(Bound::Excluded(min_id), Unbounded),
                         self.check(min_id),
@@ -562,26 +581,26 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
                     (self.list(Bound::Excluded(min_id), Unbounded).await?, None)
                 };
 
-            if let Some(latest_file) = files.last() {
-                if let Some((prefetched_id, bytes, check_res)) = prefetched_with_check {
-                    if latest_file.id == prefetched_id {
-                        match check_res {
-                            Ok(()) => {
-                                let value = self.codec.decode(&bytes).map_err(CallbackError)?;
-                                self.maybe_cache_latest(prefetched_id, bytes);
-                                return Ok(Some((prefetched_id, value)));
-                            }
-                            Err(TransactionalObjectError::ObjectVersionExists) => {
-                                warn!("sequenced refresh behind boundary: id={prefetched_id:?}");
-                                min_id = prefetched_id;
-                                saw_boundary_violation = true;
-                                continue;
-                            }
-                            Err(err) => return Err(err),
+            if let Some((prefetched_id, bytes, check_res)) = prefetched_with_check {
+                if files.last().is_none_or(|f| f.id <= prefetched_id) {
+                    match check_res {
+                        Ok(()) => {
+                            let value = self.codec.decode(&bytes).map_err(CallbackError)?;
+                            self.maybe_cache_latest(prefetched_id, bytes);
+                            return Ok(Some((prefetched_id, value)));
                         }
+                        Err(TransactionalObjectError::ObjectVersionExists) => {
+                            warn!("sequenced refresh behind boundary: id={prefetched_id:?}");
+                            min_id = prefetched_id;
+                            saw_boundary_violation = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
+            }
 
+            if let Some(latest_file) = files.last() {
                 let (read_res, check_res) = futures::future::join(
                     self.read_cached_or_fetch_bytes(latest_file.id),
                     self.check(latest_file.id),
@@ -1578,6 +1597,7 @@ mod tests {
                 "test",
             )),
             latest: parking_lot::Mutex::new(None),
+            boundary_files_enabled: true,
         };
 
         let latest = store.try_read_latest().await.unwrap().unwrap();
@@ -2003,6 +2023,7 @@ mod tests {
             file_suffix: "val",
             boundary: Arc::new(CountingBoundary::new(0)),
             latest: parking_lot::Mutex::new(None),
+            boundary_files_enabled: true,
         });
 
         let mut obj = SimpleTransactionalObject {
@@ -2156,6 +2177,166 @@ mod tests {
         assert_eq!(
             Some(MonotonicId::new(3)),
             cold_store_future.latest.lock().as_ref().map(|(id, _)| *id)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refresh_across_gc_gap_without_boundary_files_enabled() {
+        let counting_store = Arc::new(CountingGetStore::new());
+        let object_store: Arc<dyn ObjectStore> = counting_store.clone();
+        let store_a = Arc::new(
+            ObjectStoreSequencedStorageProtocol::new(
+                &Path::from("/root"),
+                object_store.clone(),
+                "test",
+                "val",
+                Box::new(TestValCodec),
+            )
+            .with_boundary_files_enabled(false),
+        );
+        let store_b = Arc::new(
+            ObjectStoreSequencedStorageProtocol::new(
+                &Path::from("/root"),
+                object_store,
+                "test",
+                "val",
+                Box::new(TestValCodec),
+            )
+            .with_boundary_files_enabled(false),
+        );
+
+        let mut obj_a = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store_a) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 1,
+                payload: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(1, obj_a.id());
+
+        // Write versions 2 and 3, then delete version 2 WITHOUT advancing the boundary file.
+        store_b
+            .write(
+                Some(MonotonicId::new(1)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 20,
+                },
+            )
+            .await
+            .unwrap();
+        store_b
+            .write(
+                Some(MonotonicId::new(2)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 30,
+                },
+            )
+            .await
+            .unwrap();
+        store_b.delete_unchecked(MonotonicId::new(2)).await.unwrap();
+
+        counting_store.reset_counts();
+        let refreshed = obj_a.refresh().await.unwrap();
+        assert_eq!(30, refreshed.payload);
+        assert_eq!(3, obj_a.id());
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            Some(MonotonicId::new(3)),
+            store_a.latest.lock().as_ref().map(|(id, _)| *id)
+        );
+
+        // Verify try_read_latest also handles a GC gap without boundary files when cache is warm.
+        store_b
+            .write(
+                Some(MonotonicId::new(3)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 40,
+                },
+            )
+            .await
+            .unwrap();
+        store_b
+            .write(
+                Some(MonotonicId::new(4)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 50,
+                },
+            )
+            .await
+            .unwrap();
+        store_b.delete_unchecked(MonotonicId::new(4)).await.unwrap();
+        let latest = store_a.try_read_latest().await.unwrap().unwrap();
+        assert_eq!(MonotonicId::new(5), latest.0);
+        assert_eq!(50, latest.1.payload);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_keeps_verified_pass1_prefetch_when_pass2_list_lags() {
+        let counting_store = Arc::new(CountingGetStore::new());
+        let object_store: Arc<dyn ObjectStore> = counting_store.clone();
+        let store_a = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            object_store.clone(),
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+        let store_b = Arc::new(ObjectStoreSequencedStorageProtocol::new(
+            &Path::from("/root"),
+            object_store,
+            "test",
+            "val",
+            Box::new(TestValCodec),
+        ));
+
+        let mut obj_a = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store_a) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 1,
+                payload: 10,
+            },
+        )
+        .await
+        .unwrap();
+        store_b
+            .write(
+                Some(MonotonicId::new(1)),
+                &TestVal {
+                    epoch: 1,
+                    payload: 20,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Simulate an eventually-consistent store whose Pass 2 listing lags and returns empty
+        // even though Pass 1 GET(2) and check(2) both succeeded.
+        counting_store.reset_counts();
+        counting_store.list_empty.store(true, Ordering::SeqCst);
+        let refreshed = obj_a.refresh().await.unwrap();
+        counting_store.list_empty.store(false, Ordering::SeqCst);
+
+        assert_eq!(20, refreshed.payload);
+        assert_eq!(2, obj_a.id());
+        assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            counting_store.list_with_offset_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(1, counting_store.object_get_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            Some(MonotonicId::new(2)),
+            store_a.latest.lock().as_ref().map(|(id, _)| *id)
         );
     }
 }

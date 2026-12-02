@@ -616,10 +616,13 @@ pub trait TransactionalStorageProtocol<T, Id>: Send + Sync {
     /// Returns `Ok(Some((id, value)))` when storage holds a newer version, or `Ok(None)` when
     /// `current_id` remains the latest valid version. The default implementation calls
     /// [`Self::try_read_latest`] and returns [`TransactionalObjectError::InvalidObjectState`] if
-    /// storage holds no version. Sequenced implementations assume `current_id` exists and return
-    /// `Ok(None)` without re-reading it when no higher version exists above the boundary. They
-    /// return [`TransactionalObjectError::ObjectVersionExists`] if `current_id` is at or below
-    /// the boundary with no valid higher version.
+    /// storage holds no version. When `boundary_files_enabled()` is `true`, sequenced
+    /// implementations probe `current_id + 1` in parallel with `check(current_id)`. They return
+    /// `Ok(None)` without re-reading `current_id` when no successor exists above the boundary.
+    /// When `boundary_files_enabled()` is `false`, they list `Bound::Excluded(current_id)`
+    /// directly so GC gaps without boundary files cannot hide newer versions. Sequenced
+    /// implementations return [`TransactionalObjectError::ObjectVersionExists`] if `current_id`
+    /// is at or below the boundary with no valid higher version.
     async fn try_read_latest_after(
         &self,
         _current_id: &Id,
@@ -702,11 +705,22 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
         id: MonotonicId,
     ) -> Result<Option<T>, TransactionalObjectError>;
 
+    /// Reports whether GC advances the durable boundary before deleting old versions.
+    ///
+    /// Defaults to `true`. When `true`, [`Self::try_read_latest_after_checked`] probes
+    /// `current_id + 1` in parallel with `check(current_id)`. When `false`, refresh lists
+    /// `Bound::Excluded(current_id)` directly so GC gaps without boundary files cannot hide newer
+    /// versions.
+    fn boundary_files_enabled(&self) -> bool {
+        true
+    }
+
     /// Reads the latest valid version when the caller already holds `current_id`.
     ///
-    /// Pass 1 probes `current_id + 1` in parallel with `check(current_id)` so an idle refresh
-    /// takes one round trip with zero directory listings. Pass 2 lists versions strictly above
-    /// `current_id` only when a successor exists, `current_id` fails the boundary check, or
+    /// When [`Self::boundary_files_enabled`] is `true`, Pass 1 probes `current_id + 1` in
+    /// parallel with `check(current_id)` so an idle refresh takes one round trip with zero
+    /// directory listings. Pass 2 lists versions strictly above `current_id` when a successor
+    /// exists, `current_id` fails the boundary check, `boundary_files_enabled` is `false`, or
     /// `current_id` is `u64::MAX`.
     async fn try_read_latest_after_checked(
         &self,
@@ -715,22 +729,25 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
         let mut min_id = current_id;
         let mut prefetched: Option<(MonotonicId, T)> = None;
         let mut saw_boundary_violation = false;
+        let skip_pass1 = !self.boundary_files_enabled() || current_id.checked_next().is_none();
 
-        if let Some(next_id) = current_id.checked_next() {
-            let (next_res, check_res) =
-                futures::future::join(self.try_read_unchecked(next_id), self.check(current_id))
-                    .await;
-            match (next_res?, check_res) {
-                (None, Ok(())) => return Ok(None),
-                (Some(value), Ok(()))
-                | (Some(value), Err(TransactionalObjectError::ObjectVersionExists)) => {
-                    prefetched = Some((next_id, value));
+        if !skip_pass1 {
+            if let Some(next_id) = current_id.checked_next() {
+                let (next_res, check_res) =
+                    futures::future::join(self.try_read_unchecked(next_id), self.check(current_id))
+                        .await;
+                match (next_res?, check_res) {
+                    (None, Ok(())) => return Ok(None),
+                    (Some(value), Ok(()))
+                    | (Some(value), Err(TransactionalObjectError::ObjectVersionExists)) => {
+                        prefetched = Some((next_id, value));
+                    }
+                    (None, Err(TransactionalObjectError::ObjectVersionExists)) => {
+                        warn!("sequenced refresh behind boundary: id={current_id:?}");
+                        saw_boundary_violation = true;
+                    }
+                    (_, Err(err)) => return Err(err),
                 }
-                (None, Err(TransactionalObjectError::ObjectVersionExists)) => {
-                    warn!("sequenced refresh behind boundary: id={current_id:?}");
-                    saw_boundary_violation = true;
-                }
-                (_, Err(err)) => return Err(err),
             }
         }
 
@@ -743,10 +760,7 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
                     )
                     .await;
                     (files_res?, Some((prefetched_id, value, check_res)))
-                } else if min_id == current_id
-                    && current_id.checked_next().is_none()
-                    && !saw_boundary_violation
-                {
+                } else if skip_pass1 && min_id == current_id && !saw_boundary_violation {
                     let (files_res, check_res) = futures::future::join(
                         self.list(Bound::Excluded(min_id), Bound::Unbounded),
                         self.check(min_id),
@@ -772,22 +786,22 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
                     )
                 };
 
-            if let Some(latest_file) = files.last() {
-                if let Some((prefetched_id, value, check_res)) = prefetched_with_check {
-                    if latest_file.id == prefetched_id {
-                        match check_res {
-                            Ok(()) => return Ok(Some((prefetched_id, value))),
-                            Err(TransactionalObjectError::ObjectVersionExists) => {
-                                warn!("sequenced refresh behind boundary: id={prefetched_id:?}");
-                                min_id = prefetched_id;
-                                saw_boundary_violation = true;
-                                continue;
-                            }
-                            Err(err) => return Err(err),
+            if let Some((prefetched_id, value, check_res)) = prefetched_with_check {
+                if files.last().is_none_or(|f| f.id <= prefetched_id) {
+                    match check_res {
+                        Ok(()) => return Ok(Some((prefetched_id, value))),
+                        Err(TransactionalObjectError::ObjectVersionExists) => {
+                            warn!("sequenced refresh behind boundary: id={prefetched_id:?}");
+                            min_id = prefetched_id;
+                            saw_boundary_violation = true;
+                            continue;
                         }
+                        Err(err) => return Err(err),
                     }
                 }
+            }
 
+            if let Some(latest_file) = files.last() {
                 let (read_res, check_res) = futures::future::join(
                     self.try_read_unchecked(latest_file.id),
                     self.check(latest_file.id),
