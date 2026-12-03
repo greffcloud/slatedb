@@ -407,14 +407,42 @@ impl DbInner {
         self.memtable_flusher().flush(target).await
     }
 
+    /// Flushes every memtable to L0 and advances the manifest's `replay_after_wal_id` past
+    /// every WAL file whose rows are now in L0.
+    ///
+    /// With the WAL enabled, the flush runs in four steps:
+    /// 1. Cut the WAL on the writer task and wait until the cut is durable.
+    /// 2. Freeze the active memtable on the writer task and take a [`ReplayPoint`]
+    ///    (see [`DbInner::freeze_after_wal_cut`]): every row in a WAL file at or below
+    ///    `replay_point.wal_id` is in an immutable memtable or in L0.
+    /// 3. Flush every immutable memtable to L0.
+    /// 4. Advance `replay_after_wal_id` to `replay_point.wal_id`.
+    ///
+    /// Step 2 records a replay point that includes the cut, so a memtable frozen there flushes
+    /// with an up-to-date `replay_after_wal_id`. Step 4 covers the case where the active memtable
+    /// was empty: a write larger than `l0_sst_size_bytes` freezes its memtable right after the
+    /// WAL append, before the WAL file is durable, so that memtable records an older WAL file and
+    /// nothing else advances the replay point.
+    ///
+    /// Writes can continue while the flush runs on an open database. A write applied after step
+    /// 2 goes to a WAL file above `replay_point.wal_id`, because the cut of step 1 put every
+    /// later row in a higher file, so step 4 never skips it. Step 3 resolves its target after
+    /// step 2, so it covers every immutable memtable that existed at step 2.
     pub(crate) async fn flush_memtables(
         &self,
         target: FlushTarget,
     ) -> Result<FlushResult, SlateDBError> {
-        // flush the batch writer to freeze the active memtable and flush all WALs to unblock
-        // memtable flush
-        self.request_batch_writer_flush(true).await?;
-        self.flush_imm_memtables(target).await
+        if !self.wal_enabled {
+            self.request_batch_writer_flush(true).await?;
+            return self.flush_imm_memtables(target).await;
+        }
+        let cut_wal_id = self.cut_batch_writer_wal().await?;
+        let replay_point = self.freeze_batch_writer_after_wal_cut(cut_wal_id).await?;
+        let result = self.flush_imm_memtables(target).await?;
+        self.memtable_flusher()
+            .advance_replay_after(replay_point)
+            .await?;
+        Ok(result)
     }
 
     pub(crate) fn memtable_flusher(&self) -> &MemtableFlusher {
@@ -12733,5 +12761,616 @@ mod tests {
         assert!(gets > 0);
         assert!(puts > 0);
         db.close().await.unwrap();
+    }
+
+    /// Tests for how a memtable flush (`flush_memtables`) advances `replay_after_wal_id`.
+    mod replay_after_advance {
+        use super::*;
+        use crate::wal::{
+            WalEvent, WalFlushResult, WalIterator, WalObserver, WalRows, WalStatus,
+            WalStatusListener, WalWriter, WriterInit, WriterInitResult, WriterManifest,
+        };
+        use parking_lot::Mutex;
+        use rstest::rstest;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::oneshot;
+
+        const MEMTABLE_FLUSH: FlushOptions = FlushOptions {
+            flush_type: FlushType::MemTable,
+        };
+
+        fn settings(l0_sst_size_bytes: usize) -> Settings {
+            let mut settings = test_db_options(0, l0_sst_size_bytes, None);
+            // Only size-triggered and explicit WAL flushes, so each test controls the WAL.
+            settings.flush_interval = Some(Duration::from_secs(u64::MAX));
+            settings
+        }
+
+        fn key(i: usize) -> Vec<u8> {
+            format!("key{i:06}").into_bytes()
+        }
+
+        fn value(i: usize, len: usize) -> Vec<u8> {
+            let mut value = format!("value{i:06}").into_bytes();
+            value.resize(len, b'v');
+            value
+        }
+
+        /// Writes `count` keys starting at `start` in one batch.
+        async fn write_batch(db: &Db, start: usize, count: usize, value_len: usize) {
+            let mut batch = WriteBatch::new();
+            for i in start..start + count {
+                batch.put(key(i), value(i, value_len));
+            }
+            db.write(batch).await.unwrap();
+        }
+
+        async fn assert_keys(db: &Db, range: std::ops::Range<usize>, value_len: usize) {
+            for i in range {
+                assert_eq!(
+                    db.get(key(i)).await.unwrap().as_deref(),
+                    Some(value(i, value_len).as_slice()),
+                    "key {i}"
+                );
+            }
+        }
+
+        async fn latest_manifest(
+            object_store: &Arc<dyn ObjectStore>,
+            path: &str,
+        ) -> VersionedManifest {
+            ManifestStore::new(&Path::from(path), object_store.clone())
+                .read_latest_manifest()
+                .await
+                .unwrap()
+        }
+
+        async fn wal_file_ids(object_store: &Arc<dyn ObjectStore>, path: &str) -> Vec<u64> {
+            let wal_store = WalTableStore::new(
+                object_store.clone(),
+                SsTableFormat::default(),
+                path,
+                TableStoreKind::Main,
+            );
+            wal_store
+                .list_wal_ssts(..)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|wal| wal.id.into())
+                .collect()
+        }
+
+        /// Asserts that no rows came back from WAL replay when `db` opened.
+        fn assert_nothing_replayed(db: &Db) {
+            let guard = db.inner.state.read();
+            assert!(
+                guard.memtable().is_empty(),
+                "rows replayed into the memtable"
+            );
+            assert!(
+                guard.state().imm_memtable.is_empty(),
+                "rows replayed into immutable memtables"
+            );
+        }
+
+        /// Closes the database and asserts the manifest's replay point is the last WAL file,
+        /// so a reopen has no WAL file to replay.
+        async fn close_and_assert_wal_caught_up(
+            db: Db,
+            object_store: &Arc<dyn ObjectStore>,
+            path: &str,
+        ) {
+            db.close().await.unwrap();
+            let wal_ids = wal_file_ids(object_store, path).await;
+            let last_wal_id = *wal_ids.iter().max().unwrap();
+            let manifest = latest_manifest(object_store, path).await;
+            assert_eq!(manifest.core().replay_after_wal_id, last_wal_id);
+            assert_eq!(manifest.core().next_wal_sst_id, last_wal_id + 1);
+        }
+
+        #[tokio::test]
+        async fn close_advances_replay_point_past_a_large_write_that_froze_its_memtable() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_large_write";
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(4096))
+                .build()
+                .await
+                .unwrap();
+            // One batch above `l0_sst_size_bytes` freezes its memtable right after the WAL
+            // append, before the WAL file is durable, leaving the active memtable empty.
+            write_batch(&db, 0, 64, 256).await;
+            assert!(db.inner.state.read().memtable().is_empty());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !db.inner.state.read().state().imm_memtable.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("frozen memtable did not reach L0");
+            // L0 holds the batch, but its memtable recorded the fencing WAL file (1) as the
+            // replay point, not the batch's file (2).
+            assert_eq!(wal_file_ids(&object_store, path).await, vec![1, 2]);
+            assert_eq!(
+                latest_manifest(&object_store, path)
+                    .await
+                    .core()
+                    .replay_after_wal_id,
+                1
+            );
+
+            close_and_assert_wal_caught_up(db, &object_store, path).await;
+            assert_eq!(
+                latest_manifest(&object_store, path)
+                    .await
+                    .core()
+                    .replay_after_wal_id,
+                2
+            );
+
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(4096))
+                .build()
+                .await
+                .unwrap();
+            assert_nothing_replayed(&db);
+            assert_keys(&db, 0..64, 256).await;
+            db.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn close_advances_replay_point_past_a_non_empty_memtable() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_non_empty_memtable";
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(1 << 20))
+                .build()
+                .await
+                .unwrap();
+            for i in 0..8 {
+                write_batch(&db, i * 4, 4, 32).await;
+            }
+            assert!(!db.inner.state.read().memtable().is_empty());
+
+            close_and_assert_wal_caught_up(db, &object_store, path).await;
+
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(1 << 20))
+                .build()
+                .await
+                .unwrap();
+            assert_nothing_replayed(&db);
+            assert_keys(&db, 0..32, 32).await;
+            db.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn caught_up_memtable_flush_writes_no_manifest() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_idle";
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(4096))
+                .build()
+                .await
+                .unwrap();
+            write_batch(&db, 0, 64, 256).await;
+            db.flush_with_options(MEMTABLE_FLUSH).await.unwrap();
+            let flushed = latest_manifest(&object_store, path).await;
+            assert_eq!(
+                flushed.core().replay_after_wal_id,
+                *wal_file_ids(&object_store, path)
+                    .await
+                    .iter()
+                    .max()
+                    .unwrap()
+            );
+
+            // Nothing was written since, so a second memtable flush writes no manifest.
+            db.flush_with_options(MEMTABLE_FLUSH).await.unwrap();
+            assert_eq!(
+                latest_manifest(&object_store, path).await.id(),
+                flushed.id()
+            );
+
+            // Close adds only its own final manifest write, with the same replay point.
+            db.close().await.unwrap();
+            let closed = latest_manifest(&object_store, path).await;
+            assert_eq!(closed.id(), flushed.id() + 1);
+            assert_eq!(
+                closed.core().replay_after_wal_id,
+                flushed.core().replay_after_wal_id
+            );
+        }
+
+        #[tokio::test]
+        async fn writes_after_a_memtable_flush_replay_after_a_crash() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_crash";
+            let db = Db::builder(path, object_store.clone())
+                .with_settings(settings(4096))
+                .build()
+                .await
+                .unwrap();
+            write_batch(&db, 0, 64, 256).await;
+            db.flush_with_options(MEMTABLE_FLUSH).await.unwrap();
+            let replay_after_wal_id = latest_manifest(&object_store, path)
+                .await
+                .core()
+                .replay_after_wal_id;
+
+            // More writes, durable in the WAL only: one small, one large enough to freeze.
+            db.put(key(64), value(64, 32)).await.unwrap();
+            write_batch(&db, 65, 64, 256).await;
+            db.flush().await.unwrap();
+            assert!(
+                *wal_file_ids(&object_store, path)
+                    .await
+                    .iter()
+                    .max()
+                    .unwrap()
+                    > replay_after_wal_id
+            );
+
+            // Simulate a crash: open a new writer without closing the old one.
+            let reopened = Db::builder(path, object_store.clone())
+                .with_settings(settings(4096))
+                .build()
+                .await
+                .unwrap();
+            assert_keys(&reopened, 0..64, 256).await;
+            assert_keys(&reopened, 64..65, 32).await;
+            assert_keys(&reopened, 65..129, 256).await;
+            reopened.close().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn memtable_flushes_concurrent_with_writes_lose_no_durable_write() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_concurrent";
+            let mut db_settings = settings(2048);
+            db_settings.flush_interval = Some(Duration::from_millis(5));
+            // No compactor runs, so let L0 grow instead of stalling writes.
+            db_settings.l0_max_ssts = 100_000;
+            db_settings.l0_max_ssts_per_key = 100_000;
+            let db = Arc::new(
+                Db::builder(path, object_store.clone())
+                    .with_settings(db_settings.clone())
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers: Vec<_> = (0..4)
+                .map(|writer| {
+                    let db = Arc::clone(&db);
+                    let stop = Arc::clone(&stop);
+                    tokio::spawn(async move {
+                        let mut durable = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            let i = writer * 1_000_000 + durable;
+                            // Every eighth write is large enough to freeze its memtable.
+                            let len = if durable % 8 == 0 { 4096 } else { 64 };
+                            let handle = db.put(key(i), value(i, len)).await.unwrap();
+                            handle.await_durable().await.unwrap();
+                            durable += 1;
+                        }
+                        durable
+                    })
+                })
+                .collect();
+            let durable_counts = tokio::time::timeout(Duration::from_secs(60), async {
+                for _ in 0..20 {
+                    db.flush_with_options(MEMTABLE_FLUSH).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                stop.store(true, Ordering::Relaxed);
+                let mut durable_counts = Vec::new();
+                for writer in writers {
+                    durable_counts.push(writer.await.unwrap());
+                }
+                durable_counts
+            })
+            .await
+            .expect("memtable flushes and writes did not finish");
+
+            // Simulate a crash: open a new writer without closing the old one.
+            let reopened = Db::builder(path, object_store.clone())
+                .with_settings(db_settings)
+                .build()
+                .await
+                .unwrap();
+            for (writer, durable) in durable_counts.into_iter().enumerate() {
+                assert!(durable > 0);
+                for n in 0..durable {
+                    let i = writer * 1_000_000 + n;
+                    let len = if n % 8 == 0 { 4096 } else { 64 };
+                    assert_eq!(
+                        reopened.get(key(i)).await.unwrap().as_deref(),
+                        Some(value(i, len).as_slice()),
+                        "writer {writer} write {n}"
+                    );
+                }
+            }
+            reopened.close().await.unwrap();
+        }
+
+        /// An in-memory custom WAL. Each flush writes the buffered rows as one WAL file.
+        /// If `pause_next_flush` is set, the next non-empty flush signals `started` and
+        /// delays its completion future until `release` resolves (simulating an in-flight
+        /// async WAL upload during `CutWal`).
+        #[derive(Default)]
+        struct MemoryWal {
+            files: Mutex<BTreeMap<u64, Vec<RowEntry>>>,
+            /// WAL files the last open replayed.
+            replayed_files: AtomicUsize,
+            pause_next_flush: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        }
+
+        struct MemoryWalInit(Arc<MemoryWal>);
+
+        struct MemoryWalIterator(std::vec::IntoIter<(u64, Vec<RowEntry>)>);
+
+        #[async_trait]
+        impl WalIterator for MemoryWalIterator {
+            async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
+                Ok(self.0.next().map(|(id, rows)| WalRows {
+                    rows,
+                    last_consumed_wal_file_id: id,
+                }))
+            }
+        }
+
+        #[async_trait]
+        impl WriterInit for MemoryWalInit {
+            async fn fence_and_init(
+                &self,
+                manifest: &mut WriterManifest,
+            ) -> Result<WriterInitResult, WalError> {
+                let replay_after_wal_id = manifest.replay_after_wal_id();
+                let next_wal_sst_id = manifest.manifest().core().next_wal_sst_id;
+                let files = self.0.files.lock();
+                let replay: Vec<_> = files
+                    .range(replay_after_wal_id + 1..)
+                    .map(|(id, rows)| (*id, rows.clone()))
+                    .collect();
+                self.0.replayed_files.store(replay.len(), Ordering::SeqCst);
+                let last_wal_id = files
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .max(replay_after_wal_id)
+                    .max(next_wal_sst_id.saturating_sub(1));
+                drop(files);
+                let shared = Arc::new(MemoryWalShared {
+                    status: Mutex::new(WalStatus {
+                        closed_reason: None,
+                        estimated_bytes: 0,
+                        last_flushed_wal_id: last_wal_id,
+                        last_flushed_seq: None,
+                        buffered_wal_entries_count: 0,
+                    }),
+                    listeners: Mutex::new(Vec::new()),
+                });
+                Ok(WriterInitResult {
+                    replay_iterator: Box::new(MemoryWalIterator(replay.into_iter())),
+                    wal_writer: Box::new(MemoryWalWriter {
+                        wal: Arc::clone(&self.0),
+                        shared,
+                        buffer: Vec::new(),
+                    }),
+                })
+            }
+        }
+
+        struct MemoryWalShared {
+            status: Mutex<WalStatus>,
+            listeners: Mutex<Vec<WalStatusListener>>,
+        }
+
+        struct MemoryWalWriter {
+            wal: Arc<MemoryWal>,
+            shared: Arc<MemoryWalShared>,
+            buffer: Vec<RowEntry>,
+        }
+
+        struct MemoryWalObserver(Arc<MemoryWalShared>);
+
+        impl WalObserver for MemoryWalObserver {
+            fn status(&self) -> Result<WalStatus, WalStatus> {
+                Ok(self.0.status.lock().clone())
+            }
+
+            fn subscribe(&self, listener: WalStatusListener) -> Result<(), WalError> {
+                self.0.listeners.lock().push(listener);
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl WalWriter for MemoryWalWriter {
+            async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
+                self.buffer.extend_from_slice(write_batch);
+                Ok(())
+            }
+
+            async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
+                if self.buffer.is_empty() {
+                    let wal_id = self.shared.status.lock().last_flushed_wal_id;
+                    return Ok(WalFlushResult {
+                        wal_id,
+                        completion: async { Ok(()) }.boxed(),
+                    });
+                }
+                let rows = std::mem::take(&mut self.buffer);
+                let last_seq = rows.iter().map(|row| row.seq).max();
+                if let Some((started, release)) = self.wal.pause_next_flush.lock().take() {
+                    let wal = Arc::clone(&self.wal);
+                    let shared = Arc::clone(&self.shared);
+                    let next_wal_id = {
+                        let status = shared.status.lock();
+                        status.last_flushed_wal_id + 1
+                    };
+                    let _ = started.send(());
+                    let completion = async move {
+                        let _ = release.await;
+                        let status = {
+                            let mut status = shared.status.lock();
+                            status.last_flushed_wal_id =
+                                status.last_flushed_wal_id.max(next_wal_id);
+                            status.last_flushed_seq = last_seq;
+                            wal.files.lock().insert(next_wal_id, rows);
+                            status.clone()
+                        };
+                        let listeners = shared.listeners.lock().clone();
+                        for listener in listeners {
+                            listener(WalEvent::WalFlushed(status.clone()));
+                        }
+                        Ok(())
+                    }
+                    .boxed();
+                    return Ok(WalFlushResult {
+                        wal_id: next_wal_id,
+                        completion,
+                    });
+                }
+                let status = {
+                    let mut status = self.shared.status.lock();
+                    status.last_flushed_wal_id += 1;
+                    status.last_flushed_seq = last_seq;
+                    self.wal
+                        .files
+                        .lock()
+                        .insert(status.last_flushed_wal_id, rows);
+                    status.clone()
+                };
+                let listeners = self.shared.listeners.lock().clone();
+                for listener in listeners {
+                    listener(WalEvent::WalFlushed(status.clone()));
+                }
+                Ok(WalFlushResult {
+                    wal_id: status.last_flushed_wal_id,
+                    completion: async { Ok(()) }.boxed(),
+                })
+            }
+
+            fn observer(&self) -> Box<dyn WalObserver> {
+                Box::new(MemoryWalObserver(Arc::clone(&self.shared)))
+            }
+
+            fn status(&self) -> Result<WalStatus, WalStatus> {
+                Ok(self.shared.status.lock().clone())
+            }
+
+            async fn close(&mut self) -> Result<(), WalError> {
+                Ok(())
+            }
+        }
+
+        async fn open_with_memory_wal(
+            object_store: &Arc<dyn ObjectStore>,
+            path: &str,
+            wal: &Arc<MemoryWal>,
+            l0_sst_size_bytes: usize,
+        ) -> Db {
+            Db::builder(path, object_store.clone())
+                .with_settings(settings(l0_sst_size_bytes))
+                .with_wal_writer(Box::new(MemoryWalInit(Arc::clone(wal))))
+                .build()
+                .await
+                .unwrap()
+        }
+
+        #[rstest]
+        #[case::large_write_froze_its_memtable(64, 256)]
+        #[case::non_empty_memtable(4, 32)]
+        #[tokio::test]
+        async fn custom_wal_close_advances_replay_point(
+            #[case] count: usize,
+            #[case] value_len: usize,
+        ) {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_custom_wal";
+            let wal = Arc::new(MemoryWal::default());
+            let db = open_with_memory_wal(&object_store, path, &wal, 4096).await;
+            write_batch(&db, 0, count, value_len).await;
+            let memtable_frozen = db.inner.state.read().memtable().is_empty();
+            assert_eq!(memtable_frozen, count * value_len > 4096);
+
+            db.close().await.unwrap();
+            let last_wal_id = *wal.files.lock().keys().next_back().unwrap();
+            let manifest = latest_manifest(&object_store, path).await;
+            assert_eq!(manifest.core().replay_after_wal_id, last_wal_id);
+
+            let db = open_with_memory_wal(&object_store, path, &wal, 4096).await;
+            assert_eq!(wal.replayed_files.load(Ordering::SeqCst), 0);
+            assert_nothing_replayed(&db);
+            assert_keys(&db, 0..count, value_len).await;
+            db.close().await.unwrap();
+        }
+
+        /// With `flush_interval: None` (manual WAL flush mode, as used by blobtree),
+        /// an un-flushed write landing while `CutWal` is in flight must not hang
+        /// `flush_with_options(MEMTABLE_FLUSH)` on `manifest_writer`'s `durable_seq`
+        /// gate once `FreezeAfterWalCut` freezes it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn memtable_flush_with_no_flush_interval_does_not_hang_on_write_during_cut() {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = "/tmp/replay_after_advance_no_hang_during_cut";
+            let wal = Arc::new(MemoryWal::default());
+            let mut db_settings = settings(4096);
+            db_settings.flush_interval = None;
+            let db = Arc::new(
+                Db::builder(path, object_store.clone())
+                    .with_settings(db_settings.clone())
+                    .with_wal_writer(Box::new(MemoryWalInit(Arc::clone(&wal))))
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+
+            // Write A without awaiting durability (buffered in WAL + active memtable).
+            let _ = db.put(key(1), value(1, 64)).await.unwrap();
+
+            // Pause the `CutWal` upload so a second write B lands in the window between
+            // `CutWal` and `FreezeAfterWalCut`.
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *wal.pause_next_flush.lock() = Some((started_tx, release_rx));
+
+            let flush_task = {
+                let db = Arc::clone(&db);
+                tokio::spawn(async move { db.flush_with_options(MEMTABLE_FLUSH).await })
+            };
+
+            started_rx.await.unwrap();
+            // Write B lands during the cut without requesting any WAL flush.
+            let _ = db.put(key(2), value(2, 64)).await.unwrap();
+            let _ = release_tx.send(());
+
+            tokio::time::timeout(Duration::from_secs(5), flush_task)
+                .await
+                .expect("flush(MemTable) hung waiting on WAL durability for mid-cut write")
+                .unwrap()
+                .unwrap();
+
+            // Simulate a crash (reopen without close): both A and B must be present.
+            let reopened = Db::builder(path, object_store.clone())
+                .with_settings(db_settings)
+                .with_wal_writer(Box::new(MemoryWalInit(Arc::clone(&wal))))
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened.get(key(1)).await.unwrap(),
+                Some(value(1, 64).into())
+            );
+            assert_eq!(
+                reopened.get(key(2)).await.unwrap(),
+                Some(value(2, 64).into())
+            );
+            reopened.close().await.unwrap();
+        }
     }
 }

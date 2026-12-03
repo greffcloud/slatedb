@@ -42,7 +42,7 @@ use crate::memtable_flusher::CheckpointCursor;
 use crate::oracle::Oracle;
 use crate::types::{RowEntry, ValueDeletable};
 use crate::utils::WatchableOnceCellReader;
-use crate::wal::{FlushResultFuture, WalWriter};
+use crate::wal::{FlushResultFuture, WalFlushResult, WalWriter};
 use crate::write_observer::WriteObserver;
 use crate::{batch::WriteBatch, db::DbInner, db::WriteHandle, error::SlateDBError};
 use bytes::Bytes;
@@ -74,8 +74,36 @@ pub(crate) enum BatchWriterMessage {
         /// Sends the cursor after the writer processes this message.
         done: oneshot::Sender<Result<CheckpointCursor, SlateDBError>>,
     },
+    /// Cut the WAL and return the ID of its last file with the upload's completion. The first
+    /// step of a memtable flush (see [`DbInner::flush_memtables`]).
+    CutWal {
+        /// Sends the WAL file ID and its completion after the writer processes this message.
+        done: oneshot::Sender<Result<WalFlushResult, SlateDBError>>,
+    },
+    /// Freeze the active memtable after the WAL cut of [`BatchWriterMessage::CutWal`] is durable,
+    /// and return the replay point the flush may advance the manifest to. The second step of a
+    /// memtable flush (see [`DbInner::flush_memtables`]).
+    FreezeAfterWalCut {
+        /// The WAL file ID returned by [`BatchWriterMessage::CutWal`], now durable.
+        cut_wal_id: u64,
+        /// Sends the replay point after the writer processes this message.
+        done: oneshot::Sender<Result<ReplayPoint, SlateDBError>>,
+    },
     /// Transfer the [`WriteObserver`] from startup WAL replay to the batch writer task.
     AttachWriteObserver(Box<dyn WriteObserver>),
+}
+
+/// A WAL replay point taken on the writer task by [`BatchWriterMessage::FreezeAfterWalCut`].
+///
+/// Every row in a WAL file with an ID at or below `wal_id` was in an immutable memtable or in L0
+/// when the point was taken, and the newest of those immutable memtables ends at `through_seq`.
+/// Once L0 holds `through_seq`, `wal_id` is a safe `replay_after_wal_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayPoint {
+    /// The highest WAL file ID whose rows were all in memtables or L0.
+    pub(crate) wal_id: u64,
+    /// The last sequence number of the newest immutable memtable, or `None` if there was none.
+    pub(crate) through_seq: Option<u64>,
 }
 
 pub(crate) struct WriteBatchRequest {
@@ -107,6 +135,11 @@ impl std::fmt::Debug for BatchWriterMessage {
             } => f
                 .debug_struct("ForceFlush")
                 .field("freeze_memtable", freeze_memtable)
+                .finish(),
+            BatchWriterMessage::CutWal { .. } => f.write_str("CutWal"),
+            BatchWriterMessage::FreezeAfterWalCut { cut_wal_id, .. } => f
+                .debug_struct("FreezeAfterWalCut")
+                .field("cut_wal_id", cut_wal_id)
                 .finish(),
             BatchWriterMessage::AttachWriteObserver(_) => f.write_str("AttachWriteObserver"),
         }
@@ -198,6 +231,49 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                     }
                 }
             }
+            BatchWriterMessage::CutWal { done } => {
+                let Some(wal_writer) = self.wal_writer.as_mut() else {
+                    let _ = done.send(Err(SlateDBError::WalDisabled));
+                    return Ok(());
+                };
+                match wal_writer.flush().await {
+                    Ok(flush_result) => {
+                        let _ = done.send(Ok(flush_result));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let error = SlateDBError::from(error);
+                        let _ = done.send(Err(error.clone()));
+                        Err(error)
+                    }
+                }
+            }
+            BatchWriterMessage::FreezeAfterWalCut { cut_wal_id, done } => {
+                // Writes may have landed in the WAL buffer and active memtable (or
+                // even auto-frozen) while the caller waited for `CutWal` to become
+                // durable. Kick off a non-blocking WAL flush before freezing so the
+                // manifest writer's `uploaded.last_seq <= durable_seq` gate never
+                // hangs when `flush_interval` is `None`. Keep
+                // `cut_wal_id.max(last_flushed_wal_id)` as the replay point (the
+                // newly requested flush may still be in flight).
+                if let Some(wal_writer) = self.wal_writer.as_mut() {
+                    if let Err(error) = wal_writer.request_flush().await {
+                        let error = SlateDBError::from(error);
+                        let _ = done.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                }
+                match self.db_inner.freeze_after_wal_cut(cut_wal_id) {
+                    Ok(replay_point) => {
+                        let _ = done.send(Ok(replay_point));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = done.send(Err(error.clone()));
+                        Err(error)
+                    }
+                }
+            }
         }
     }
 
@@ -227,6 +303,12 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                     freeze_memtable: _,
                     done,
                 } => {
+                    let _ = done.send(Err(error.clone()));
+                }
+                BatchWriterMessage::CutWal { done } => {
+                    let _ = done.send(Err(error.clone()));
+                }
+                BatchWriterMessage::FreezeAfterWalCut { done, .. } => {
                     let _ = done.send(Err(error.clone()));
                 }
             }
@@ -559,6 +641,67 @@ impl DbInner {
         rx.await?
     }
 
+    /// Freezes the active memtable for a memtable flush whose WAL cut `cut_wal_id` is durable,
+    /// and returns the [`ReplayPoint`] the flush may advance the manifest to once L0 holds every
+    /// immutable memtable. Runs on the writer task, so no write is applied while it runs.
+    ///
+    /// The replay point is `max(cut_wal_id, last_flushed_wal_id)`. Every row in a WAL file at or
+    /// below it is in a memtable now:
+    /// - `cut_wal_id` came from [`WalWriter::flush`], which puts every row appended before the
+    ///   cut in a file with that ID or a lower one, and every later row in a higher file. The
+    ///   writer task appends a batch to the WAL and inserts it into the active memtable in one
+    ///   step, so every row appended before the cut is in a memtable.
+    /// - A durable WAL file only holds rows appended before now, which are in a memtable for the
+    ///   same reason. Rows recovered at startup are replayed into memtables before the `Db` handle
+    ///   is returned to callers.
+    ///
+    /// Freezing the active memtable, if it holds rows, moves all of those rows into immutable
+    /// memtables. Unlike [`Self::freeze_current_memtable`], the frozen table records a replay
+    /// point that includes the WAL cut, because the cut is already durable.
+    pub(crate) fn freeze_after_wal_cut(
+        &self,
+        cut_wal_id: u64,
+    ) -> Result<ReplayPoint, SlateDBError> {
+        let last_flushed_wal_id = self.wal_observer.status()?.last_flushed_wal_id;
+        let wal_id = cut_wal_id.max(last_flushed_wal_id);
+        let mut guard = self.state.write();
+        self.freeze_current_memtable_with_state_guard(&mut guard, wal_id);
+        let through_seq = guard
+            .state()
+            .imm_memtable
+            .front()
+            .and_then(|imm| imm.table().last_seq());
+        Ok(ReplayPoint {
+            wal_id,
+            through_seq,
+        })
+    }
+
+    /// Cuts the WAL on the writer task with [`BatchWriterMessage::CutWal`] and waits until the
+    /// cut is durable. Returns the ID of the last WAL file in the cut.
+    #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
+    pub(crate) async fn cut_batch_writer_wal(&self) -> Result<u64, SlateDBError> {
+        let (done, rx) = oneshot::channel();
+        self.write_notifier
+            .send(BatchWriterMessage::CutWal { done })?;
+        let WalFlushResult { wal_id, completion } = rx.await??;
+        completion.await?;
+        Ok(wal_id)
+    }
+
+    /// Freezes the active memtable on the writer task with
+    /// [`BatchWriterMessage::FreezeAfterWalCut`]. `cut_wal_id` must be durable.
+    #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
+    pub(crate) async fn freeze_batch_writer_after_wal_cut(
+        &self,
+        cut_wal_id: u64,
+    ) -> Result<ReplayPoint, SlateDBError> {
+        let (done, rx) = oneshot::channel();
+        self.write_notifier
+            .send(BatchWriterMessage::FreezeAfterWalCut { cut_wal_id, done })?;
+        rx.await?
+    }
+
     /// RFC-0024 route-consistency check. Verifies that `batch_prefixes`,
     /// added to the union of every prefix the writer already knows
     /// about (manifest segments, in-flight imms, the active memtable),
@@ -702,7 +845,7 @@ mod tests {
             self.inner.append(write_batch).await
         }
 
-        async fn flush(&mut self) -> Result<crate::wal::WalFlushResult, WalError> {
+        async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
             if matches!(self.operation, FailingWalOperation::Flush) {
                 return Err(WalError::Fenced);
             }
@@ -826,7 +969,7 @@ mod tests {
                 self.inner.append(write_batch).await
             }
 
-            async fn flush(&mut self) -> Result<crate::wal::WalFlushResult, WalError> {
+            async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
                 self.flush_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.flush().await
             }

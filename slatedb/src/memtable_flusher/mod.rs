@@ -14,6 +14,7 @@ pub(crate) use manifest_writer::FlushResult;
 #[cfg(test)]
 pub(crate) use tracker::MANIFEST_REFRESH_COUNT;
 
+use crate::batch_write::ReplayPoint;
 use crate::checkpoint::{
     checkpoint_outcome_unknown, CheckpointHandle, CheckpointLifecycle, CheckpointRequest,
 };
@@ -114,6 +115,22 @@ impl MemtableFlusher {
         let (tx, rx) = oneshot::channel();
         self.messages_tx
             .send(TrackerMessage::PollManifest { sender: tx })?;
+        rx.await.map_err(SlateDBError::ReadChannelError)?
+    }
+
+    /// Advances the manifest's `replay_after_wal_id` to `replay_point.wal_id` and waits until
+    /// the manifest is written. Writes no manifest if the replay point is not past the current
+    /// one. The caller must have flushed every immutable memtable that existed when the replay
+    /// point was taken (see [`DbInner::flush_memtables`]).
+    pub(crate) async fn advance_replay_after(
+        &self,
+        replay_point: ReplayPoint,
+    ) -> Result<(), SlateDBError> {
+        let (tx, rx) = oneshot::channel();
+        self.messages_tx.send(TrackerMessage::AdvanceReplayAfter {
+            replay_point,
+            sender: tx,
+        })?;
         rx.await.map_err(SlateDBError::ReadChannelError)?
     }
 

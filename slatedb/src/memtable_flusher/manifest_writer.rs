@@ -16,6 +16,7 @@ use log::debug;
 
 use super::tracker::TrackerMessage;
 use super::uploader::UploadedMemtable;
+use crate::batch_write::ReplayPoint;
 use crate::checkpoint::{
     CheckpointCreateResult, CheckpointLifecycle, CheckpointRequest, CheckpointResult,
 };
@@ -72,6 +73,11 @@ enum ManifestWriterCommand {
     },
     /// The WAL durable sequence advanced; retry any batch blocked on WAL durability.
     DurableSeqAdvanced,
+    /// Advance `replay_after_wal_id` to a replay point whose memtables are in L0.
+    AdvanceReplayAfter {
+        replay_point: ReplayPoint,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    },
 }
 
 impl std::fmt::Debug for ManifestWriterCommand {
@@ -91,6 +97,9 @@ impl std::fmt::Debug for ManifestWriterCommand {
                 write!(f, "CreateCheckpoint({})", request.id)
             }
             Self::PollManifest { .. } => write!(f, "PollManifest"),
+            Self::AdvanceReplayAfter { replay_point, .. } => {
+                write!(f, "AdvanceReplayAfter({replay_point:?})")
+            }
             Self::DurableSeqAdvanced => write!(f, "DurableSeqAdvanced"),
         }
     }
@@ -228,6 +237,26 @@ impl ManifestWriter {
         )
     }
 
+    /// Enqueues an advance of `replay_after_wal_id` to `replay_point`; the result is delivered
+    /// to `sender` on completion. See [`ManifestWriterHandler::advance_replay_after`].
+    pub(crate) fn send_advance_replay_after(
+        &self,
+        replay_point: ReplayPoint,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    ) -> Result<(), SlateDBError> {
+        self.commands_tx.send_or_handle_closed(
+            ManifestWriterCommand::AdvanceReplayAfter {
+                replay_point,
+                sender,
+            },
+            |message, err| {
+                if let ManifestWriterCommand::AdvanceReplayAfter { sender, .. } = message {
+                    let _ = sender.send(Err(err.clone()));
+                }
+            },
+        )
+    }
+
     pub(crate) async fn shutdown(executor: &crate::dispatcher::MessageHandlerExecutor) {
         if let Err(e) = executor.shutdown_task(MANIFEST_WRITER_TASK_NAME).await {
             log::warn!("failed to shutdown l0 manifest writer [error={:?}]", e);
@@ -295,6 +324,14 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                 self.refresh_manifest_progress(done).await?;
             }
             ManifestWriterCommand::DurableSeqAdvanced => {}
+            ManifestWriterCommand::AdvanceReplayAfter {
+                replay_point,
+                sender,
+            } => {
+                let result = self.advance_replay_after(replay_point).await;
+                let _ = sender.send(result.clone());
+                result?;
+            }
         }
         self.process_ready_work().await
     }
@@ -700,7 +737,12 @@ impl ManifestWriterHandler {
                     };
                     tree.l0.push_front(view);
                 }
-                core.replay_after_wal_id = uploaded.imm_memtable.recent_flushed_wal_id();
+                // A memtable flush may have advanced the replay point past the one this table
+                // recorded (see `advance_replay_after`); both are safe, so keep the higher one.
+                core.replay_after_wal_id = cmp::max(
+                    core.replay_after_wal_id,
+                    uploaded.imm_memtable.recent_flushed_wal_id(),
+                );
 
                 let memtable_tick = uploaded.imm_memtable.table().last_tick();
                 core.last_l0_clock_tick = cmp::max(core.last_l0_clock_tick, memtable_tick);
@@ -786,6 +828,77 @@ impl ManifestWriterHandler {
         let committed = self.manifest.prepare_dirty()?;
         self.merge_remote_manifest(committed);
         Ok(checkpoint_results)
+    }
+
+    /// Advances `replay_after_wal_id` to `replay_point.wal_id` and writes the manifest. Called
+    /// by a memtable flush after it flushed every immutable memtable that existed when it took
+    /// the replay point (see [`DbInner::flush_memtables`]).
+    ///
+    /// Every row in a WAL file at or below `replay_point.wal_id` was in one of those memtables,
+    /// the newest of which ends at `replay_point.through_seq`. Memtables retire to L0 in order,
+    /// so once `last_l0_seq` reaches `through_seq`, the manifest holds all of those rows and
+    /// replay can start after `replay_point.wal_id`. The target is also capped at:
+    /// - the last durable WAL file, so `replay_after_wal_id` stays below `next_wal_sst_id`;
+    /// - the WAL boundary of every pending checkpoint, so a checkpoint's manifest replays the
+    ///   WAL files up to its boundary.
+    ///
+    /// Writes no manifest if the target is not past the current `replay_after_wal_id`, so an idle
+    /// flush or close adds no manifest version.
+    async fn advance_replay_after(
+        &mut self,
+        replay_point: ReplayPoint,
+    ) -> Result<(), SlateDBError> {
+        // A closed WAL still reports the last durable file.
+        let last_flushed_wal_id = self
+            .db
+            .wal_observer
+            .status()
+            .unwrap_or_else(|status| status)
+            .last_flushed_wal_id;
+        let target = self
+            .pending_checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.options.source.is_none())
+            .filter_map(|checkpoint| checkpoint.bound.wal_file)
+            .chain([replay_point.wal_id, last_flushed_wal_id])
+            .min()
+            .expect("the chain holds at least two items");
+        {
+            let mut guard = self.db.state.write();
+            let (replay_after_wal_id, last_l0_seq) = {
+                let state = guard.state();
+                let core = state.core();
+                (core.replay_after_wal_id, core.last_l0_seq)
+            };
+            if target <= replay_after_wal_id {
+                return Ok(());
+            }
+            if replay_point
+                .through_seq
+                .is_some_and(|seq| last_l0_seq < seq)
+            {
+                // The memtables of the replay point are not all in L0 yet. Replay stays correct
+                // from the current point, so skip the advance rather than risk losing rows.
+                log::warn!(
+                    "skipping replay point advance before L0 holds its memtables \
+                     [replay_point={:?}, last_l0_seq={}]",
+                    replay_point,
+                    last_l0_seq
+                );
+                return Ok(());
+            }
+            debug!(
+                "advancing replay_after_wal_id [from={}, to={}]",
+                replay_after_wal_id, target
+            );
+            guard.modify(|modifier| {
+                let core = &mut modifier.state.manifest.value.core;
+                core.replay_after_wal_id = cmp::max(core.replay_after_wal_id, target);
+            });
+        }
+        // `merge_remote_manifest` keeps the local replay point, so a retry after a write
+        // conflict still writes the advanced one.
+        self.write_current_manifest_safely().await
     }
 
     fn checkpoint_wal_id_last_seen(
@@ -1088,6 +1201,9 @@ impl ManifestWriterHandler {
             }
             ManifestWriterCommand::PollManifest { done: Some(sender) } => {
                 self.pending_manifest_refreshes.push(sender);
+            }
+            ManifestWriterCommand::AdvanceReplayAfter { sender, .. } => {
+                let _ = sender.send(Err(error.clone()));
             }
             _ => {}
         }

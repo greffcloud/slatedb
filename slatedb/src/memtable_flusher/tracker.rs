@@ -18,6 +18,7 @@ use futures::StreamExt;
 use log::debug;
 use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
 
+use crate::batch_write::ReplayPoint;
 use crate::checkpoint::CheckpointRequest;
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
@@ -94,6 +95,12 @@ pub(crate) enum TrackerMessage {
     PollManifest {
         sender: oneshot::Sender<Result<(), SlateDBError>>,
     },
+    /// Advance the manifest's `replay_after_wal_id` to a replay point whose memtables
+    /// are in L0, and signal the caller when complete.
+    AdvanceReplayAfter {
+        replay_point: ReplayPoint,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    },
 }
 
 impl std::fmt::Debug for TrackerMessage {
@@ -114,6 +121,9 @@ impl std::fmt::Debug for TrackerMessage {
             }
             Self::ManifestRefreshed => write!(f, "ManifestRefreshed"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
+            Self::AdvanceReplayAfter { replay_point, .. } => {
+                write!(f, "AdvanceReplayAfter({replay_point:?})")
+            }
         }
     }
 }
@@ -182,6 +192,12 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
                 self.reconcile_and_dispatch().await
             }
             TrackerMessage::PollManifest { sender } => self.manifest_writer.send_poll(sender),
+            TrackerMessage::AdvanceReplayAfter {
+                replay_point,
+                sender,
+            } => self
+                .manifest_writer
+                .send_advance_replay_after(replay_point, sender),
         }
     }
 
@@ -407,6 +423,9 @@ impl FlushTracker {
                     request.lifecycle.fail(err.clone());
                 }
                 TrackerMessage::PollManifest { sender } => {
+                    let _ = sender.send(Err(err.clone()));
+                }
+                TrackerMessage::AdvanceReplayAfter { sender, .. } => {
                     let _ = sender.send(Err(err.clone()));
                 }
                 other => {
