@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo build -p slatedb --profile bench --features lz4 --example scan_read_ahead
-//! B=target/bench/examples/scan_read_ahead
+//! B=target/release/examples/scan_read_ahead
 //! $B setup --dir D --layout l0     # L0 SSTs only
 //! $B setup --dir D --layout run    # one sorted run of several SSTs
 //! $B measure --dir D --mode auto --latency-ms 25 --label after --out after.csv
@@ -16,6 +16,10 @@
 //! `--only a,b` runs only the named shapes. To measure a SlateDB without automatic read-ahead,
 //! build this file there with `RUSTFLAGS="--cfg slatedb_before_read_ahead"`; it then has only
 //! `--mode fixed`.
+//!
+//! `measure` opens the database as its writer, so it fences any other writer of the same
+//! directory. Give each binary its own copy of the data (`cp -cR D D-before` on APFS), and do not
+//! run two of them on one copy at the same time.
 
 #![allow(
     clippy::disallowed_types,

@@ -1,0 +1,4 @@
+label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,peak_requests_in_flight,peak_read_ahead_bytes
+after-l0,fixed_gauge,limit1_100m,1,57.0,2,2,0,0,0,283835,3,4026
+after-l0,fixed_gauge,range40_100m,40,112.5,4,2,0,0,0,288006,3,4026
+after-l0,fixed_gauge,full_1m,5000,7755.8,279,2,0,0,0,864585,3,4033
