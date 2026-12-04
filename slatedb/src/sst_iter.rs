@@ -743,7 +743,7 @@ impl<'a> InternalSstIterator<'a> {
                     cache_blocks,
                     segment,
                     span.clone(),
-                    true,
+                    !cache_blocks,
                 )
                 .instrument(span)
                 .await
