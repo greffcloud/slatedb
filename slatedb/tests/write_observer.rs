@@ -748,3 +748,69 @@ async fn test_write_observer_disallows_compaction_filters() {
     };
     assert_eq!(err.kind(), ErrorKind::Invalid);
 }
+
+#[cfg(feature = "compaction_filters")]
+#[tokio::test]
+async fn test_write_observer_allows_compaction_filters_when_opted_in() {
+    use async_trait::async_trait;
+    use slatedb::{
+        CompactionFilter, CompactionFilterDecision, CompactionFilterError,
+        CompactionFilterSupplier, CompactionJobContext,
+    };
+
+    struct DropDeadPrefix;
+
+    #[async_trait]
+    impl CompactionFilter for DropDeadPrefix {
+        async fn filter(
+            &mut self,
+            entry: &RowEntry,
+        ) -> Result<CompactionFilterDecision, CompactionFilterError> {
+            if entry.key.starts_with(b"dead:") {
+                Ok(CompactionFilterDecision::Drop)
+            } else {
+                Ok(CompactionFilterDecision::Keep)
+            }
+        }
+
+        async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+            Ok(())
+        }
+    }
+
+    struct DropDeadPrefixSupplier;
+
+    #[async_trait]
+    impl CompactionFilterSupplier for DropDeadPrefixSupplier {
+        async fn create_compaction_filter(
+            &self,
+            _ctx: &CompactionJobContext,
+        ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
+            Ok(Box::new(DropDeadPrefix))
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "/test_observer_compaction_filters_opt_in";
+    let (log, observer) = RecordingObserver::new();
+
+    let db = Db::builder(path, store.clone())
+        .with_compactor_builder(
+            CompactorBuilder::new(path, store)
+                .with_compaction_filter_supplier(Arc::new(DropDeadPrefixSupplier)),
+        )
+        .with_write_observer(observer)
+        .with_allow_compaction_filter_with_write_observer(true)
+        .build()
+        .await
+        .expect("opt-in should allow write observer with compaction filter");
+
+    db.put(b"live:k1", b"v1").await.unwrap();
+    db.put(b"dead:k1", b"v2").await.unwrap();
+    assert_eq!(
+        db.get(b"live:k1").await.unwrap(),
+        Some(Bytes::from_static(b"v1"))
+    );
+    assert!(!log.events.lock().unwrap().is_empty());
+    db.close().await.unwrap();
+}

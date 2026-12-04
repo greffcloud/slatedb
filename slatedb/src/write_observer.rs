@@ -54,12 +54,16 @@
 //! - On [`DbReader`](crate::DbReader), [`WriteObserver::mark_changed`] and
 //!   [`WriteObserver::write`] run strictly before the reader's state and
 //!   [`DbReader::last_committed_seq`](crate::DbReader::last_committed_seq) advance.
-//! - Do not combine a [`WriteObserver`] with compaction filters or segment drains. They drop or
-//!   modify rows outside the write path without advancing sequence numbers.
-//!   [`DbBuilder::build`](crate::DbBuilder::build) rejects configuring an embedded compaction
-//!   filter, or both a segment extractor and an embedded custom compaction scheduler, with a
+//! - Do not combine a [`WriteObserver`] with compaction filters or segment drains unless the
+//!   caller ensures the observer never serves or caches keys that the filter drops or modifies.
+//!   Compaction filters and segment drains drop or modify rows outside the write path without
+//!   advancing sequence numbers. [`DbBuilder::build`](crate::DbBuilder::build) rejects configuring
+//!   an embedded compaction filter with a [`WriteObserver`] by default (unless opted in via
+//!   `DbBuilder::with_allow_compaction_filter_with_write_observer(true)`), and rejects combining
+//!   both a segment extractor and an embedded custom compaction scheduler with a
 //!   [`WriteObserver`]. Do not run standalone compactors or workers with compaction filters or
-//!   segment drains against an observed database. A caller that submits segment drains itself
+//!   segment drains against an observed database unless the same invariant holds. A caller that
+//!   submits segment drains itself
 //!   (through [`Admin::submit_compaction`](crate::admin::Admin::submit_compaction)) must
 //!   invalidate the drained segments in its observer on [`Db`](crate::Db) once they are gone;
 //!   [`DbReader`](crate::DbReader) reports them through [`WriteObserver::mark_changed`].

@@ -202,6 +202,8 @@ pub struct DbBuilder<P: Into<Path>> {
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
     epoch_claim: EpochClaim,
     write_observer: Option<Box<dyn WriteObserver>>,
+    #[cfg(feature = "compaction_filters")]
+    allow_compaction_filter_with_write_observer: bool,
     conflict_window_commits: usize,
     deferred_compactor_init: bool,
     manifest_id_hint: Option<u64>,
@@ -239,6 +241,8 @@ impl<P: Into<Path>> DbBuilder<P> {
             wal_writer_init: None,
             epoch_claim: EpochClaim::default(),
             write_observer: None,
+            #[cfg(feature = "compaction_filters")]
+            allow_compaction_filter_with_write_observer: false,
             conflict_window_commits: 0,
             deferred_compactor_init: false,
             manifest_id_hint: None,
@@ -532,6 +536,20 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Allows combining an embedded compaction filter with a [`WriteObserver`].
+    ///
+    /// By default [`DbBuilder::build`] rejects that combination because compaction filters drop or
+    /// modify rows without advancing sequence numbers or notifying the observer. Enable this only
+    /// when the caller guarantees the observer never serves or caches keys that the filter drops
+    /// or modifies (for example, permanently retired tenant key prefixes).
+    ///
+    /// Defaults to `false`.
+    #[cfg(feature = "compaction_filters")]
+    pub fn with_allow_compaction_filter_with_write_observer(mut self, allow: bool) -> Self {
+        self.allow_compaction_filter_with_write_observer = allow;
+        self
+    }
+
     /// Defers embedded compactor initialization to its background task instead of blocking
     /// [`DbBuilder::build`].
     ///
@@ -562,10 +580,11 @@ impl<P: Into<Path>> DbBuilder<P> {
         validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
         if self.write_observer.is_some() {
             #[cfg(feature = "compaction_filters")]
-            if self
-                .compactor_builder
-                .as_ref()
-                .is_some_and(|b| b.compaction_filter_supplier.is_some())
+            if !self.allow_compaction_filter_with_write_observer
+                && self
+                    .compactor_builder
+                    .as_ref()
+                    .is_some_and(|b| b.compaction_filter_supplier.is_some())
             {
                 return Err(SlateDBError::InvalidConfiguration(
                     "write observer cannot be used with compaction filters".to_string(),
