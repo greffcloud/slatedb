@@ -345,6 +345,8 @@ impl Reader {
         let sst_iter_options = SstIteratorOptions {
             max_fetch_tasks: options.max_fetch_tasks,
             target_bytes_to_fetch: options.read_ahead_bytes,
+            max_read_ahead_bytes: options.max_read_ahead_bytes,
+            read_ahead_gauge: options.read_ahead_gauge.clone(),
             cache_blocks: options.cache_blocks,
             cache_metadata: true,
             eager_spawn: true,
@@ -438,6 +440,8 @@ impl Reader {
         let mut sst_iter_options = SstIteratorOptions {
             max_fetch_tasks: options.max_fetch_tasks,
             target_bytes_to_fetch: options.read_ahead_bytes,
+            max_read_ahead_bytes: options.max_read_ahead_bytes,
+            read_ahead_gauge: options.read_ahead_gauge.clone(),
             cache_blocks: options.cache_blocks,
             cache_metadata: true,
             // Recency scans are designed for early-stop. Eager spawning would

@@ -182,3 +182,7 @@ workspace = true
 [[test]]
 name = "foyer_cache_flush"
 required-features = ["foyer"]
+
+[[example]]
+name = "scan_read_ahead"
+required-features = ["foyer", "lz4"]

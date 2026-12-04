@@ -159,7 +159,7 @@ impl<'a> SortedRunIterator<'a> {
             descending_state,
             initialized: false,
         };
-        res.advance_table().await?;
+        res.advance_table(false).await?;
         Ok(res)
     }
 
@@ -279,7 +279,15 @@ impl<'a> SortedRunIterator<'a> {
         Ok(iter)
     }
 
-    async fn advance_table(&mut self) -> Result<(), SlateDBError> {
+    /// Moves to the next SST. After the current SST iterator is `used_up`, a
+    /// growing read-ahead starts the next SST at the size of its last request,
+    /// as RocksDB's `adaptive_readahead` does across the files of a level.
+    async fn advance_table(&mut self, used_up: bool) -> Result<(), SlateDBError> {
+        let read_ahead_bytes = self
+            .current_iter
+            .as_ref()
+            .filter(|_| used_up)
+            .map(SstIterator::read_ahead_bytes);
         self.current_iter = self
             .view
             .build_next_iter(
@@ -289,6 +297,9 @@ impl<'a> SortedRunIterator<'a> {
                 self.db_stats.clone(),
             )
             .await?;
+        if let (Some(iter), Some(bytes)) = (self.current_iter.as_mut(), read_ahead_bytes) {
+            iter.resume_read_ahead(bytes);
+        }
         if self.initialized {
             if let Some(iter) = self.current_iter.as_mut() {
                 iter.init().await?;
@@ -361,7 +372,7 @@ impl<'a> SortedRunIterator<'a> {
             // because it held no entries or because the range excluded all of
             // them. Move on to the next table, or stop once the run is done.
             let Some(key) = key.as_ref() else {
-                self.advance_table().await?;
+                self.advance_table(true).await?;
                 if self.current_iter.is_none() {
                     return Ok(());
                 }
@@ -381,7 +392,7 @@ impl<'a> SortedRunIterator<'a> {
             // The key continues into the preceding table, which holds its
             // higher sequence numbers. Gather those too, in front of what this
             // table gave.
-            self.advance_table().await?;
+            self.advance_table(true).await?;
         }
     }
 
@@ -397,7 +408,7 @@ impl<'a> SortedRunIterator<'a> {
             if let Some(kv) = iter.next().await? {
                 return Ok(Some(kv));
             } else {
-                self.advance_table().await?;
+                self.advance_table(true).await?;
             }
         }
         Ok(None)
@@ -439,7 +450,7 @@ impl RowEntryIterator for SortedRunIterator<'_> {
         }
         while let Some(next_table) = self.view.peek_next_table(IterationOrder::Ascending) {
             if next_table.compacted_effective_start_key() < next_key {
-                self.advance_table().await?;
+                self.advance_table(false).await?;
             } else {
                 break;
             }
@@ -1130,6 +1141,78 @@ mod tests {
             ssts.push(SsTableView::identity(sst));
         }
         SortedRun::new(0, ssts)
+    }
+
+    /// A growing read-ahead starts the next SST of a run at the size of the
+    /// last request in the SST before it. A seek into a later SST starts it
+    /// again at the first size.
+    #[tokio::test]
+    async fn test_sr_iter_carries_read_ahead_to_the_next_sst() {
+        const MAX: usize = 4096;
+        let format = SsTableFormat {
+            block_size: 128,
+            ..SsTableFormat::default()
+        };
+        let table_store = Arc::new(TableStore::new(
+            Arc::new(InMemory::new()),
+            format,
+            Path::from(""),
+            None,
+            TableStoreKind::Main,
+            BlockCachePolicy::default(),
+        ));
+        let key_gen = OrderedBytesGenerator::new_with_byte_range(&[b'a'; 16], b'a', b'z');
+        let val_gen = OrderedBytesGenerator::new_with_byte_range(&[1u8; 16], 1u8, 26u8);
+        let keys_per_sst = 600;
+        let sr = build_sr_with_ssts(table_store.clone(), 3, keys_per_sst, key_gen, val_gen).await;
+        let options = SstIteratorOptions {
+            max_fetch_tasks: 2,
+            target_bytes_to_fetch: 1,
+            max_read_ahead_bytes: MAX,
+            eager_spawn: true,
+            ..SstIteratorOptions::default()
+        };
+        let read_ahead = |iter: &SortedRunIterator<'_>| {
+            let sst_iter = iter.current_iter.as_ref().unwrap();
+            sst_iter.read_ahead_bytes()
+        };
+
+        let mut iter = SortedRunIterator::new_owned_initialized(
+            ..,
+            sr.clone(),
+            table_store.clone(),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        let mut rows = 0;
+        let mut seek_key = None;
+        while let Some(entry) = iter.next().await.unwrap() {
+            if rows == 0 {
+                assert_eq!(read_ahead(&iter), 1, "the run starts at one block");
+            } else if rows % keys_per_sst == 0 {
+                assert_eq!(
+                    read_ahead(&iter),
+                    MAX,
+                    "SST {} continues",
+                    rows / keys_per_sst
+                );
+            }
+            if rows == 2 * keys_per_sst + 10 {
+                seek_key = Some(entry.key);
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 3 * keys_per_sst);
+
+        let seek_key = seek_key.unwrap();
+        let mut iter = SortedRunIterator::new_owned_initialized(.., sr, table_store, options)
+            .await
+            .unwrap();
+        iter.next().await.unwrap().unwrap();
+        iter.seek(&seek_key).await.unwrap();
+        assert_eq!(iter.next().await.unwrap().unwrap().key, seek_key);
+        assert_eq!(read_ahead(&iter), 1, "a seek starts again at one block");
     }
 
     mod mixed_version_tests {

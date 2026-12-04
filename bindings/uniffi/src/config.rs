@@ -333,6 +333,8 @@ impl TryFrom<ScanOptions> for slatedb::config::ScanOptions {
                     field: "max_fetch_tasks",
                 })
             })?,
+            max_read_ahead_bytes: 0,
+            read_ahead_gauge: None,
             order: value.order.unwrap_or_default().into(),
             filter_context: value.filter_context.map(Into::into),
             tracing_options: value.tracing_options.map(Into::into),

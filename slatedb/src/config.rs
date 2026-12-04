@@ -388,14 +388,35 @@ pub struct ScanOptions {
     /// The target number of bytes to fetch in a single request while iterating over SSTs.
     /// Each fetch will read the minimum number of blocks such that the resulting read is at least
     /// this size or reaches the end of the file. The default is 1, which results in each fetch
-    /// reading one block.
+    /// reading one block. With [`Self::max_read_ahead_bytes`] set, this is the size of the
+    /// first request only.
     pub read_ahead_bytes: usize,
+    /// The largest request that automatic read-ahead grows to. Each SST iterator starts with a
+    /// request of [`Self::read_ahead_bytes`]. Each later request is four times the size of the
+    /// last one, up to this size. Below this size, one request runs at a time and the next one
+    /// starts only after the iterator used all blocks of the last one. At this size, up to
+    /// [`Self::max_fetch_tasks`] requests run at a time. A seek to a block that is not fetched
+    /// yet starts again at [`Self::read_ahead_bytes`]. In a sorted run, the next SST starts at
+    /// the size of the last request in the SST before it.
+    ///
+    /// An SST iterator then holds at most `max_fetch_tasks` requests of at most this size plus
+    /// one block, as stored. Decompressed blocks take more memory by the compression ratio.
+    /// [`Self::read_ahead_gauge`] counts what a scan holds.
+    ///
+    /// The default is 0: automatic read-ahead is off, and every request is
+    /// [`Self::read_ahead_bytes`], as before. A value at or below `read_ahead_bytes` also
+    /// turns it off.
+    pub max_read_ahead_bytes: usize,
     /// Whether or not fetched data blocks should be cached. SST indexes,
     /// filters, and stats are cached independently of this setting.
     pub cache_blocks: bool,
     /// The maximum number of concurrent tasks for fetching blocks during scans.
     /// Higher values can improve throughput but use more resources. The default is 1.
     pub max_fetch_tasks: usize,
+    /// Counts the bytes of SST data blocks that this scan fetched or is fetching and has not
+    /// used up yet. Give one gauge to several scans to count all of them. The default is
+    /// `None`: nothing is counted.
+    pub read_ahead_gauge: Option<ReadAheadGauge>,
     /// The iteration order for the scan. Defaults to [`IterationOrder::Ascending`].
     pub order: IterationOrder,
     /// Optional context forwarded to custom filter policies; ignored by
@@ -427,8 +448,10 @@ impl Default for ScanOptions {
             durability_filter: DurabilityLevel::default(),
             dirty: false,
             read_ahead_bytes: 1,
+            max_read_ahead_bytes: 0,
             cache_blocks: false,
             max_fetch_tasks: 1,
+            read_ahead_gauge: None,
             order: IterationOrder::Ascending,
             filter_context: None,
             tracing_options: None,
@@ -474,6 +497,20 @@ impl ScanOptions {
         }
     }
 
+    pub fn with_max_read_ahead_bytes(self, max_read_ahead_bytes: usize) -> Self {
+        Self {
+            max_read_ahead_bytes,
+            ..self
+        }
+    }
+
+    pub fn with_read_ahead_gauge(self, read_ahead_gauge: Option<ReadAheadGauge>) -> Self {
+        Self {
+            read_ahead_gauge,
+            ..self
+        }
+    }
+
     pub fn with_order(self, order: IterationOrder) -> Self {
         Self { order, ..self }
     }
@@ -497,6 +534,51 @@ impl ScanOptions {
             conflict_mask,
             ..self
         }
+    }
+}
+
+/// Counts the bytes that scans hold in read-ahead ([`ScanOptions::read_ahead_gauge`]).
+///
+/// A request counts from when it starts until the iterator moves past its last block, or drops
+/// it. While the request is in flight, it counts its size as stored. After it arrives, it counts
+/// the larger of that size and the size of its decoded blocks. Blocks that come from the block
+/// cache count too. Clones share the same counts.
+#[derive(Clone, Debug, Default)]
+pub struct ReadAheadGauge {
+    counts: std::sync::Arc<ReadAheadCounts>,
+}
+
+#[derive(Debug, Default)]
+struct ReadAheadCounts {
+    held: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadAheadGauge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bytes held now.
+    pub fn held(&self) -> usize {
+        self.counts.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The most bytes held at one time.
+    pub fn peak(&self) -> usize {
+        self.counts.peak.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn add(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held = self.counts.held.fetch_add(bytes, Relaxed) + bytes;
+        self.counts.peak.fetch_max(held, Relaxed);
+    }
+
+    pub(crate) fn sub(&self, bytes: usize) {
+        self.counts
+            .held
+            .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -787,6 +787,20 @@ impl TableStore {
         }
     }
 
+    /// The encoded size of `blocks`, padding included, as
+    /// [`Self::block_range_for_target_bytes`] measures it.
+    pub(crate) fn block_range_bytes(
+        &self,
+        handle: &SsTableHandle,
+        index: &SsTableIndexOwned,
+        blocks: Range<usize>,
+    ) -> usize {
+        let byte_range = self
+            .sst_format
+            .block_range(blocks, &handle.info, &index.borrow());
+        usize::try_from(byte_range.end.saturating_sub(byte_range.start)).unwrap_or(usize::MAX)
+    }
+
     /// Reads specified blocks from an SSTable using the provided index.
     ///
     /// This function reads blocks from the cache if one is available. It reads
