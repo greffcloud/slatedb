@@ -9,6 +9,7 @@ use std::ops::{Bound, Range, RangeBounds};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::Instrument;
 
 use crate::block_iterator::DataBlockIterator;
 use crate::bytes_range::BytesRange;
@@ -24,39 +25,32 @@ use crate::utils::spawn_with_optional_subscriber;
 use crate::{
     iter::{IterationOrder, RowEntryIterator},
     partitioned_keyspace,
-    tablestore::TableStore,
+    tablestore::{FetchedBlock, TableStore},
     types::RowEntry,
     utils::panic_string,
 };
 
 enum FetchTask {
-    InFlight(AbortOnDropHandle<Result<VecDeque<Arc<Block>>, SlateDBError>>),
+    InFlight(AbortOnDropHandle<Result<VecDeque<FetchedBlock>, SlateDBError>>),
     /// A one-block read polled by the iterator itself. With one fetch task,
     /// the iterator awaits each read as soon as it is queued, so a spawn would
     /// overlap nothing. Dropping the future cancels the read, as aborting the
     /// handle does. The mutex is only for `Sync`; polling goes through
     /// `get_mut`, so no lock is held across an await.
-    Inline(parking_lot::Mutex<BoxFuture<'static, Result<VecDeque<Arc<Block>>, SlateDBError>>>),
-    Finished(VecDeque<Arc<Block>>),
+    Inline(parking_lot::Mutex<BoxFuture<'static, Result<VecDeque<FetchedBlock>, SlateDBError>>>),
+    /// The fetched blocks, as stored until the iterator reaches them.
+    Finished(VecDeque<FetchedBlock>),
 }
 
 /// A fetch and the bytes it counts in [`SstIteratorOptions::read_ahead_gauge`].
 struct Fetch {
     task: FetchTask,
     held: Option<HeldBytes>,
-    /// The size of the fetched blocks as stored.
-    stored: usize,
 }
 
 impl Fetch {
-    /// Keeps the fetched `blocks`. From now on they count at least their
-    /// decoded size.
-    fn finish(&mut self, blocks: VecDeque<Arc<Block>>) {
-        if let Some(held) = &mut self.held {
-            let decoded = blocks.iter().map(|block| block.size()).sum();
-            held.gauge.arrived(self.stored, decoded);
-            held.set(self.stored.max(decoded));
-        }
+    /// Keeps the fetched `blocks`.
+    fn finish(&mut self, blocks: VecDeque<FetchedBlock>) {
         self.task = FetchTask::Finished(blocks);
     }
 }
@@ -501,6 +495,8 @@ pub(crate) struct InternalSstIterator<'a> {
     read_ahead: ReadAhead,
     /// See [`Self::count_budget_source`].
     budget_source: Option<ReadAheadSource>,
+    /// The decoded block that the iterator reads, in [`SstIteratorOptions::read_ahead_gauge`].
+    block_held: Option<HeldBytes>,
     table_store: Arc<TableStore>,
     options: SstIteratorOptions,
     tracing_context: Option<SstTracingContext>,
@@ -535,6 +531,7 @@ impl<'a> InternalSstIterator<'a> {
             fetch_tasks: VecDeque::new(),
             read_ahead: ReadAhead::start(&options),
             budget_source: None,
+            block_held: None,
             table_store,
             options,
             tracing_context,
@@ -635,6 +632,7 @@ impl<'a> InternalSstIterator<'a> {
             let tasks = self.fetch_tasks.iter();
             let own = tasks
                 .flat_map(|fetch| &fetch.held)
+                .chain(&self.block_held)
                 .map(|held| held.bytes)
                 .sum();
             let gauge = self.options.read_ahead_gauge.as_ref();
@@ -715,21 +713,18 @@ impl<'a> InternalSstIterator<'a> {
     /// Starts the read of `blocks`.
     ///
     /// With one fetch task and one block, the read is awaited as soon as it is
-    /// queued and decodes quickly, so it is polled inline. Otherwise it is
-    /// spawned: with more tasks, reads ahead of the consumer run in parallel,
-    /// and a multi-block read decodes on its own thread. Iterators that are
-    /// initialized together, as in range scans and compaction, then decode
-    /// their first blocks on different threads.
+    /// queued, so it is polled inline. Otherwise it is spawned: with more
+    /// tasks, reads ahead of the consumer run in parallel. The blocks stay as
+    /// stored until [`Self::next_iter`] reaches them, so read-ahead holds
+    /// compressed bytes.
     fn start_fetch(
         &self,
         index: Arc<SsTableIndexOwned>,
         blocks: Range<usize>,
         stored: usize,
     ) -> Fetch {
-        let held = self.options.read_ahead_gauge.clone().map(|gauge| {
-            let estimate = gauge.convert(stored, true);
-            HeldBytes::new(gauge, estimate)
-        });
+        let gauge = self.options.read_ahead_gauge.clone();
+        let held = gauge.map(|gauge| HeldBytes::new(gauge, stored));
         let table = self.view.table_as_ref().sst.clone();
         let table_store = self.table_store.clone();
         let cache_blocks = self.options.cache_blocks;
@@ -739,16 +734,18 @@ impl<'a> InternalSstIterator<'a> {
         let single_block = blocks.len() == 1;
         let single_prefetch = self.options.max_fetch_tasks == 1;
         let read = async move {
+            let span = read_trace.new_read_block_span(table.id, sst_level.as_ref());
             table_store
-                .read_blocks_using_index(
+                .read_blocks_in_span(
                     &table,
                     index,
                     blocks,
                     cache_blocks,
                     segment,
-                    &read_trace,
-                    sst_level.as_ref(),
+                    span.clone(),
+                    true,
                 )
+                .instrument(span)
                 .await
         };
         let task = if single_prefetch && single_block {
@@ -756,7 +753,7 @@ impl<'a> InternalSstIterator<'a> {
         } else {
             FetchTask::InFlight(AbortOnDropHandle::new(spawn_with_optional_subscriber(read)))
         };
-        Fetch { task, held, stored }
+        Fetch { task, held }
     }
 
     async fn next_iter(
@@ -791,15 +788,26 @@ impl<'a> InternalSstIterator<'a> {
                     }
                     FetchTask::Finished(blocks) => {
                         // For descending order, pop from back; for ascending, pop from front
-                        let block = match self.options.order {
-                            IterationOrder::Ascending => blocks.pop_front(),
-                            IterationOrder::Descending => blocks.pop_back(),
+                        let i = match self.options.order {
+                            IterationOrder::Ascending => 0,
+                            IterationOrder::Descending => blocks.len().saturating_sub(1),
                         };
 
-                        if let Some(block) = block {
+                        if let Some(next) = blocks.get(i).cloned() {
+                            // Decode before the block leaves the queue: the caller may cancel.
+                            let (table, store) = (&self.view.table_as_ref().sst, &self.table_store);
+                            let cache_blocks = self.options.cache_blocks;
+                            let block = store
+                                .decode_fetched_block(table, next, cache_blocks)
+                                .await?;
+                            // Each block releases an equal part of what its request holds.
                             if let Some(held) = &mut fetch.held {
-                                held.set(held.bytes.saturating_sub(block.size()));
+                                held.set(held.bytes - held.bytes / blocks.len());
                             }
+                            blocks.remove(i);
+                            let gauge = self.options.read_ahead_gauge.clone();
+                            self.block_held =
+                                gauge.map(|gauge| HeldBytes::new(gauge, block.size()));
                             self.count_budget_source();
                             return Ok(Some(DataBlockIterator::new(
                                 block,
@@ -4809,9 +4817,10 @@ mod tests {
         covered.sort();
         assert_eq!(covered, (0..fixture.num_blocks()).collect::<Vec<_>>());
 
-        // The gauge stays within the bound and drops to zero.
+        // The gauge stays within the bound, plus the block the iterator reads, and drops to zero.
         assert!(gauge.peak() >= READ_AHEAD_MAX);
-        assert!(gauge.peak() <= max_fetch_tasks * (READ_AHEAD_MAX + largest_block));
+        let bound = max_fetch_tasks * (READ_AHEAD_MAX + largest_block) + largest_block;
+        assert!(gauge.peak() <= bound);
         drop(iter);
         assert_eq!(gauge.held(), 0);
     }
@@ -5099,10 +5108,12 @@ mod tests {
         drop(iter);
         assert_eq!(gauge.held(), 0);
 
-        // A lone iterator waits only when it holds nothing. Its requests then
-        // pass the budget by less than one block.
+        // A lone iterator waits only when it holds nothing but the block it
+        // reads. Its requests then pass the budget by less than one block. With
+        // a budget below one block, it holds the block it reads and one more.
         let largest_block = fixture.largest_block_bytes();
-        assert!(gauge.peak() < budget + largest_block, "{}", gauge.peak());
+        let bound = budget.max(largest_block) + largest_block;
+        assert!(gauge.peak() < bound, "{}", gauge.peak());
         let reads = fixture.block_reads(order);
         let mut covered: Vec<usize> = reads.iter().flat_map(|blocks| blocks.clone()).collect();
         covered.sort();

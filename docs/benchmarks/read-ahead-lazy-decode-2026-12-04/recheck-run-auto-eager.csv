@@ -1,0 +1,4 @@
+label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,peak_requests_in_flight,peak_read_ahead_bytes,peak_heap_bytes
+eager,auto,full_10m,50000,190.5,7,2,0,0,0,5788301,3,9821763,14781686
+eager,auto,full_10m_desc,50000,200.7,7,2,0,0,0,5788301,3,10166795,14698226
+eager,auto,full_100m,500000,657.4,35,2,0,0,0,57883974,4,16713948,24954058

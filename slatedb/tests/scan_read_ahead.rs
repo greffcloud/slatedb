@@ -3,7 +3,8 @@
 //!
 //! The data spans the memtable, several L0 SSTs and sorted runs of several SSTs, with tombstones
 //! and merge operands. Each case runs with the block cache on or off, and each scan with and
-//! without `cache_blocks`, in both directions, with one or more fetch tasks.
+//! without `cache_blocks`, in both directions, with one or more fetch tasks. With the `lz4`
+//! feature, its SSTs are compressed.
 //!
 //! A second test scans the tenants of a shared cell, 20 L0 SSTs over 3 sorted runs, with read-ahead
 //! budgets ([`ReadAheadGauge::with_budget`]).
@@ -99,6 +100,9 @@ async fn open_db(path: &str, block_cache: bool) -> Db {
         l0_sst_size_bytes: 64 * 1024 * 1024,
         l0_max_ssts: 10_000,
         l0_max_ssts_per_key: 10_000,
+        // Blocks stay compressed until a scan reaches them.
+        #[cfg(feature = "lz4")]
+        compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
         ..Settings::default()
     };
     let compactor_options = CompactorOptions {
@@ -135,7 +139,7 @@ async fn open_db(path: &str, block_cache: bool) -> Db {
 }
 
 async fn compact_l0(db: &Db) {
-    db.flush().await.unwrap();
+    flush_memtable(db).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         while !db.manifest().l0().is_empty() {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -205,7 +209,7 @@ fn scans_with_auto_read_ahead_match_the_model() {
                                 merged.extend_from_slice(&operand);
                                 model.insert(key(*n), merged.freeze());
                             }
-                            Op::Flush => db.flush().await.unwrap(),
+                            Op::Flush => flush_memtable(&db).await,
                             Op::Compact => compact_l0(&db).await,
                         }
                     }
@@ -259,12 +263,13 @@ fn scans_with_auto_read_ahead_match_the_model() {
                             }
                             // Every request is released, and the scan never held more than
                             // its bound: per SST iterator, `max_fetch_tasks` requests of at
-                            // most the maximum plus one block. A budget lets it pass only by
-                            // one request per SST iterator, of up to its share or one block.
+                            // most the maximum plus one block, and the decoded block it reads.
+                            // A budget lets it pass only by one request per SST iterator, of
+                            // up to its share or one block, and the decoded block it reads.
                             assert_eq!(gauge.held(), 0);
                             let bound = budget.map_or(
-                                sources * max_fetch_tasks * (MAX_READ_AHEAD + 2048),
-                                |budget| budget + sources * (budget.min(MAX_READ_AHEAD) + 2048),
+                                sources * (max_fetch_tasks * (MAX_READ_AHEAD + 2048) + 2048),
+                                |budget| budget + sources * (budget.min(MAX_READ_AHEAD) + 4096),
                             );
                             assert!(gauge.peak() <= bound, "{} > {bound}", gauge.peak());
                         }

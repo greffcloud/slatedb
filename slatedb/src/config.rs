@@ -404,8 +404,8 @@ pub struct ScanOptions {
     /// [`Self::read_ahead_bytes`].
     ///
     /// An SST iterator then holds at most `max_fetch_tasks` requests of at most this size plus
-    /// one block, as stored. Decompressed blocks take more memory by the compression ratio.
-    /// [`Self::read_ahead_gauge`] counts what a scan holds.
+    /// one block, as stored. Blocks stay compressed until the iterator reaches them, and the
+    /// iterator holds one decoded block. [`Self::read_ahead_gauge`] counts what a scan holds.
     ///
     /// The default is 0: automatic read-ahead is off, and every request is
     /// [`Self::read_ahead_bytes`], as before. A value at or below `read_ahead_bytes` also
@@ -544,11 +544,9 @@ impl ScanOptions {
 /// Counts the bytes that scans hold in read-ahead ([`ScanOptions::read_ahead_gauge`]), and can
 /// limit them ([`Self::with_budget`]).
 ///
-/// A request counts from when it starts. In flight, it counts its stored size, times the ratio of
-/// decoded to stored bytes of the requests that arrived before it if that ratio is above 1. After
-/// it arrives, it counts the larger of its stored and decoded sizes, less each block that the
-/// iterator reached. Blocks from the block cache count too. Clones share the counts and the
-/// budget.
+/// A request counts its stored size from when it starts, also for blocks from the block cache. Each
+/// block that the iterator reaches releases an equal part of what is left. Each SST iterator also
+/// counts the decoded size of the block that it reads. Clones share the counts and the budget.
 #[derive(Clone, Debug, Default)]
 pub struct ReadAheadGauge {
     counts: std::sync::Arc<ReadAheadCounts>,
@@ -561,8 +559,6 @@ struct ReadAheadCounts {
     budget: Option<usize>,
     /// The SST iterators under the budget with blocks left to fetch, and left to fetch or read.
     sources: [AtomicUsize; 2],
-    /// The stored and the decoded bytes of the requests that arrived.
-    arrived: [AtomicUsize; 2],
 }
 
 impl ReadAheadGauge {
@@ -609,7 +605,7 @@ impl ReadAheadGauge {
         self.counts.held.fetch_sub(bytes, Relaxed);
     }
 
-    /// The stored bytes that an iterator holding `own` bytes may request ([`Self::with_budget`]).
+    /// The bytes that an iterator holding `own` bytes may request ([`Self::with_budget`]).
     pub(crate) fn room(&self, own: usize, waiting: bool, continues: bool) -> Option<usize> {
         let budget = self.counts.budget?;
         let sources = &self.counts.sources;
@@ -619,23 +615,7 @@ impl ReadAheadGauge {
         if waiting {
             room = room.max(reading.saturating_sub(own));
         }
-        let room = room * usize::from(continues && (waiting || room >= fetching / 2));
-        Some(self.convert(room, false))
-    }
-
-    /// Converts stored bytes to decoded bytes, or back, at the decode ratio if it is above 1.
-    pub(crate) fn convert(&self, bytes: usize, to_decoded: bool) -> usize {
-        let arrived = &self.counts.arrived;
-        let [stored, decoded] = arrived.each_ref().map(|n| n.load(Relaxed) as f64);
-        let ratio = (decoded / stored).max(1.0);
-        let ratio = if to_decoded { ratio } else { ratio.recip() };
-        (bytes as f64 * ratio) as usize
-    }
-
-    /// Records a request of `stored` bytes that arrived as `decoded` bytes of blocks.
-    pub(crate) fn arrived(&self, stored: usize, decoded: usize) {
-        self.counts.arrived[0].fetch_add(stored, Relaxed);
-        self.counts.arrived[1].fetch_add(decoded, Relaxed);
+        Some(room * usize::from(continues && (waiting || room >= fetching / 2)))
     }
 
     /// Counts an SST iterator in the shares of the budget, if any, until the result drops.

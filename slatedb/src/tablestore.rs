@@ -45,6 +45,14 @@ use crate::sst_upload::SstUploadGuard;
 use crate::types::RowEntry;
 use tracing::Instrument;
 
+/// A data block from [`TableStore::read_blocks_in_span`].
+#[derive(Clone)]
+pub(crate) enum FetchedBlock {
+    Decoded(Arc<Block>),
+    /// The block as stored, with a valid checksum, and its offset in the SST.
+    Encoded(Bytes, u64),
+}
+
 pub(crate) struct TableStore {
     object_store: Arc<dyn ObjectStore>,
     // `sst_format` and `path_resolver` are behind `Arc`s so that building a
@@ -822,18 +830,49 @@ impl TableStore {
         sst_level: Option<&SstTraceLevel>,
     ) -> Result<VecDeque<Arc<Block>>, SlateDBError> {
         let span = trace.new_read_block_span(handle.id, sst_level);
-        let read = self.read_blocks_using_index_inner(
+        let read = self.read_blocks_in_span(
             handle,
             index,
             blocks,
             cache_blocks,
             segment,
             span.clone(),
+            false,
         );
-        read.instrument(span).await
+        let blocks = read.instrument(span).await?.into_iter();
+        let blocks = blocks.map(|block| match block {
+            FetchedBlock::Decoded(block) => block,
+            FetchedBlock::Encoded(..) => unreachable!("a read that is not lazy decodes its blocks"),
+        });
+        Ok(blocks.collect())
     }
 
-    async fn read_blocks_using_index_inner(
+    /// Decodes a block from [`Self::read_blocks_in_span`], and caches it if `cache_blocks`.
+    pub(crate) async fn decode_fetched_block(
+        &self,
+        handle: &SsTableHandle,
+        block: FetchedBlock,
+        cache_blocks: bool,
+    ) -> Result<Arc<Block>, SlateDBError> {
+        let (bytes, offset) = match block {
+            FetchedBlock::Decoded(block) => return Ok(block),
+            FetchedBlock::Encoded(bytes, offset) => (bytes, offset),
+        };
+        let codec = handle.info.compression_codec;
+        let block = self.sst_format.decode_block(bytes, codec).await;
+        let block = block.map_err(|e| e.with_path(&self.path(&handle.id)))?;
+        let Some(cache) = self.cache_for_reads().filter(|_| cache_blocks) else {
+            return Ok(Arc::new(block));
+        };
+        let entry = CachedEntry::with_block(&block);
+        let cached = entry.block().expect("entry holds a block");
+        cache.insert((handle.id, offset).into(), entry).await;
+        Ok(cached)
+    }
+
+    /// Reads blocks as [`Self::read_blocks_using_index`] does, in `span`. With `lazy`, the blocks
+    /// that it fetches stay as stored until [`Self::decode_fetched_block`].
+    pub(crate) async fn read_blocks_in_span(
         &self,
         handle: &SsTableHandle,
         index: Arc<SsTableIndexOwned>,
@@ -841,7 +880,8 @@ impl TableStore {
         cache_blocks: bool,
         segment: Option<Bytes>,
         span: tracing::Span,
-    ) -> Result<VecDeque<Arc<Block>>, SlateDBError> {
+        lazy: bool,
+    ) -> Result<VecDeque<FetchedBlock>, SlateDBError> {
         // Single-block reads (point-gets via SstIterator::for_key, SstFile::read_block,
         // etc.) take a dedup-aware fast-path: concurrent callers for the same block
         // collapse onto one loader. Multi-block reads fall through to the range-
@@ -860,14 +900,14 @@ impl TableStore {
                             CacheLookup::Miss => (0, 1),
                         };
                         record_read_block_cache_counts(&span, cache_hits, cache_misses);
-                        return Ok(VecDeque::from([block]));
+                        return Ok(VecDeque::from([FetchedBlock::Decoded(block)]));
                     }
                 }
             }
         }
 
         // Each slot holds a cached block, or None if the block must be fetched.
-        let mut slots: Vec<Option<Arc<Block>>> = match self.cache_for_reads() {
+        let mut slots: Vec<Option<FetchedBlock>> = match self.cache_for_reads() {
             Some(cache) => {
                 let index_borrow = index.borrow();
                 join_all(blocks.clone().map(|block_num| async move {
@@ -877,6 +917,7 @@ impl TableStore {
                         .await
                         .unwrap_or(None)
                         .and_then(|entry| entry.block())
+                        .map(FetchedBlock::Decoded)
                 }))
                 .await
             }
@@ -923,12 +964,19 @@ impl TableStore {
                             OBJECT_STORE_COALESCE_DEFAULT,
                         )
                         .await?;
-                        try_join_all(bytes.into_iter().map(|bytes| {
-                            self.sst_format
-                                .decode_block(bytes, handle.info.compression_codec)
-                        }))
-                        .await
-                        .map_err(|e| e.with_path(&obj.path))
+                        let blocks = bytes.into_iter().zip(ranges).map(|(bytes, range)| async {
+                            if lazy {
+                                // A copy does not pin the coalesced GET buffer.
+                                let bytes = Bytes::copy_from_slice(&bytes);
+                                self.sst_format.validate_checksum(bytes.clone())?;
+                                return Ok(FetchedBlock::Encoded(bytes, range.start));
+                            }
+                            let codec = handle.info.compression_codec;
+                            let block = self.sst_format.decode_block(bytes, codec).await?;
+                            Ok(FetchedBlock::Decoded(Arc::new(block)))
+                        });
+                        let blocks = try_join_all(blocks).await;
+                        blocks.map_err(|e: SlateDBError| e.with_path(&obj.path))
                     }
                 },
             )
@@ -943,14 +991,14 @@ impl TableStore {
             for ((i, range), block) in missing.into_iter().zip(ranges).zip(fetched) {
                 // Reuse the cache entry's clamped copy so the returned block
                 // does not pin the coalesced GET buffer.
-                let block = match cache {
-                    Some(cache) => {
+                let block = match (block, cache) {
+                    (FetchedBlock::Decoded(block), Some(cache)) => {
                         let entry = CachedEntry::with_block(&block);
                         let cached = entry.block().expect("entry holds a block");
                         inserts.push(cache.insert((handle.id, range.start).into(), entry));
-                        cached
+                        FetchedBlock::Decoded(cached)
                     }
-                    None => Arc::new(block),
+                    (block, _) => block,
                 };
                 slots[i] = Some(block);
             }

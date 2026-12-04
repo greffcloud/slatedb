@@ -27,6 +27,12 @@
 //! `measure` opens the database as its writer, so it fences any other writer of the same
 //! directory. Give each binary its own copy of the data (`cp -cR D D-before` on APFS), and do not
 //! run two of them on one copy at the same time.
+//!
+//! `setup --layout compressible` and `setup --layout ordinary` write 4 L0 SSTs of 64 MiB of
+//! values, decoded: 512 KiB values of one byte (LZ4 compresses them about 250 times), or the
+//! values of the trees. `compact` then opens the database with the compactor and measures the
+//! compaction of the 4 SSTs into a sorted run. `peak_heap_bytes` is the most heap that the
+//! process held above what it held when the scan or compaction started.
 
 #![allow(
     clippy::disallowed_types,
@@ -34,6 +40,7 @@
     clippy::disallowed_macros
 )]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -103,6 +110,61 @@ fn row_value(i: usize) -> Bytes {
     }
     value.extend(std::iter::repeat_n(b'v', 100));
     Bytes::from(value)
+}
+
+/// Counts the bytes held on the heap, and the most held since [`heap_start`].
+struct CountingAllocator;
+
+static HEAP: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+impl CountingAllocator {
+    fn add(bytes: usize) {
+        let held = HEAP.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        HEAP_PEAK.fetch_max(held, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            Self::add(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            Self::add(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        HEAP.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new.is_null() {
+            HEAP.fetch_sub(layout.size(), Ordering::Relaxed);
+            Self::add(new_size);
+        }
+        new
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Starts a heap peak measurement. Returns the heap held now.
+fn heap_start() -> usize {
+    let held = HEAP.load(Ordering::Relaxed);
+    HEAP_PEAK.store(held, Ordering::Relaxed);
+    held
 }
 
 /// Counts of the requests a [`LatencyStore`] served.
@@ -386,9 +448,105 @@ async fn setup_cell(args: &Args) {
     db.close().await.unwrap();
 }
 
+/// Values of 512 KiB of one byte, or the values of the trees.
+fn compaction_value(layout: &str, i: usize) -> Bytes {
+    match layout {
+        "compressible" => Bytes::from(vec![b'a' + (i % 26) as u8; 512 * 1024]),
+        _ => row_value(i),
+    }
+}
+
+/// Writes 4 L0 SSTs of 64 MiB of values each. Each SST spans the whole key range.
+async fn setup_compaction(args: &Args) {
+    let store = open_store(&args.dir);
+    let settings = Settings {
+        l0_sst_size_bytes: 128 * MIB,
+        ..quiet_settings()
+    };
+    let db = Db::builder("db", store)
+        .with_settings(settings)
+        .build()
+        .await
+        .unwrap();
+    let rows = 64 * MIB / compaction_value(&args.layout, 0).len();
+    for sst in 0..4 {
+        let rows = (0..rows).map(|i| {
+            (
+                row_key(b'k', i * 4 + sst),
+                compaction_value(&args.layout, i),
+            )
+        });
+        write_rows(&db, rows.collect()).await;
+        flush_memtable(&db).await;
+    }
+    println!(
+        "layout={} l0_ssts={}",
+        args.layout,
+        db.manifest().l0().len()
+    );
+    db.close().await.unwrap();
+}
+
+/// Compacts the 4 L0 SSTs of `setup_compaction` into a sorted run.
+async fn compact(args: &Args) {
+    let store = open_store(&args.dir);
+    let settings = Settings {
+        manifest_poll_interval: Duration::from_millis(10),
+        ..quiet_settings()
+    };
+    let options = CompactorOptions {
+        poll_interval: Duration::from_millis(10),
+        worker: Some(CompactionWorkerOptions {
+            compactions_poll_interval: Duration::from_millis(10),
+            compression_codec: Some(CompressionCodec::Lz4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let compactor = CompactorBuilder::new("db", store.clone())
+        .with_scheduler_supplier(Arc::new(SizeTieredCompactionSchedulerSupplier::new()))
+        .with_options(options);
+    store
+        .latency_us
+        .store(args.latency_ms * 1000, Ordering::Relaxed);
+    store.reset();
+    let heap = heap_start();
+    let start = Instant::now();
+    let db = Db::builder("db", store.clone())
+        .with_settings(settings)
+        .with_compactor_builder(compactor)
+        .build()
+        .await
+        .unwrap();
+    while !db.manifest().l0().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let wall = start.elapsed();
+    let peak = HEAP_PEAK.load(Ordering::Relaxed) - heap;
+    store.latency_us.store(0, Ordering::Relaxed);
+    let c = &store.counts;
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let out = format!(
+        "label,layout,wall_ms,range_gets,bytes_read,peak_heap_bytes\n{},{},{:.1},{},{},{}\n",
+        args.label,
+        args.layout,
+        wall.as_secs_f64() * 1000.0,
+        load(&c.range_gets),
+        load(&c.bytes),
+        peak,
+    );
+    print!("{out}");
+    if let Some(path) = &args.out {
+        std::fs::write(path, out).unwrap();
+    }
+    db.close().await.unwrap();
+}
+
 async fn setup(args: &Args) {
-    if args.layout == "cell" {
-        return setup_cell(args).await;
+    match args.layout.as_str() {
+        "cell" => return setup_cell(args).await,
+        "compressible" | "ordinary" => return setup_compaction(args).await,
+        _ => {}
     }
     let store = open_store(&args.dir);
     // Polls the manifest often, so it sees the compactor drain L0.
@@ -602,7 +760,7 @@ fn peak(_: &Option<()>) -> String {
 async fn measure(args: &Args) {
     let mut out = String::from(
         "label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,\
-         peak_requests_in_flight,peak_read_ahead_bytes\n",
+         peak_requests_in_flight,peak_read_ahead_bytes,peak_heap_bytes\n",
     );
     print!("{out}");
     let shapes = if args.layout == "cell" {
@@ -631,6 +789,7 @@ async fn measure(args: &Args) {
             .latency_us
             .store(args.latency_ms * 1000, Ordering::Relaxed);
         store.reset();
+        let heap = heap_start();
         let start = Instant::now();
         let mut iter = db.scan_with_options(range, &options).await.unwrap();
         let mut rows = 0;
@@ -642,12 +801,13 @@ async fn measure(args: &Args) {
         }
         drop(iter);
         let wall = start.elapsed();
+        let heap = HEAP_PEAK.load(Ordering::Relaxed) - heap;
         store.latency_us.store(0, Ordering::Relaxed);
 
         let c = &store.counts;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let line = format!(
-            "{},{},{},{},{:.1},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{}\n",
             args.label,
             args.mode,
             shape.name,
@@ -661,6 +821,7 @@ async fn measure(args: &Args) {
             load(&c.bytes),
             c.peak_in_flight.load(Ordering::Relaxed),
             peak(&gauge),
+            heap,
         );
         print!("{line}");
         out.push_str(&line);
@@ -677,6 +838,7 @@ async fn main() {
     match args.command.as_str() {
         "setup" => setup(&args).await,
         "measure" => measure(&args).await,
+        "compact" => compact(&args).await,
         command => panic!("unknown command {command}"),
     }
 }
