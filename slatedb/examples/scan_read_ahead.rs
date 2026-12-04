@@ -9,9 +9,16 @@
 //! B=target/release/examples/scan_read_ahead
 //! $B setup --dir D --layout l0     # L0 SSTs only
 //! $B setup --dir D --layout run    # one sorted run of several SSTs
+//! $B setup --dir C --layout cell   # 100 tenants: 3 sorted runs, then 20 L0 SSTs
 //! $B measure --dir D --mode auto --latency-ms 25 --label after --out after.csv
 //! $B measure --dir D --mode fixed --latency-ms 25 --label fixed --out fixed.csv
+//! $B measure --dir C --layout cell --mode auto_b16 --label cell --out cell.csv
 //! ```
+//!
+//! Modes: `fixed` (the defaults), `auto` (one block up to 2 MiB x 4), `auto512` (one block up to
+//! 512 KiB x 4), `auto256` (as `auto`, from 256 KiB), `long` (2 MiB x 4 from the first request),
+//! and `srccap<n>` (blobtree's cap: n MiB split by the count of L0 SSTs and sorted runs). A suffix
+//! `_b<n>` adds a budget of n MiB (`ReadAheadGauge::with_budget`).
 //!
 //! `--only a,b` runs only the named shapes. To measure a SlateDB without automatic read-ahead,
 //! build this file there with `RUSTFLAGS="--cfg slatedb_before_read_ahead"`; it then has only
@@ -56,6 +63,30 @@ const TREES: [(&str, u8, usize); 3] = [
     ("10m", b'b', 50_000),
     ("100m", b'c', 500_000),
 ];
+
+/// The shared cell of blobtree's `scan_readahead` example: 100 tenants. `LIGHT` and `HEAVY`
+/// hold 200,000 rows each in the sorted runs, the others 1,500. Each sorted run holds a third of
+/// each tenant, interleaved by key. Each L0 SST holds updates over each tenant's range: 128 KiB
+/// of `LIGHT`, 2 MiB of `HEAVY` and 50 rows of the others.
+const CELL_TENANTS: usize = 100;
+const LIGHT: usize = 40;
+const HEAVY: usize = 60;
+const CELL_RUNS: usize = 3;
+const CELL_FLUSHES_PER_RUN: usize = 4;
+const CELL_L0: usize = 20;
+
+fn cell_key(tenant: usize, row: usize) -> Bytes {
+    Bytes::from(format!("t{tenant:03}{row:010}"))
+}
+
+/// The rows of `tenant` in the sorted runs, and in each L0 SST.
+fn cell_rows(tenant: usize) -> (usize, usize) {
+    match tenant {
+        LIGHT => (200_000, 128 * 1024 / 211),
+        HEAVY => (200_000, 2 * 1024 * 1024 / 211),
+        _ => (1_500, 50),
+    }
+}
 
 fn row_key(prefix: u8, i: usize) -> Bytes {
     Bytes::from(format!("{}{:010}", prefix as char, i))
@@ -256,6 +287,8 @@ fn open_store(dir: &std::path::Path) -> Arc<LatencyStore> {
 fn quiet_settings() -> Settings {
     Settings {
         compression_codec: Some(CompressionCodec::Lz4),
+        l0_max_ssts: 64,
+        l0_max_ssts_per_key: 64,
         manifest_poll_interval: Duration::from_secs(3600),
         compactor_options: None,
         garbage_collector_options: None,
@@ -263,7 +296,100 @@ fn quiet_settings() -> Settings {
     }
 }
 
+async fn write_rows(db: &Db, rows: Vec<(Bytes, Bytes)>) {
+    for chunk in rows.chunks(1000) {
+        let mut batch = WriteBatch::new();
+        for (key, value) in chunk {
+            batch.put(key, value);
+        }
+        db.write(batch).await.unwrap();
+    }
+}
+
+async fn flush_memtable(db: &Db) {
+    let options = FlushOptions {
+        flush_type: FlushType::MemTable,
+    };
+    db.flush_with_options(options).await.unwrap();
+}
+
+/// Writes the cell: the sorted runs with the compactor on, each the compaction of 4 L0 SSTs,
+/// then the L0 SSTs with it off.
+async fn setup_cell(args: &Args) {
+    let store = open_store(&args.dir);
+    let settings = Settings {
+        manifest_poll_interval: Duration::from_millis(100),
+        ..quiet_settings()
+    };
+    let options = CompactorOptions {
+        poll_interval: Duration::from_millis(50),
+        worker: Some(CompactionWorkerOptions {
+            max_sst_size: 16 * 1024 * 1024,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let db = Db::builder("db", store.clone())
+        .with_settings(settings.clone())
+        .with_compactor_builder(
+            CompactorBuilder::new("db", store.clone())
+                .with_scheduler_supplier(Arc::new(SizeTieredCompactionSchedulerSupplier::new()))
+                .with_options(options),
+        )
+        .build()
+        .await
+        .unwrap();
+    for run in 0..CELL_RUNS {
+        for flush in 0..CELL_FLUSHES_PER_RUN {
+            let rows = (0..CELL_TENANTS).flat_map(|tenant| {
+                (0..cell_rows(tenant).0)
+                    .filter(move |i| {
+                        i % CELL_RUNS == run && (i / CELL_RUNS) % CELL_FLUSHES_PER_RUN == flush
+                    })
+                    .map(move |i| (cell_key(tenant, i), row_value(i * 31 + run)))
+            });
+            write_rows(&db, rows.collect()).await;
+            flush_memtable(&db).await;
+        }
+        while !db.manifest().l0().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    db.close().await.unwrap();
+
+    let db = Db::builder("db", store)
+        .with_settings(settings)
+        .build()
+        .await
+        .unwrap();
+    for flush in 0..CELL_L0 {
+        let rows = (0..CELL_TENANTS).flat_map(|tenant| {
+            let (rows, updates) = cell_rows(tenant);
+            (0..updates).map(move |n| {
+                let i = (n * (rows / updates) + flush * 7) % rows;
+                (cell_key(tenant, i), row_value(i * 31 + 100 + flush))
+            })
+        });
+        write_rows(&db, rows.collect()).await;
+        flush_memtable(&db).await;
+    }
+    let manifest = db.manifest();
+    let runs: Vec<usize> = manifest
+        .compacted()
+        .iter()
+        .map(|run| run.sst_views().len())
+        .collect();
+    println!(
+        "layout=cell l0_ssts={} sorted_runs={runs:?}",
+        manifest.l0().len()
+    );
+    db.close().await.unwrap();
+}
+
 async fn setup(args: &Args) {
+    if args.layout == "cell" {
+        return setup_cell(args).await;
+    }
     let store = open_store(&args.dir);
     // Polls the manifest often, so it sees the compactor drain L0.
     let settings = Settings {
@@ -326,13 +452,35 @@ async fn setup(args: &Args) {
     db.close().await.unwrap();
 }
 
-/// A scan shape: a tree, a range of its rows, an order and a row limit.
+/// A scan shape: a key range, an order and a row limit.
 struct Shape {
     name: &'static str,
-    prefix: u8,
-    rows: Range<usize>,
+    range: Range<Bytes>,
     order: IterationOrder,
     limit: usize,
+}
+
+/// The cell's shapes: each of `LIGHT` and `HEAVY` in full, both ways, and its first 100,000 rows.
+fn cell_shapes() -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    for (name, tenant) in [("light", LIGHT), ("heavy", HEAVY)] {
+        let range = cell_key(tenant, 0)..cell_key(tenant + 1, 0);
+        for (kind, order, limit) in [
+            ("full", IterationOrder::Ascending, usize::MAX),
+            ("full_desc", IterationOrder::Descending, usize::MAX),
+            ("limit100k", IterationOrder::Ascending, 100_000),
+        ] {
+            let name = format!("{name}_{kind}").leak();
+            let range = range.clone();
+            shapes.push(Shape {
+                name,
+                range,
+                order,
+                limit,
+            });
+        }
+    }
+    shapes
 }
 
 fn shapes() -> Vec<Shape> {
@@ -341,15 +489,13 @@ fn shapes() -> Vec<Shape> {
     let mut shapes = vec![
         Shape {
             name: "limit1_100m",
-            prefix: big,
-            rows: mid..big_rows,
+            range: row_key(big, mid)..row_key(big, big_rows),
             order: IterationOrder::Ascending,
             limit: 1,
         },
         Shape {
             name: "range40_100m",
-            prefix: big,
-            rows: mid..mid + 40,
+            range: row_key(big, mid)..row_key(big, mid + 40),
             order: IterationOrder::Ascending,
             limit: usize::MAX,
         },
@@ -357,8 +503,7 @@ fn shapes() -> Vec<Shape> {
     for (name, prefix, rows) in TREES {
         let full = |name, order| Shape {
             name,
-            prefix,
-            rows: 0..rows,
+            range: row_key(prefix, 0)..row_key(prefix, rows),
             order,
             limit: usize::MAX,
         };
@@ -374,30 +519,69 @@ fn shapes() -> Vec<Shape> {
     shapes
 }
 
-/// The scan options of `mode`, and the gauge they report to.
+const MIB: usize = 1024 * 1024;
+
+/// The scan options of `mode` for a scan over `sources` L0 SSTs and sorted runs, and the gauge
+/// they report to.
 #[cfg(not(slatedb_before_read_ahead))]
-fn scan_options(mode: &str) -> (ScanOptions, Option<slatedb::config::ReadAheadGauge>) {
-    match mode {
-        "fixed" => (ScanOptions::default(), None),
-        "fixed_gauge" => {
-            let gauge = slatedb::config::ReadAheadGauge::new();
-            let options = ScanOptions::default().with_read_ahead_gauge(Some(gauge.clone()));
-            (options, Some(gauge))
-        }
-        "auto" => {
-            let gauge = slatedb::config::ReadAheadGauge::new();
-            let options = ScanOptions::default()
-                .with_max_read_ahead_bytes(2 * 1024 * 1024)
-                .with_max_fetch_tasks(4)
-                .with_read_ahead_gauge(Some(gauge.clone()));
-            (options, Some(gauge))
+fn scan_options(
+    mode: &str,
+    sources: usize,
+) -> (ScanOptions, Option<slatedb::config::ReadAheadGauge>) {
+    use slatedb::config::ReadAheadGauge;
+    if mode == "fixed" {
+        return (ScanOptions::default(), None);
+    }
+    let (kind, budget) = match mode.split_once("_b") {
+        Some((kind, mib)) => (kind, Some(mib.parse::<usize>().unwrap() * MIB)),
+        None => (mode, None),
+    };
+    let gauge = budget.map_or_else(ReadAheadGauge::new, ReadAheadGauge::with_budget);
+    let options = ScanOptions::default().with_read_ahead_gauge(Some(gauge.clone()));
+    let options = match kind {
+        "fixed_gauge" => options,
+        "auto" => options
+            .with_max_read_ahead_bytes(2 * MIB)
+            .with_max_fetch_tasks(4),
+        "auto512" => options
+            .with_max_read_ahead_bytes(512 * 1024)
+            .with_max_fetch_tasks(4),
+        "auto256" => options
+            .with_read_ahead_bytes(256 * 1024)
+            .with_max_read_ahead_bytes(2 * MIB)
+            .with_max_fetch_tasks(4),
+        "long" => options
+            .with_read_ahead_bytes(2 * MIB)
+            .with_max_fetch_tasks(4),
+        cap if cap.starts_with("srccap") => {
+            let budget = cap["srccap".len()..].parse::<usize>().unwrap() * MIB;
+            let (bytes, tasks) = source_cap(budget, sources);
+            options
+                .with_max_read_ahead_bytes(bytes)
+                .with_max_fetch_tasks(tasks)
         }
         _ => panic!("unknown mode {mode}"),
+    };
+    (options, Some(gauge))
+}
+
+/// Blobtree's cap at 5eeb94c4: the requests of `sources` hold at most `budget` as stored. It
+/// first keeps 2 MiB requests with fewer in flight, down to 2, then makes the 2 requests
+/// smaller, down to 256 KiB, then runs 1 request.
+#[cfg(not(slatedb_before_read_ahead))]
+fn source_cap(budget: usize, sources: usize) -> (usize, usize) {
+    let per_source = budget / sources.max(1);
+    if per_source >= 4 * MIB {
+        (2 * MIB, (per_source / (2 * MIB)).min(4))
+    } else if per_source >= 512 * 1024 {
+        (1 << (per_source / 2).ilog2(), 2)
+    } else {
+        (256 * 1024, 1)
     }
 }
 
 #[cfg(slatedb_before_read_ahead)]
-fn scan_options(mode: &str) -> (ScanOptions, Option<()>) {
+fn scan_options(mode: &str, _sources: usize) -> (ScanOptions, Option<()>) {
     assert_eq!(mode, "fixed", "this SlateDB has only fixed read-ahead");
     (ScanOptions::default(), None)
 }
@@ -421,7 +605,12 @@ async fn measure(args: &Args) {
          peak_requests_in_flight,peak_read_ahead_bytes\n",
     );
     print!("{out}");
-    for shape in shapes() {
+    let shapes = if args.layout == "cell" {
+        cell_shapes()
+    } else {
+        shapes()
+    };
+    for shape in shapes {
         if let Some(only) = &args.only {
             if !only.iter().any(|name| name == shape.name) {
                 continue;
@@ -433,9 +622,10 @@ async fn measure(args: &Args) {
             .build()
             .await
             .unwrap();
-        let (options, gauge) = scan_options(&args.mode);
+        let sources = db.manifest().l0().len() + db.manifest().compacted().len();
+        let (options, gauge) = scan_options(&args.mode, sources);
         let options = options.with_order(shape.order);
-        let range = row_key(shape.prefix, shape.rows.start)..row_key(shape.prefix, shape.rows.end);
+        let range = shape.range.clone();
 
         store
             .latency_us

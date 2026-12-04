@@ -12,7 +12,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::block_iterator::DataBlockIterator;
 use crate::bytes_range::BytesRange;
-use crate::config::ReadAheadGauge;
+use crate::config::{ReadAheadGauge, ReadAheadSource};
 use crate::db_state::{SsTableId, SsTableView};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -44,6 +44,8 @@ enum FetchTask {
 struct Fetch {
     task: FetchTask,
     held: Option<HeldBytes>,
+    /// The size of the fetched blocks as stored.
+    stored: usize,
 }
 
 impl Fetch {
@@ -52,7 +54,8 @@ impl Fetch {
     fn finish(&mut self, blocks: VecDeque<Arc<Block>>) {
         if let Some(held) = &mut self.held {
             let decoded = blocks.iter().map(|block| block.size()).sum();
-            held.set(held.bytes.max(decoded));
+            held.gauge.arrived(self.stored, decoded);
+            held.set(self.stored.max(decoded));
         }
         self.task = FetchTask::Finished(blocks);
     }
@@ -92,8 +95,8 @@ impl Drop for HeldBytes {
 /// This follows the read-ahead of the Linux page cache and RocksDB's iterator
 /// auto-readahead (`initial_auto_readahead_size` up to
 /// `max_auto_readahead_size`): the first request is small, so a point-like
-/// scan reads what it did before. Each later request grows by four times, as
-/// small Linux windows do, while the iterator keeps reading in order. Below
+/// scan reads what it did before. Each later request grows by 16 times while
+/// the iterator keeps reading in order, as each step waits a round trip. Below
 /// the maximum, a request starts only after the iterator used up the last one,
 /// so each growth step follows proof that the scan goes on.
 ///
@@ -110,12 +113,13 @@ struct ReadAhead {
     last_bytes: usize,
     /// Whether the next request may start while others are not used up.
     parallel: bool,
-    /// Whether the next request may use the size the scan reached.
+    /// Whether the iterator continues its scan: it made a request since it
+    /// started, or it follows the SST before it in a sorted run.
     started: bool,
 }
 
 /// How much larger each request of a growing read-ahead is than the last one.
-const READ_AHEAD_GROWTH: usize = 4;
+const READ_AHEAD_GROWTH: usize = 16;
 
 impl ReadAhead {
     /// The read-ahead of an iterator that starts or seeks. A seek also starts
@@ -155,11 +159,11 @@ impl ReadAhead {
                 .max(self.next_bytes)
                 .saturating_mul(READ_AHEAD_GROWTH)
                 .min(max);
-            self.started = true;
             if let Some(scan) = &options.scan_read_ahead_bytes {
                 scan.fetch_max(self.last_bytes, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        self.started = true;
     }
 }
 
@@ -495,6 +499,8 @@ pub(crate) struct InternalSstIterator<'a> {
     block_idx_range: Range<usize>,
     fetch_tasks: VecDeque<Fetch>,
     read_ahead: ReadAhead,
+    /// See [`Self::count_budget_source`].
+    budget_source: Option<ReadAheadSource>,
     table_store: Arc<TableStore>,
     options: SstIteratorOptions,
     tracing_context: Option<SstTracingContext>,
@@ -528,6 +534,7 @@ impl<'a> InternalSstIterator<'a> {
             block_idx_range: 0..0,
             fetch_tasks: VecDeque::new(),
             read_ahead: ReadAhead::start(&options),
+            budget_source: None,
             table_store,
             options,
             tracing_context,
@@ -612,15 +619,31 @@ impl<'a> InternalSstIterator<'a> {
     ///
     /// Each fetch asks for the size [`ReadAhead`] gives. While a growing
     /// read-ahead is below its maximum, a fetch starts only when no other is
-    /// left.
+    /// left. With a budget, a fetch is no larger than the room that
+    /// [`ReadAheadGauge::with_budget`] gives, or one block.
     fn spawn_fetches(&mut self) {
         let Some(index) = self.index.clone() else {
             return;
         };
 
+        let continues = self.read_ahead.started;
+        self.count_budget_source();
         while self.fetch_tasks.len() < self.options.max_fetch_tasks
             && (self.fetch_tasks.is_empty() || self.read_ahead.parallel)
         {
+            let waiting = self.fetch_tasks.is_empty();
+            let tasks = self.fetch_tasks.iter();
+            let own = tasks
+                .flat_map(|fetch| &fetch.held)
+                .map(|held| held.bytes)
+                .sum();
+            let gauge = self.options.read_ahead_gauge.as_ref();
+            let room = gauge.and_then(|gauge| gauge.room(own, waiting, continues));
+            if room == Some(0) && !waiting {
+                break;
+            }
+            let wanted = self.read_ahead.next_request(&self.options);
+            let target = room.map_or(wanted, |room| wanted.min(room.max(1)));
             let sst = &self.view.table_as_ref().sst;
             let blocks = match self.options.order {
                 IterationOrder::Ascending => {
@@ -632,7 +655,7 @@ impl<'a> InternalSstIterator<'a> {
                         sst,
                         &index,
                         self.next_block_idx_to_fetch,
-                        self.read_ahead.next_request(&self.options),
+                        target,
                         IterationOrder::Ascending,
                     );
                     blocks.end = blocks.end.min(self.block_idx_range.end);
@@ -648,7 +671,7 @@ impl<'a> InternalSstIterator<'a> {
                         sst,
                         &index,
                         self.next_block_idx_to_fetch - 1,
-                        self.read_ahead.next_request(&self.options),
+                        target,
                         IterationOrder::Descending,
                     );
                     blocks.start = blocks.start.max(self.block_idx_range.start);
@@ -660,8 +683,27 @@ impl<'a> InternalSstIterator<'a> {
                 .table_store
                 .block_range_bytes(sst, &index, blocks.clone());
             self.read_ahead.requested(&self.options, bytes);
+            // A request of half the room or more is as large as it should grow.
+            self.read_ahead.parallel |= continues && room.is_some_and(|room| wanted >= room / 2);
             let fetch = self.start_fetch(index.clone(), blocks, bytes);
             self.fetch_tasks.push_back(fetch);
+        }
+        self.count_budget_source();
+    }
+
+    /// Counts this iterator in the shares of its gauge's budget while it has
+    /// blocks left to fetch or to read.
+    fn count_budget_source(&mut self) {
+        let fetching = match self.options.order {
+            IterationOrder::Ascending => self.next_block_idx_to_fetch < self.block_idx_range.end,
+            IterationOrder::Descending => self.next_block_idx_to_fetch > self.block_idx_range.start,
+        };
+        let used_up =
+            |fetch: &Fetch| matches!(&fetch.task, FetchTask::Finished(blocks) if blocks.is_empty());
+        let state = (fetching || !self.fetch_tasks.iter().all(used_up)).then_some(fetching);
+        if self.budget_source.as_ref().map(|source| source.1) != state {
+            let gauge = self.options.read_ahead_gauge.as_ref();
+            self.budget_source = state.and_then(|fetching| gauge?.source(fetching));
         }
     }
 
@@ -682,13 +724,12 @@ impl<'a> InternalSstIterator<'a> {
         &self,
         index: Arc<SsTableIndexOwned>,
         blocks: Range<usize>,
-        bytes: usize,
+        stored: usize,
     ) -> Fetch {
-        let held = self
-            .options
-            .read_ahead_gauge
-            .clone()
-            .map(|gauge| HeldBytes::new(gauge, bytes));
+        let held = self.options.read_ahead_gauge.clone().map(|gauge| {
+            let estimate = gauge.convert(stored, true);
+            HeldBytes::new(gauge, estimate)
+        });
         let table = self.view.table_as_ref().sst.clone();
         let table_store = self.table_store.clone();
         let cache_blocks = self.options.cache_blocks;
@@ -715,7 +756,7 @@ impl<'a> InternalSstIterator<'a> {
         } else {
             FetchTask::InFlight(AbortOnDropHandle::new(spawn_with_optional_subscriber(read)))
         };
-        Fetch { task, held }
+        Fetch { task, held, stored }
     }
 
     async fn next_iter(
@@ -756,6 +797,10 @@ impl<'a> InternalSstIterator<'a> {
                         };
 
                         if let Some(block) = block {
+                            if let Some(held) = &mut fetch.held {
+                                held.set(held.bytes.saturating_sub(block.size()));
+                            }
+                            self.count_budget_source();
                             return Ok(Some(DataBlockIterator::new(
                                 block,
                                 sst_version,
@@ -4741,8 +4786,8 @@ mod tests {
         assert_eq!(rows, fixture.keys.len());
         assert_eq!(most_tasks, max_fetch_tasks);
 
-        // Requests start at one block and each is at least four times the last
-        // one until they reach the maximum. Together they read every block once.
+        // Requests start at one block and each grows by READ_AHEAD_GROWTH until
+        // they reach the maximum. Together they read every block once.
         let reads = fixture.block_reads(order);
         let sizes: Vec<usize> = reads
             .iter()
@@ -4751,7 +4796,7 @@ mod tests {
         assert_eq!(reads[0].len(), 1, "{reads:?}");
         for pair in sizes[..sizes.len() - 1].windows(2) {
             assert!(
-                pair[1] >= (4 * pair[0]).min(READ_AHEAD_MAX),
+                pair[1] >= (READ_AHEAD_GROWTH * pair[0]).min(READ_AHEAD_MAX),
                 "requests must grow: {sizes:?}"
             );
         }
@@ -5025,6 +5070,100 @@ mod tests {
             let reads = fixture.block_reads(IterationOrder::Ascending);
             assert_eq!(reads.len(), fixture.num_blocks());
             assert!(reads.iter().all(|blocks| blocks.len() == 1));
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_read_ahead_stays_within_its_budget(
+        #[values(IterationOrder::Ascending, IterationOrder::Descending)] order: IterationOrder,
+        #[values(1, 4)] max_fetch_tasks: usize,
+        #[values(1, 1000, 3000)] budget: usize,
+    ) {
+        let fixture = ReadAheadFixture::new(400, None).await;
+        let gauge = ReadAheadGauge::with_budget(budget);
+        let options = SstIteratorOptions {
+            read_ahead_gauge: Some(gauge.clone()),
+            ..fixture.options(order, max_fetch_tasks)
+        };
+        let mut iter = SstIterator::new_owned_initialized(
+            ..,
+            fixture.sst.clone(),
+            fixture.table_store.clone(),
+            options,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(drain(&mut iter).await.len(), fixture.keys.len());
+        drop(iter);
+        assert_eq!(gauge.held(), 0);
+
+        // A lone iterator waits only when it holds nothing. Its requests then
+        // pass the budget by less than one block.
+        let largest_block = fixture.largest_block_bytes();
+        assert!(gauge.peak() < budget + largest_block, "{}", gauge.peak());
+        let reads = fixture.block_reads(order);
+        let mut covered: Vec<usize> = reads.iter().flat_map(|blocks| blocks.clone()).collect();
+        covered.sort();
+        assert_eq!(covered, (0..fixture.num_blocks()).collect::<Vec<_>>());
+        if budget < largest_block {
+            assert!(reads.iter().all(|blocks| blocks.len() == 1), "{reads:?}");
+        } else {
+            assert!(gauge.peak() > budget / 2, "{}", gauge.peak());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_budget_is_shared_by_the_iterators_that_fetch_or_hold_blocks() {
+        let fixture = ReadAheadFixture::new(400, None).await;
+        let budget = 4000;
+        let largest_block = fixture.largest_block_bytes();
+        for other_is_used_up in [false, true] {
+            let gauge = ReadAheadGauge::with_budget(budget);
+            let options = SstIteratorOptions {
+                read_ahead_gauge: Some(gauge.clone()),
+                ..fixture.options(IterationOrder::Ascending, 4)
+            };
+            // Another iterator of the scan, which the scan does not read yet,
+            // or reads to its end.
+            let mut other = SstIterator::new_owned_initialized(
+                ..,
+                fixture.sst.clone(),
+                fixture.table_store.clone(),
+                options.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            while other_is_used_up && other.next().await.unwrap().is_some() {}
+            let other_held = gauge.held();
+            let mut iter = SstIterator::new_owned_initialized(
+                ..,
+                fixture.sst.clone(),
+                fixture.table_store.clone(),
+                options,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut most = 0;
+            loop {
+                most = most.max(gauge.held() - other_held);
+                if iter.next().await.unwrap().is_none() {
+                    break;
+                }
+            }
+            // While it has blocks left, the other iterator keeps half of the
+            // budget. After, this one may use all that the other does not hold.
+            if !other_is_used_up {
+                assert!(most < budget / 2 + largest_block, "{most}");
+            } else {
+                assert!(most >= budget / 2 + largest_block, "{most}");
+                assert!(most < budget - other_held + largest_block, "{most}");
+            }
+            drop((iter, other));
+            assert_eq!(gauge.held(), 0);
         }
     }
 }

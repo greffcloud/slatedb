@@ -1,0 +1,7 @@
+label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,peak_requests_in_flight,peak_read_ahead_bytes
+run,long,limit1_100m,1,59.6,5,2,0,0,0,8543063,4,10340258
+run,long,range40_100m,40,54.0,2,2,0,0,0,153957,3,12073
+run,long,full_1m,5000,61.9,2,2,0,0,0,731823,3,1118558
+run,long,full_10m,50000,107.5,4,2,0,0,0,5788301,3,7650230
+run,long,full_10m_desc,50000,99.5,4,2,0,0,0,5788301,3,7730900
+run,long,full_100m,500000,544.4,33,2,0,0,0,57883974,4,16713948

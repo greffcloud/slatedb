@@ -1,0 +1,7 @@
+label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,peak_requests_in_flight,peak_read_ahead_bytes
+cell,auto_b32,light_full,200000,1350.4,93,2,0,0,0,26023781,9,26222406
+cell,auto_b32,light_full_desc,200000,1328.1,92,2,0,0,0,26023781,9,26120993
+cell,auto_b32,light_limit100k,100000,1234.3,92,2,0,0,0,25032928,9,26222406
+cell,auto_b32,heavy_full,200000,2099.0,148,2,0,0,0,47925031,21,33566137
+cell,auto_b32,heavy_full_desc,200000,1599.2,154,2,0,0,0,47925031,24,33555862
+cell,auto_b32,heavy_limit100k,100000,1764.4,136,2,0,0,0,34525848,21,33566137

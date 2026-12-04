@@ -4,6 +4,9 @@
 //! The data spans the memtable, several L0 SSTs and sorted runs of several SSTs, with tombstones
 //! and merge operands. Each case runs with the block cache on or off, and each scan with and
 //! without `cache_blocks`, in both directions, with one or more fetch tasks.
+//!
+//! A second test scans the tenants of a shared cell, 20 L0 SSTs over 3 sorted runs, with read-ahead
+//! budgets ([`ReadAheadGauge::with_budget`]).
 
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
@@ -16,8 +19,8 @@ use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use slatedb::config::{
-    CompactionWorkerOptions, CompactorOptions, ReadAheadGauge, ScanOptions, Settings,
-    SizeTieredCompactionSchedulerOptions,
+    CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType, ReadAheadGauge,
+    ScanOptions, Settings, SizeTieredCompactionSchedulerOptions,
 };
 use slatedb::object_store::{memory::InMemory, ObjectStore};
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
@@ -91,7 +94,9 @@ async fn open_db(path: &str, block_cache: bool) -> Db {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let settings = Settings {
         manifest_poll_interval: Duration::from_millis(10),
-        l0_sst_size_bytes: 8 * 1024,
+        // No memtable flush by size. Only Op::Flush adds an SST, so a flush
+        // cannot add a source after the test counts them.
+        l0_sst_size_bytes: 64 * 1024 * 1024,
         l0_max_ssts: 10_000,
         l0_max_ssts_per_key: 10_000,
         ..Settings::default()
@@ -214,8 +219,15 @@ fn scans_with_auto_read_ahead_match_the_model() {
                             .collect();
                         let mut descending = ascending.clone();
                         descending.reverse();
-                        for (max_fetch_tasks, cache_blocks) in [(1, false), (3, true), (3, false)] {
-                            let gauge = ReadAheadGauge::new();
+                        for (max_fetch_tasks, cache_blocks, budget) in [
+                            (1, false, None),
+                            (3, true, None),
+                            (3, false, None),
+                            (4, false, Some(4096)),
+                            (4, true, Some(1)),
+                        ] {
+                            let gauge = budget
+                                .map_or_else(ReadAheadGauge::new, ReadAheadGauge::with_budget);
                             let options = ScanOptions::default()
                                 .with_max_read_ahead_bytes(MAX_READ_AHEAD)
                                 .with_max_fetch_tasks(max_fetch_tasks)
@@ -247,9 +259,13 @@ fn scans_with_auto_read_ahead_match_the_model() {
                             }
                             // Every request is released, and the scan never held more than
                             // its bound: per SST iterator, `max_fetch_tasks` requests of at
-                            // most the maximum plus one block.
+                            // most the maximum plus one block. A budget lets it pass only by
+                            // one request per SST iterator, of up to its share or one block.
                             assert_eq!(gauge.held(), 0);
-                            let bound = sources * max_fetch_tasks * (MAX_READ_AHEAD + 2048);
+                            let bound = budget.map_or(
+                                sources * max_fetch_tasks * (MAX_READ_AHEAD + 2048),
+                                |budget| budget + sources * (budget.min(MAX_READ_AHEAD) + 2048),
+                            );
                             assert!(gauge.peak() <= bound, "{} > {bound}", gauge.peak());
                         }
                     }
@@ -259,4 +275,194 @@ fn scans_with_auto_read_ahead_match_the_model() {
             },
         )
         .unwrap();
+}
+
+/// The sources of the cell: L0 SSTs and sorted runs.
+const CELL_L0: usize = 20;
+const CELL_RUNS: u32 = 3;
+
+/// Opens the cell's database, with the size-tiered compactor if `compactor`. The compactor
+/// compacts each 4 L0 SSTs into a new sorted run, and merges no fewer than 4 sorted runs.
+async fn open_cell(path: &str, object_store: Arc<dyn ObjectStore>, compactor: bool) -> Db {
+    let settings = Settings {
+        manifest_poll_interval: Duration::from_millis(10),
+        l0_max_ssts: 64,
+        l0_max_ssts_per_key: 64,
+        compactor_options: None,
+        ..Settings::default()
+    };
+    let builder = Db::builder(path, object_store.clone())
+        .with_settings(settings)
+        .with_sst_block_size(SstBlockSize::Block1Kib)
+        .with_merge_operator(Arc::new(ConcatMerge));
+    let builder = if compactor {
+        let options = CompactorOptions {
+            poll_interval: Duration::from_millis(1),
+            commit_compacted_interval: Duration::from_millis(1),
+            worker: Some(CompactionWorkerOptions {
+                compactions_poll_interval: Duration::from_millis(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        builder.with_compactor_builder(
+            CompactorBuilder::new(path, object_store)
+                .with_scheduler_supplier(Arc::new(SizeTieredCompactionSchedulerSupplier::new()))
+                .with_options(options),
+        )
+    } else {
+        builder
+    };
+    builder.build().await.unwrap()
+}
+
+/// A key of `tenant`, a one-byte prefix.
+fn cell_key(tenant: u8, n: u32) -> Bytes {
+    let mut key = vec![tenant];
+    key.extend_from_slice(&n.to_be_bytes());
+    Bytes::from(key)
+}
+
+/// The rows of `tenant` in the sorted runs, and its updates in each L0 SST.
+fn cell_rows(tenant: u8) -> (u32, u32) {
+    match tenant {
+        b'l' => (1200, 6),
+        b'h' => (1200, 120),
+        _ => (60, 2),
+    }
+}
+
+async fn flush_memtable(db: &Db) {
+    let options = FlushOptions {
+        flush_type: FlushType::MemTable,
+    };
+    db.flush_with_options(options).await.unwrap();
+}
+
+#[test]
+fn budgets_hold_for_tenants_of_a_cell_of_l0_ssts_and_sorted_runs() {
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let path = "/tmp/budgets_hold_for_tenants_of_a_cell";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let tenants = [b'a', b'h', b'l', b'z'];
+        let mut model: BTreeMap<Bytes, Bytes> = BTreeMap::new();
+
+        // Each sorted run holds a third of each tenant's rows, interleaved by key.
+        let db = open_cell(path, object_store.clone(), true).await;
+        for run in 0..CELL_RUNS {
+            for flush in 0..4 {
+                for tenant in tenants {
+                    let rows = (0..cell_rows(tenant).0)
+                        .filter(|n| n % CELL_RUNS == run && (n / CELL_RUNS) % 4 == flush);
+                    for n in rows {
+                        let value = Bytes::from(vec![n as u8 ^ run as u8; 64]);
+                        db.put(cell_key(tenant, n), &value).await.unwrap();
+                        model.insert(cell_key(tenant, n), value);
+                    }
+                }
+                flush_memtable(&db).await;
+            }
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !db.manifest().l0().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the compactor did not drain L0");
+        }
+        db.close().await.unwrap();
+
+        // Each L0 SST holds updates over each tenant's range: values, tombstones and merge
+        // operands.
+        let db = open_cell(path, object_store, false).await;
+        for flush in 0..CELL_L0 as u32 {
+            for tenant in tenants {
+                let (rows, updates) = cell_rows(tenant);
+                for i in 0..updates {
+                    let key = cell_key(tenant, (i * (rows / updates) + flush * 7) % rows);
+                    match (i + flush) % 10 {
+                        0 => {
+                            db.delete(&key).await.unwrap();
+                            model.remove(&key);
+                        }
+                        1 => {
+                            let operand = Bytes::from(vec![flush as u8; 8]);
+                            db.merge(&key, &operand).await.unwrap();
+                            let base = model.get(&key).cloned().unwrap_or_default();
+                            let mut merged = BytesMut::from(base.as_ref());
+                            merged.extend_from_slice(&operand);
+                            model.insert(key, merged.freeze());
+                        }
+                        _ => {
+                            let value = Bytes::from(vec![flush as u8; 64]);
+                            db.put(&key, &value).await.unwrap();
+                            model.insert(key, value);
+                        }
+                    }
+                }
+            }
+            flush_memtable(&db).await;
+        }
+        let manifest = db.manifest();
+        assert_eq!(manifest.l0().len(), CELL_L0);
+        assert_eq!(manifest.compacted().len(), CELL_RUNS as usize);
+        let sources = CELL_L0 + CELL_RUNS as usize;
+
+        // Budgets from more than a request per source to less than a block per source.
+        for tenant in [b'l', b'h'] {
+            let range = cell_key(tenant, 0)..cell_key(tenant + 1, 0);
+            let ascending: Vec<(Bytes, Bytes)> = model
+                .range(range.clone())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut descending = ascending.clone();
+            descending.reverse();
+            let mut uncapped = [0; 2];
+            for budget in [None, Some(256 * 1024), Some(16 * 1024), Some(1)] {
+                let orders = [
+                    (IterationOrder::Ascending, &ascending),
+                    (IterationOrder::Descending, &descending),
+                ];
+                for (direction, (order, expected)) in orders.into_iter().enumerate() {
+                    let gauge =
+                        budget.map_or_else(ReadAheadGauge::new, ReadAheadGauge::with_budget);
+                    let options = ScanOptions::default()
+                        .with_max_read_ahead_bytes(MAX_READ_AHEAD)
+                        .with_max_fetch_tasks(4)
+                        .with_read_ahead_gauge(Some(gauge.clone()))
+                        .with_order(order);
+                    let bounds = (
+                        Included(range.start.clone()),
+                        Bound::Excluded(range.end.clone()),
+                    );
+                    assert_eq!(
+                        &scan(&db, bounds, &options, None).await,
+                        expected,
+                        "tenant {tenant} {order:?} budget {budget:?}"
+                    );
+                    assert_eq!(gauge.held(), 0);
+                    // The scan passes its budget only by one request per SST iterator that it
+                    // waits on, of up to the iterator's share or one block. A budget below what
+                    // the scan holds without one cuts what it holds.
+                    let peak = gauge.peak();
+                    let bound = budget.map_or(sources * 4 * (MAX_READ_AHEAD + 2048), |budget| {
+                        budget + sources * (budget.min(MAX_READ_AHEAD) + 2048)
+                    });
+                    assert!(
+                        peak <= bound,
+                        "tenant {tenant} {order:?} budget {budget:?}: {peak} > {bound}"
+                    );
+                    match budget {
+                        None => uncapped[direction] = peak,
+                        Some(budget) if budget <= 16 * 1024 => {
+                            assert!(peak < uncapped[direction], "{peak} {uncapped:?}");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        db.close().await.unwrap();
+    });
 }

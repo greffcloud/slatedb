@@ -1,0 +1,7 @@
+label,mode,shape,rows,wall_ms,range_gets,gets,heads,lists,writes,bytes_read,peak_requests_in_flight,peak_read_ahead_bytes
+g4-run,auto,limit1_100m,1,57.3,2,2,0,0,0,149786,3,4026
+g4-run,auto,range40_100m,40,84.8,3,1,0,0,0,153957,2,8047
+g4-run,auto,full_1m,5000,174.7,6,2,0,0,0,731823,3,693473
+g4-run,auto,full_10m,50000,229.6,9,2,0,0,0,5788301,3,9281093
+g4-run,auto,full_10m_desc,50000,259.5,9,2,0,0,0,5788301,3,5703750
+g4-run,auto,full_100m,500000,677.6,37,2,0,0,0,57883974,4,16713948
