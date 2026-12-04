@@ -338,6 +338,7 @@ impl TokioCompactionExecutorInner {
             max_fetch_tasks: self.options.max_fetch_tasks,
             target_bytes_to_fetch: self.options.bytes_to_fetch,
             max_read_ahead_bytes: 0,
+            scan_read_ahead_bytes: None,
             read_ahead_gauge: None,
             cache_blocks: false, // don't clobber the cache
             cache_metadata: false,

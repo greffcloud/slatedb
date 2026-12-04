@@ -96,6 +96,12 @@ impl Drop for HeldBytes {
 /// small Linux windows do, while the iterator keeps reading in order. Below
 /// the maximum, a request starts only after the iterator used up the last one,
 /// so each growth step follows proof that the scan goes on.
+///
+/// The SST iterators of one scan share the size of the largest request one of
+/// them made ([`SstIteratorOptions::scan_read_ahead_bytes`]). After its first
+/// request, an iterator asks for at least that size, so an SST that the scan
+/// reaches late does not grow from one block again. This is what RocksDB's
+/// `adaptive_readahead` does across the files of a level.
 #[derive(Clone, Copy, Debug)]
 struct ReadAhead {
     /// The size the next request asks for.
@@ -104,18 +110,39 @@ struct ReadAhead {
     last_bytes: usize,
     /// Whether the next request may start while others are not used up.
     parallel: bool,
+    /// Whether the next request may use the size the scan reached.
+    started: bool,
 }
 
 /// How much larger each request of a growing read-ahead is than the last one.
 const READ_AHEAD_GROWTH: usize = 4;
 
 impl ReadAhead {
+    /// The read-ahead of an iterator that starts or seeks. A seek also starts
+    /// the scan's shared size again.
     fn start(options: &SstIteratorOptions) -> Self {
         Self {
             next_bytes: options.target_bytes_to_fetch,
             last_bytes: options.target_bytes_to_fetch,
             parallel: !options.grows_read_ahead(),
+            started: false,
         }
+    }
+
+    /// The size of the next request.
+    fn next_request(&mut self, options: &SstIteratorOptions) -> usize {
+        if let (true, true, Some(scan)) = (
+            options.grows_read_ahead(),
+            self.started,
+            &options.scan_read_ahead_bytes,
+        ) {
+            let scan_bytes = scan.load(std::sync::atomic::Ordering::Relaxed);
+            self.next_bytes = self
+                .next_bytes
+                .max(scan_bytes)
+                .min(options.max_read_ahead_bytes);
+        }
+        self.next_bytes
     }
 
     /// Records a request of `bytes` that asked for `self.next_bytes`.
@@ -128,15 +155,10 @@ impl ReadAhead {
                 .max(self.next_bytes)
                 .saturating_mul(READ_AHEAD_GROWTH)
                 .min(max);
-        }
-    }
-
-    /// Continues at `bytes`, the size the last request of the previous SST of
-    /// a sorted run asked for.
-    fn resume(&mut self, options: &SstIteratorOptions, bytes: usize) {
-        if options.grows_read_ahead() && bytes > self.next_bytes {
-            self.next_bytes = bytes.min(options.max_read_ahead_bytes);
-            self.parallel = self.next_bytes >= options.max_read_ahead_bytes;
+            self.started = true;
+            if let Some(scan) = &options.scan_read_ahead_bytes {
+                scan.fetch_max(self.last_bytes, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
@@ -147,6 +169,9 @@ pub(crate) struct SstIteratorOptions {
     pub(crate) target_bytes_to_fetch: usize,
     /// See [`crate::config::ScanOptions::max_read_ahead_bytes`].
     pub(crate) max_read_ahead_bytes: usize,
+    /// The size of the largest request that an SST iterator of this scan
+    /// made, shared by all of them ([`ReadAhead`]).
+    pub(crate) scan_read_ahead_bytes: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) read_ahead_gauge: Option<ReadAheadGauge>,
     pub(crate) cache_blocks: bool,
     pub(crate) cache_metadata: bool,
@@ -163,6 +188,7 @@ impl Default for SstIteratorOptions {
             max_fetch_tasks: 1,
             target_bytes_to_fetch: 1,
             max_read_ahead_bytes: 0,
+            scan_read_ahead_bytes: None,
             read_ahead_gauge: None,
             cache_blocks: true,
             cache_metadata: true,
@@ -584,9 +610,9 @@ impl<'a> InternalSstIterator<'a> {
     /// With one fetch task, each one-block fetch runs inline instead of paying
     /// for a spawn. Other fetches are spawned so that they run in parallel.
     ///
-    /// Each fetch asks for `self.read_ahead.next_bytes`. While a growing
+    /// Each fetch asks for the size [`ReadAhead`] gives. While a growing
     /// read-ahead is below its maximum, a fetch starts only when no other is
-    /// left ([`ReadAhead`]).
+    /// left.
     fn spawn_fetches(&mut self) {
         let Some(index) = self.index.clone() else {
             return;
@@ -606,7 +632,7 @@ impl<'a> InternalSstIterator<'a> {
                         sst,
                         &index,
                         self.next_block_idx_to_fetch,
-                        self.read_ahead.next_bytes,
+                        self.read_ahead.next_request(&self.options),
                         IterationOrder::Ascending,
                     );
                     blocks.end = blocks.end.min(self.block_idx_range.end);
@@ -622,7 +648,7 @@ impl<'a> InternalSstIterator<'a> {
                         sst,
                         &index,
                         self.next_block_idx_to_fetch - 1,
-                        self.read_ahead.next_bytes,
+                        self.read_ahead.next_request(&self.options),
                         IterationOrder::Descending,
                     );
                     blocks.start = blocks.start.max(self.block_idx_range.start);
@@ -639,10 +665,9 @@ impl<'a> InternalSstIterator<'a> {
         }
     }
 
-    /// Continues the read-ahead at `bytes` instead of its first size; see
-    /// [`SstIterator::resume_read_ahead`].
-    fn resume_read_ahead(&mut self, bytes: usize) {
-        self.read_ahead.resume(&self.options, bytes);
+    /// See [`SstIterator::continue_read_ahead`].
+    fn continue_read_ahead(&mut self) {
+        self.read_ahead.started = true;
     }
 
     /// Starts the read of `blocks`.
@@ -1022,9 +1047,13 @@ impl RowEntryIterator for InternalSstIterator<'_> {
                 }
             }
 
-            // The key is outside the fetched blocks: start the read-ahead again.
+            // The key is outside the fetched blocks: start the read-ahead of
+            // this iterator and of the scan again.
             self.fetch_tasks.clear();
             self.read_ahead = ReadAhead::start(&self.options);
+            if let Some(scan) = &self.options.scan_read_ahead_bytes {
+                scan.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             self.next_block_idx_to_fetch = match self.options.order {
                 IterationOrder::Ascending => block_idx,
                 IterationOrder::Descending => block_idx + 1,
@@ -1134,6 +1163,7 @@ pub(crate) struct SstIterator<'a> {
 }
 
 impl<'a> SstIterator<'a> {
+    #[cfg(test)]
     fn internal(&self) -> &InternalSstIterator<'a> {
         match &self.delegate {
             SstIteratorDelegate::Direct(inner) => inner,
@@ -1142,19 +1172,20 @@ impl<'a> SstIterator<'a> {
     }
 
     /// The size the last request of a growing read-ahead asked for.
+    #[cfg(test)]
     pub(crate) fn read_ahead_bytes(&self) -> usize {
         self.internal().read_ahead.last_bytes
     }
 
-    /// Makes a growing read-ahead start at `bytes` instead of
-    /// [`SstIteratorOptions::target_bytes_to_fetch`], when that is larger. A
-    /// sorted run calls this before it initializes the iterator of its next
-    /// SST, with [`Self::read_ahead_bytes`] of the iterator it used up. A seek
-    /// outside the fetched blocks still starts again at the first size.
-    pub(crate) fn resume_read_ahead(&mut self, bytes: usize) {
+    /// Makes the first request of a growing read-ahead use the size its scan
+    /// reached ([`SstIteratorOptions::scan_read_ahead_bytes`]), as its later
+    /// requests do. A sorted run calls this before it initializes the iterator
+    /// of its next SST, after it used up the one before. A seek outside the
+    /// fetched blocks still starts again at the first size.
+    pub(crate) fn continue_read_ahead(&mut self) {
         match &mut self.delegate {
-            SstIteratorDelegate::Direct(inner) => inner.resume_read_ahead(bytes),
-            SstIteratorDelegate::Filter(filter) => filter.inner.resume_read_ahead(bytes),
+            SstIteratorDelegate::Direct(inner) => inner.continue_read_ahead(),
+            SstIteratorDelegate::Filter(filter) => filter.inner.continue_read_ahead(),
         }
     }
 
@@ -2493,6 +2524,7 @@ mod tests {
                 max_fetch_tasks: 32,
                 target_bytes_to_fetch: 256 * 128,
                 max_read_ahead_bytes: 0,
+                scan_read_ahead_bytes: None,
                 read_ahead_gauge: None,
                 cache_blocks: true,
                 cache_metadata: true,
@@ -2515,6 +2547,7 @@ mod tests {
                 max_fetch_tasks: 1,
                 target_bytes_to_fetch: 1,
                 max_read_ahead_bytes: 0,
+                scan_read_ahead_bytes: None,
                 read_ahead_gauge: None,
                 cache_blocks: true,
                 cache_metadata: true,
@@ -3152,6 +3185,7 @@ mod tests {
             max_fetch_tasks: 3,
             target_bytes_to_fetch: 3 * 128,
             max_read_ahead_bytes: 0,
+            scan_read_ahead_bytes: None,
             read_ahead_gauge: None,
             cache_blocks: true,
             cache_metadata: true,
@@ -3460,6 +3494,7 @@ mod tests {
                 max_fetch_tasks: 1,
                 target_bytes_to_fetch: 1,
                 max_read_ahead_bytes: 0,
+                scan_read_ahead_bytes: None,
                 read_ahead_gauge: None,
                 cache_blocks: true,
                 cache_metadata: true,
@@ -4524,6 +4559,7 @@ mod tests {
                 max_fetch_tasks,
                 target_bytes_to_fetch: 1,
                 max_read_ahead_bytes: READ_AHEAD_MAX,
+                scan_read_ahead_bytes: Some(Arc::default()),
                 read_ahead_gauge: Some(ReadAheadGauge::new()),
                 cache_blocks: false,
                 eager_spawn: true,
@@ -4794,6 +4830,93 @@ mod tests {
         assert_eq!(blocks, fixture.num_blocks() - 300);
         drop(iter);
         assert_eq!(gauge.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_read_ahead_uses_the_size_its_scan_reached_after_one_block() {
+        let fixture = ReadAheadFixture::new(400, None).await;
+        let options = fixture.options(IterationOrder::Ascending, 2);
+        let scan = options.scan_read_ahead_bytes.clone().unwrap();
+        let scan_bytes = || scan.load(std::sync::atomic::Ordering::Relaxed);
+
+        // One iterator of the scan grows to the maximum.
+        let mut first = SstIterator::new_owned_initialized(
+            ..,
+            fixture.sst.clone(),
+            fixture.table_store.clone(),
+            options.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        while !first.internal().read_ahead.parallel {
+            first.next().await.unwrap().unwrap();
+        }
+        assert_eq!(scan_bytes(), READ_AHEAD_MAX);
+
+        // Another one makes a first request of one block, then one of the
+        // maximum once it used up that block.
+        let start = fixture.block_first_key(200);
+        fixture.store.clear();
+        let mut second = SstIterator::new_owned_initialized(
+            start.clone()..,
+            fixture.sst.clone(),
+            fixture.table_store.clone(),
+            options.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fixture.block_reads(IterationOrder::Ascending),
+            vec![200..201]
+        );
+        let start_position = fixture.keys.binary_search(&start).unwrap();
+        let end_position = fixture
+            .keys
+            .binary_search(&fixture.block_first_key(201))
+            .unwrap();
+        for key in &fixture.keys[start_position..=end_position] {
+            assert_eq!(&second.next().await.unwrap().unwrap().key, key);
+        }
+        let reads = fixture.block_reads(IterationOrder::Ascending);
+        assert_eq!(reads[0], 200..201);
+        assert!(
+            fixture.block_bytes(reads[1].clone()) >= READ_AHEAD_MAX,
+            "{reads:?}"
+        );
+        assert_eq!(reads.len(), 3, "two requests of the maximum: {reads:?}");
+
+        // A seek outside the fetched blocks starts the scan's size again.
+        // The seek's own first request is one block.
+        second.seek(&fixture.block_first_key(390)).await.unwrap();
+        assert_eq!(scan_bytes(), 1);
+        let mut third = SstIterator::new_owned_initialized(
+            fixture.block_first_key(100)..,
+            fixture.sst.clone(),
+            fixture.table_store.clone(),
+            options,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        fixture.store.clear();
+        let block_100_rows = fixture
+            .keys
+            .binary_search(&fixture.block_first_key(101))
+            .unwrap()
+            - fixture
+                .keys
+                .binary_search(&fixture.block_first_key(100))
+                .unwrap();
+        for _ in 0..=block_100_rows {
+            third.next().await.unwrap().unwrap();
+        }
+        let reads = fixture.block_reads(IterationOrder::Ascending);
+        assert!(
+            fixture.block_bytes(reads[0].clone()) < READ_AHEAD_MAX,
+            "{reads:?}"
+        );
     }
 
     #[rstest]

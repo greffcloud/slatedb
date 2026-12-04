@@ -395,9 +395,12 @@ pub struct ScanOptions {
     /// request of [`Self::read_ahead_bytes`]. Each later request is four times the size of the
     /// last one, up to this size. Below this size, one request runs at a time and the next one
     /// starts only after the iterator used all blocks of the last one. At this size, up to
-    /// [`Self::max_fetch_tasks`] requests run at a time. A seek to a block that is not fetched
-    /// yet starts again at [`Self::read_ahead_bytes`]. In a sorted run, the next SST starts at
-    /// the size of the last request in the SST before it.
+    /// [`Self::max_fetch_tasks`] requests run at a time.
+    ///
+    /// After its first request, an SST iterator also asks for at least the largest request that
+    /// an SST iterator of the same scan made. In a sorted run, the next SST does so from its
+    /// first request. A seek to a block that is not fetched yet starts the scan again at
+    /// [`Self::read_ahead_bytes`].
     ///
     /// An SST iterator then holds at most `max_fetch_tasks` requests of at most this size plus
     /// one block, as stored. Decompressed blocks take more memory by the compression ratio.

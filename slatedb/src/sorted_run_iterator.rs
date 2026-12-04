@@ -280,14 +280,9 @@ impl<'a> SortedRunIterator<'a> {
     }
 
     /// Moves to the next SST. After the current SST iterator is `used_up`, a
-    /// growing read-ahead starts the next SST at the size of its last request,
-    /// as RocksDB's `adaptive_readahead` does across the files of a level.
+    /// growing read-ahead starts the next SST at the size the scan reached.
     async fn advance_table(&mut self, used_up: bool) -> Result<(), SlateDBError> {
-        let read_ahead_bytes = self
-            .current_iter
-            .as_ref()
-            .filter(|_| used_up)
-            .map(SstIterator::read_ahead_bytes);
+        let continues = used_up && self.current_iter.is_some();
         self.current_iter = self
             .view
             .build_next_iter(
@@ -297,8 +292,8 @@ impl<'a> SortedRunIterator<'a> {
                 self.db_stats.clone(),
             )
             .await?;
-        if let (Some(iter), Some(bytes)) = (self.current_iter.as_mut(), read_ahead_bytes) {
-            iter.resume_read_ahead(bytes);
+        if let Some(iter) = self.current_iter.as_mut().filter(|_| continues) {
+            iter.continue_read_ahead();
         }
         if self.initialized {
             if let Some(iter) = self.current_iter.as_mut() {
@@ -1169,6 +1164,7 @@ mod tests {
             max_fetch_tasks: 2,
             target_bytes_to_fetch: 1,
             max_read_ahead_bytes: MAX,
+            scan_read_ahead_bytes: Some(Arc::default()),
             eager_spawn: true,
             ..SstIteratorOptions::default()
         };
