@@ -720,6 +720,27 @@ impl CloseOptions {
     }
 }
 
+/// Snapshot of durable manifest coordinates returned by [`crate::Db::prepare_handoff`].
+///
+/// After [`crate::Db::prepare_handoff`] succeeds, the database has flushed its
+/// memtables to L0, updated the remote manifest's `replay_after_wal_id`, and
+/// paused background object-store tasks (L0 uploads, periodic manifest polls,
+/// embedded compaction, and GC) while continuing to serve live reads and WAL
+/// writes. A successor can pass `manifest_id` and `writer_epoch` to
+/// [`crate::PreparedWriterManifest::claim`] to pre-claim the next manifest
+/// epoch before cutover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffPrepInfo {
+    /// Latest manifest ID durably persisted by this writer.
+    pub manifest_id: u64,
+    /// Writer epoch currently held by this writer.
+    pub writer_epoch: u64,
+    /// Highest sequence number durably flushed into L0 SSTs.
+    pub last_l0_seq: u64,
+    /// WAL ID through which all entries are durably covered by L0 SSTs.
+    pub replay_after_wal_id: u64,
+}
+
 /// Configuration for client write operations. `WriteOptions` is supplied for each
 /// write call and controls the behavior of the write.
 #[derive(Clone, Debug, Default)]

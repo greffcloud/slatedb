@@ -82,6 +82,7 @@ impl Error for WalError {}
 /// The writer's manifest after fencing. Created by calling [`ManifestFencer::fence`]
 pub struct WriterManifest {
     manifest: FenceableManifest,
+    preclaimed: bool,
 }
 
 impl From<WriterManifest> for FenceableManifest {
@@ -92,11 +93,27 @@ impl From<WriterManifest> for FenceableManifest {
 
 impl From<FenceableManifest> for WriterManifest {
     fn from(manifest: FenceableManifest) -> Self {
-        WriterManifest { manifest }
+        WriterManifest {
+            manifest,
+            preclaimed: false,
+        }
     }
 }
 
 impl WriterManifest {
+    pub(crate) fn from_preclaimed(manifest: FenceableManifest) -> Self {
+        WriterManifest {
+            manifest,
+            preclaimed: true,
+        }
+    }
+
+    /// Whether this manifest was pre-claimed ahead of cutover via
+    /// [`crate::DbBuilder::with_preclaimed_manifest`].
+    pub fn is_preclaimed(&self) -> bool {
+        self.preclaimed
+    }
+
     /// Returns the current manifest.
     pub fn manifest(&self) -> VersionedManifest {
         let (id, manifest) = self.manifest.manifest();

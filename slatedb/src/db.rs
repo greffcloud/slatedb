@@ -25,6 +25,7 @@ pub use crate::db_status::{DbStatus, SegmentPrefix};
 use crate::db_cache::CacheTarget;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -85,6 +86,68 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
+/// Coordinates pausing background object-store tasks (compactor, compaction
+/// worker, garbage collector) during a planned handoff (`Db::prepare_handoff`)
+/// without stopping live reads or WAL writes.
+pub(crate) struct HandoffGate {
+    paused: AtomicBool,
+    in_flight: tokio::sync::RwLock<()>,
+    resume_notify: tokio::sync::Notify,
+    op_lock: tokio::sync::Mutex<()>,
+}
+
+impl HandoffGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            in_flight: tokio::sync::RwLock::new(()),
+            resume_notify: tokio::sync::Notify::new(),
+            op_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if !paused {
+            self.resume_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_unpaused(&self) {
+        while self.is_paused() {
+            let notified = self.resume_notify.notified();
+            if !self.is_paused() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Acquires a shared guard representing one in-flight background tick, or
+    /// returns `None` if handoff pause is active.
+    pub(crate) async fn try_enter(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        if self.is_paused() {
+            return None;
+        }
+        let guard = self.in_flight.read().await;
+        if self.is_paused() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Marks the gate paused and waits for every currently executing tick to
+    /// finish.
+    pub(crate) async fn pause_and_drain(&self) {
+        self.set_paused(true);
+        let _quiesced = self.in_flight.write().await;
+    }
+}
+
 pub(crate) struct DbInner {
     pub(crate) state: Arc<RwLock<DbState>>,
     pub(crate) settings: Settings,
@@ -120,6 +183,14 @@ pub(crate) struct DbInner {
     /// L0 SSTs. When `None`, the database is the singleton `prefix=""`
     /// segment encoded in the manifest's top-level tree.
     pub(crate) segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+    /// Gate pausing embedded compactor/GC ticks during `Db::prepare_handoff`.
+    pub(crate) handoff_gate: Arc<HandoffGate>,
+    /// When true, `ManifestWriterHandler::try_graceful_cleanup` skips the final
+    /// manifest write on close (set by `CloseOptions::with_skip_manifest_write`).
+    pub(crate) skip_manifest_write_on_close: AtomicBool,
+    /// When true, `replay_wal` skips the trailing `refresh_manifest` round trip
+    /// (used when a pre-claimed manifest + external quorum WAL already fenced).
+    pub(crate) skip_post_replay_manifest_refresh: AtomicBool,
 }
 
 impl DbInner {
@@ -203,6 +274,9 @@ impl DbInner {
             snapshot_manager,
             status_manager,
             segment_extractor,
+            handoff_gate: Arc::new(HandoffGate::new()),
+            skip_manifest_write_on_close: AtomicBool::new(false),
+            skip_post_replay_manifest_refresh: AtomicBool::new(false),
         };
         Ok(db_inner)
     }
@@ -582,8 +656,15 @@ impl DbInner {
             current_memtable_wal_id = replayed_table_last_wal_id;
         }
 
-        // Reject a writer that lost its epoch during replay (#2225).
-        self.memtable_flusher.refresh_manifest().await?;
+        // Reject a writer that lost its epoch during replay (#2225), unless
+        // the caller explicitly opted out (e.g. a pre-claimed manifest with an
+        // external quorum WAL that already fenced on open).
+        if !self
+            .skip_post_replay_manifest_refresh
+            .load(Ordering::Acquire)
+        {
+            self.memtable_flusher.refresh_manifest().await?;
+        }
 
         let guard = self.state.read();
         self.status_manager
@@ -786,6 +867,86 @@ impl Db {
 
         info!("db closed");
         result
+    }
+
+    /// Close the database for a coordinated handoff without writing a final
+    /// manifest to object storage during graceful shutdown cleanup.
+    ///
+    /// Performs the requested `flush_type` (typically `Some(FlushType::Wal)`
+    /// for RPO=0 quorum-WAL handoffs) and skips `ManifestWriter`'s trailing S3
+    /// manifest update so the cutover performs zero object-store calls and
+    /// never conflicts with a successor that pre-claimed `writer_epoch + 1`.
+    pub async fn close_for_handoff(
+        &self,
+        flush_type: Option<FlushType>,
+    ) -> Result<(), crate::Error> {
+        self.inner
+            .skip_manifest_write_on_close
+            .store(true, Ordering::Release);
+        self.close_with_options(CloseOptions::default().with_flush_type(flush_type))
+            .await
+    }
+
+    /// Prepares this writer for a zero-pause coordinated handoff while keeping
+    /// live reads and WAL writes running uninterrupted.
+    ///
+    /// 1. Pauses embedded compactor, compaction worker, and GC ticks and waits
+    ///    for any currently executing tick to finish.
+    /// 2. Flushes all memtables to L0 and advances the remote manifest's
+    ///    `replay_after_wal_id` so the successor's WAL tail stays tiny.
+    /// 3. Pauses `FlushTracker` L0 dispatch and `ManifestWriter` periodic
+    ///    manifest polls so the successor can safely pre-claim `writer_epoch + 1`
+    ///    in object storage before this writer drains.
+    ///
+    /// Idempotent: calling `prepare_handoff` again re-flushes any memtable
+    /// writes accumulated since the previous call and re-pauses the flusher.
+    /// Call [`Db::resume_after_aborted_handoff`] if the planned handoff is
+    /// aborted before draining.
+    pub async fn prepare_handoff(&self) -> Result<crate::config::HandoffPrepInfo, crate::Error> {
+        let _op = self.inner.handoff_gate.op_lock.lock().await;
+        self.inner.check_closed()?;
+
+        // Pause compactor/worker/GC first so no background compaction commits a
+        // manifest while we flush L0 and snapshot the manifest coordinates.
+        self.inner.handoff_gate.pause_and_drain().await;
+
+        // If a previous prepare_handoff paused the memtable flusher, briefly
+        // unpause it so `flush_memtables` can retire any new writes to L0.
+        if let Err(err) = self.inner.memtable_flusher.set_handoff_paused(false).await {
+            self.inner.handoff_gate.set_paused(false);
+            return Err(err.into());
+        }
+
+        if let Err(err) = self.inner.flush_memtables(FlushTarget::All).await {
+            self.inner.handoff_gate.set_paused(false);
+            return Err(err.into());
+        }
+
+        match self.inner.memtable_flusher.set_handoff_paused(true).await {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                self.inner.handoff_gate.set_paused(false);
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Resumes background L0 flushing, manifest polling, compaction, and GC
+    /// after an aborted [`Db::prepare_handoff`].
+    pub async fn resume_after_aborted_handoff(&self) -> Result<(), crate::Error> {
+        let _op = self.inner.handoff_gate.op_lock.lock().await;
+        if self.inner.check_closed().is_err() {
+            self.inner.handoff_gate.set_paused(false);
+            return Ok(());
+        }
+        let res = self
+            .inner
+            .memtable_flusher
+            .set_handoff_paused(false)
+            .await
+            .map(|_| ());
+        self.inner.handoff_gate.set_paused(false);
+        res.map_err(Into::into)
     }
 
     /// Create a snapshot of the database.

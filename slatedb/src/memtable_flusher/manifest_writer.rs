@@ -78,6 +78,12 @@ enum ManifestWriterCommand {
         replay_point: ReplayPoint,
         sender: oneshot::Sender<Result<(), SlateDBError>>,
     },
+    /// Pause or resume periodic manifest polling and L0 retirement for a
+    /// coordinated handoff, returning the current manifest coordinates.
+    SetHandoffPaused {
+        paused: bool,
+        sender: oneshot::Sender<Result<crate::config::HandoffPrepInfo, SlateDBError>>,
+    },
 }
 
 impl std::fmt::Debug for ManifestWriterCommand {
@@ -99,6 +105,9 @@ impl std::fmt::Debug for ManifestWriterCommand {
             Self::PollManifest { .. } => write!(f, "PollManifest"),
             Self::AdvanceReplayAfter { replay_point, .. } => {
                 write!(f, "AdvanceReplayAfter({replay_point:?})")
+            }
+            Self::SetHandoffPaused { paused, .. } => {
+                write!(f, "SetHandoffPaused(paused={paused})")
             }
             Self::DurableSeqAdvanced => write!(f, "DurableSeqAdvanced"),
         }
@@ -257,6 +266,23 @@ impl ManifestWriter {
         )
     }
 
+    /// Pauses or resumes periodic manifest polling and L0 retirement for a
+    /// coordinated handoff.
+    pub(crate) fn send_set_handoff_paused(
+        &self,
+        paused: bool,
+        sender: oneshot::Sender<Result<crate::config::HandoffPrepInfo, SlateDBError>>,
+    ) -> Result<(), SlateDBError> {
+        self.commands_tx.send_or_handle_closed(
+            ManifestWriterCommand::SetHandoffPaused { paused, sender },
+            |message, err| {
+                if let ManifestWriterCommand::SetHandoffPaused { sender, .. } = message {
+                    let _ = sender.send(Err(err.clone()));
+                }
+            },
+        )
+    }
+
     pub(crate) async fn shutdown(executor: &crate::dispatcher::MessageHandlerExecutor) {
         if let Err(e) = executor.shutdown_task(MANIFEST_WRITER_TASK_NAME).await {
             log::warn!("failed to shutdown l0 manifest writer [error={:?}]", e);
@@ -282,6 +308,8 @@ struct ManifestWriterHandler {
     pending_flushes: Vec<PendingFlush>,
     pending_checkpoints: Vec<PendingCheckpoint>,
     pending_manifest_refreshes: Vec<oneshot::Sender<Result<(), SlateDBError>>>,
+    /// True while paused for a coordinated handoff (`Db::prepare_handoff`).
+    handoff_paused: bool,
 }
 
 #[async_trait]
@@ -321,6 +349,9 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                 self.handle_create_checkpoint(options, request)?;
             }
             ManifestWriterCommand::PollManifest { done } => {
+                if done.is_none() && self.handoff_paused {
+                    return Ok(());
+                }
                 self.refresh_manifest_progress(done).await?;
             }
             ManifestWriterCommand::DurableSeqAdvanced => {}
@@ -331,6 +362,20 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                 let result = self.advance_replay_after(replay_point).await;
                 let _ = sender.send(result.clone());
                 result?;
+            }
+            ManifestWriterCommand::SetHandoffPaused { paused, sender } => {
+                self.handoff_paused = paused;
+                let (manifest_id, manifest) = self.manifest.manifest();
+                let info = crate::config::HandoffPrepInfo {
+                    manifest_id,
+                    writer_epoch: manifest.writer_epoch,
+                    last_l0_seq: manifest.core.last_l0_seq,
+                    replay_after_wal_id: manifest.core.replay_after_wal_id,
+                };
+                let _ = sender.send(Ok(info));
+                if paused {
+                    return Ok(());
+                }
             }
         }
         self.process_ready_work().await
@@ -379,6 +424,7 @@ impl ManifestWriterHandler {
             l0_stall_rx,
             pending_checkpoints: Vec::new(),
             pending_manifest_refreshes: Vec::new(),
+            handoff_paused: false,
         }
     }
 
@@ -513,6 +559,9 @@ impl ManifestWriterHandler {
     }
 
     async fn process_ready_work(&mut self) -> Result<(), SlateDBError> {
+        if self.handoff_paused {
+            return Ok(());
+        }
         loop {
             self.write_ready_checkpoints().await?;
             let Some(staged_batch) = self.take_next_ready_batch() else {
@@ -1205,6 +1254,9 @@ impl ManifestWriterHandler {
             ManifestWriterCommand::AdvanceReplayAfter { sender, .. } => {
                 let _ = sender.send(Err(error.clone()));
             }
+            ManifestWriterCommand::SetHandoffPaused { sender, .. } => {
+                let _ = sender.send(Err(error.clone()));
+            }
             _ => {}
         }
     }
@@ -1214,14 +1266,19 @@ impl ManifestWriterHandler {
         commands: &mut (impl futures::Stream<Item = ManifestWriterCommand> + Unpin),
         result: &Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        if result.is_ok() {
+        let skip_manifest = self.handoff_paused
+            || self
+                .db
+                .skip_manifest_write_on_close
+                .load(std::sync::atomic::Ordering::Acquire);
+        if result.is_ok() && !skip_manifest {
             while let Some(message) = commands.next().await {
                 self.handle(message).await?;
             }
         }
 
         let unfinished_checkpoints = std::mem::take(&mut self.pending_checkpoints);
-        let write_result = if matches!(result, Err(SlateDBError::Fenced)) {
+        let write_result = if matches!(result, Err(SlateDBError::Fenced)) || skip_manifest {
             Ok(())
         } else {
             self.write_current_manifest_safely().await

@@ -590,6 +590,7 @@ pub(crate) struct CompactorEventHandler {
     /// The value lives only in memory, so a restarted coordinator can make an
     /// incremental commit on its first poll.
     last_incremental_commit: Option<chrono::DateTime<chrono::Utc>>,
+    handoff_gate: Option<Arc<crate::db::HandoffGate>>,
 }
 
 #[async_trait]
@@ -612,6 +613,15 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     }
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
+        let gate = self.handoff_gate.clone();
+        let _handoff_guard = if let Some(gate) = gate.as_ref() {
+            match gate.try_enter().await {
+                Some(guard) => Some(guard),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
         match message {
             CompactorMessage::LogStats => self.handle_log_ticker(),
             CompactorMessage::PollManifest => self.handle_ticker().await?,
@@ -651,6 +661,7 @@ pub(crate) struct DeferredCompactorInit {
     pub(crate) recorder: MetricsRecorderHelper,
     pub(crate) expected_epoch: Option<u64>,
     pub(crate) ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+    pub(crate) handoff_gate: Option<Arc<crate::db::HandoffGate>>,
 }
 
 /// Lazily initialized wrapper around [`CompactorEventHandler`].
@@ -674,7 +685,18 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
             return Ok(());
         };
         // Borrow `cfg` across `.await` so cancellation leaves `self` valid.
-        let handler = CompactorEventHandler::new(
+        let gate = cfg.handoff_gate.clone();
+        let _handoff_guard = if let Some(gate) = gate.as_ref() {
+            loop {
+                if let Some(guard) = gate.try_enter().await {
+                    break Some(guard);
+                }
+                gate.wait_unpaused().await;
+            }
+        } else {
+            None
+        };
+        let mut handler = CompactorEventHandler::new(
             cfg.manifest_store.clone(),
             cfg.compactions_store.clone(),
             cfg.options.clone(),
@@ -686,6 +708,9 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
             cfg.expected_epoch,
         )
         .await?;
+        if let Some(gate) = gate.clone() {
+            handler = handler.with_handoff_gate(gate);
+        }
         if let Some(ready_tx) = cfg.ready_tx.as_ref() {
             let _ = ready_tx.send(true);
         }
@@ -766,7 +791,13 @@ impl CompactorEventHandler {
             prev_claimed: HashSet::new(),
             worker_heartbeat_gauges: HashMap::new(),
             last_incremental_commit: None,
+            handoff_gate: None,
         })
+    }
+
+    pub(crate) fn with_handoff_gate(mut self, gate: Arc<crate::db::HandoffGate>) -> Self {
+        self.handoff_gate = Some(gate);
+        self
     }
 
     fn state(&self) -> &CompactorState {

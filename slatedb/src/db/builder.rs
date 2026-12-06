@@ -103,7 +103,9 @@
 //!
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use fail_parallel::FailPointRegistry;
@@ -138,6 +140,7 @@ use crate::config::{CompactionWorkerOptions, CompactorOptions};
 use crate::config::{EpochClaim, Settings, SstBlockSize};
 use crate::db::Db;
 use crate::db::DbInner;
+use crate::db::HandoffGate;
 use crate::db_cache::SplitCache;
 use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, UnownedDbCache};
 use crate::db_reader::{DbReader, DbReaderMode};
@@ -150,8 +153,8 @@ use crate::format::sst::{validate_block_alignment, BlockTransformer, SsTableForm
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::garbage_collector::{GarbageCollector, GcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
-use crate::manifest::store::{ManifestStore, StoredManifest};
-use crate::manifest::ManifestCore;
+use crate::manifest::store::{FenceableManifest, ManifestStore, StoredManifest};
+use crate::manifest::{ManifestCore, VersionedManifest};
 use crate::memtable_flusher::MemtableFlusher;
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
@@ -173,6 +176,96 @@ use slatedb_common::metrics::MetricsRecorderHelper;
 use slatedb_common::metrics::NoopMetricsRecorder;
 use slatedb_common::DbRand;
 use uuid::Uuid;
+
+/// A writer manifest whose `writer_epoch` has already been claimed in object
+/// storage ahead of cutover.
+///
+/// Pass to [`DbBuilder::with_preclaimed_manifest`] during a coordinated
+/// handoff (after the outgoing writer has paused background S3 tasks via
+/// [`Db::prepare_handoff`]) so [`DbBuilder::build`] performs zero manifest
+/// object-store round trips inside the cutover window.
+pub struct PreparedWriterManifest {
+    pub(crate) path: Path,
+    pub(crate) manifest: FenceableManifest,
+}
+
+impl PreparedWriterManifest {
+    /// Loads the latest manifest (using `manifest_id_hint` when supplied) and
+    /// claims a new `writer_epoch` according to `epoch_claim`.
+    pub async fn claim<P: Into<Path>>(
+        path: P,
+        object_store: Arc<dyn ObjectStore>,
+        manifest_id_hint: Option<u64>,
+        epoch_claim: EpochClaim,
+        manifest_update_timeout: Duration,
+        boundary_files_enabled: bool,
+        object_store_max_retries: Option<u32>,
+    ) -> Result<Self, crate::Error> {
+        let path: Path = path.into();
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let rand = Arc::new(DbRand::default());
+        let recorder = MetricsRecorderHelper::new(
+            Arc::new(NoopMetricsRecorder::new()),
+            crate::config::MetricLevel::default(),
+        );
+        let retrying = instrumented_retrying_object_store(
+            object_store,
+            &recorder,
+            ObjectStoreComponent::Db,
+            ObjectStoreType::Main,
+            rand,
+            system_clock.clone(),
+            object_store_max_retries,
+        );
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_files(
+            &path,
+            retrying,
+            boundary_files_enabled,
+        ));
+        let stored_manifest = match manifest_id_hint {
+            Some(hint_id) => {
+                StoredManifest::try_load_with_hint(manifest_store, system_clock.clone(), hint_id)
+                    .await?
+            }
+            None => StoredManifest::try_load(manifest_store, system_clock.clone()).await?,
+        }
+        .ok_or(SlateDBError::LatestTransactionalObjectVersionMissing)?;
+        let manifest = FenceableManifest::init_writer(
+            stored_manifest,
+            manifest_update_timeout,
+            system_clock,
+            epoch_claim,
+        )
+        .await?;
+        Ok(Self { path, manifest })
+    }
+
+    /// Returns the ID of the newly written manifest.
+    pub fn manifest_id(&self) -> u64 {
+        self.manifest.manifest().0
+    }
+
+    /// Returns the writer epoch claimed by this manifest.
+    pub fn writer_epoch(&self) -> u64 {
+        self.manifest.manifest().1.writer_epoch
+    }
+
+    /// Returns `last_l0_seq` recorded in the claimed manifest.
+    pub fn last_l0_seq(&self) -> u64 {
+        self.manifest.manifest().1.core.last_l0_seq
+    }
+
+    /// Returns `replay_after_wal_id` recorded in the claimed manifest.
+    pub fn replay_after_wal_id(&self) -> u64 {
+        self.manifest.manifest().1.core.replay_after_wal_id
+    }
+
+    /// Returns a cloned snapshot of the claimed manifest.
+    pub fn manifest(&self) -> VersionedManifest {
+        let (id, manifest) = self.manifest.manifest();
+        VersionedManifest::from_manifest(id, manifest.clone())
+    }
+}
 
 /// A builder for creating a new Db instance.
 ///
@@ -207,6 +300,8 @@ pub struct DbBuilder<P: Into<Path>> {
     conflict_window_commits: usize,
     deferred_compactor_init: bool,
     manifest_id_hint: Option<u64>,
+    preclaimed_manifest: Option<PreparedWriterManifest>,
+    skip_post_replay_manifest_refresh: bool,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -246,6 +341,8 @@ impl<P: Into<Path>> DbBuilder<P> {
             conflict_window_commits: 0,
             deferred_compactor_init: false,
             manifest_id_hint: None,
+            preclaimed_manifest: None,
+            skip_post_replay_manifest_refresh: false,
         }
     }
 
@@ -574,6 +671,26 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Supplies a [`PreparedWriterManifest`] whose writer epoch was already
+    /// claimed ahead of cutover. When set, [`DbBuilder::build`] skips manifest
+    /// loading and epoch CAS writes, proceeding directly to WAL fencing and
+    /// replay.
+    pub fn with_preclaimed_manifest(mut self, manifest: PreparedWriterManifest) -> Self {
+        self.preclaimed_manifest = Some(manifest);
+        self
+    }
+
+    /// Skips the trailing `refresh_manifest` round trip at the end of WAL
+    /// replay. Only enable when an external quorum WAL already proved exclusive
+    /// epoch ownership during `fence_and_init` and background manifest polling
+    /// will verify epoch freshness asynchronously.
+    ///
+    /// Defaults to `false`.
+    pub fn with_skip_post_replay_manifest_refresh(mut self, skip: bool) -> Self {
+        self.skip_post_replay_manifest_refresh = skip;
+        self
+    }
+
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
@@ -706,39 +823,69 @@ impl<P: Into<Path>> DbBuilder<P> {
             retrying_main_object_store.clone(),
             boundary_files_enabled,
         ));
-        let latest_manifest = match self.manifest_id_hint {
-            Some(hint_id) => {
-                StoredManifest::try_load_with_hint(
-                    manifest_store.clone(),
-                    system_clock.clone(),
-                    hint_id,
-                )
-                .await?
+        enum InitialManifest {
+            Loaded(Option<StoredManifest>),
+            Preclaimed(FenceableManifest),
+        }
+        let initial_manifest = match self.preclaimed_manifest {
+            Some(preclaimed) => {
+                if preclaimed.path != path {
+                    return Err(SlateDBError::InvalidConfiguration(format!(
+                        "preclaimed manifest path ({}) does not match DbBuilder path ({})",
+                        preclaimed.path, path
+                    ))
+                    .into());
+                }
+                InitialManifest::Preclaimed(preclaimed.manifest)
             }
-            None => StoredManifest::try_load(manifest_store.clone(), system_clock.clone()).await?,
+            None => {
+                let loaded = match self.manifest_id_hint {
+                    Some(hint_id) => {
+                        StoredManifest::try_load_with_hint(
+                            manifest_store.clone(),
+                            system_clock.clone(),
+                            hint_id,
+                        )
+                        .await?
+                    }
+                    None => {
+                        StoredManifest::try_load(manifest_store.clone(), system_clock.clone())
+                            .await?
+                    }
+                };
+                InitialManifest::Loaded(loaded)
+            }
         };
 
-        if let Some(latest_manifest) = &latest_manifest {
-            latest_manifest
-                .db_state()
-                .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
-        }
-
-        // RFC-0024: when the database already exists, the configured
-        // extractor must match what is persisted in the manifest, and
-        // the persisted segment prefixes must still be claimed by the
-        // current extractor. For a fresh database the extractor name
-        // (if any) is stamped onto the new manifest below.
-        if let Some(latest_manifest) = &latest_manifest {
-            latest_manifest
-                .db_state()
-                .validate_extractor_configuration(self.segment_extractor.as_deref())?;
+        match &initial_manifest {
+            InitialManifest::Loaded(Some(latest_manifest)) => {
+                latest_manifest
+                    .db_state()
+                    .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
+                // RFC-0024: when the database already exists, the configured
+                // extractor must match what is persisted in the manifest, and
+                // the persisted segment prefixes must still be claimed by the
+                // current extractor. For a fresh database the extractor name
+                // (if any) is stamped onto the new manifest below.
+                latest_manifest
+                    .db_state()
+                    .validate_extractor_configuration(self.segment_extractor.as_deref())?;
+            }
+            InitialManifest::Preclaimed(manifest) => {
+                let db_state = &manifest.manifest().1.core;
+                db_state.validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
+                db_state.validate_extractor_configuration(self.segment_extractor.as_deref())?;
+            }
+            InitialManifest::Loaded(None) => {}
         }
 
         // Extract external SSTs from manifest if available
-        let external_ssts = match &latest_manifest {
-            Some(latest_stored_manifest) => latest_stored_manifest.manifest().external_ssts(),
-            None => HashMap::new(),
+        let external_ssts = match &initial_manifest {
+            InitialManifest::Loaded(Some(latest_stored_manifest)) => {
+                latest_stored_manifest.manifest().external_ssts()
+            }
+            InitialManifest::Preclaimed(manifest) => manifest.manifest().1.external_ssts(),
+            InitialManifest::Loaded(None) => HashMap::new(),
         };
 
         // Create path resolver and table store
@@ -769,9 +916,13 @@ impl<P: Into<Path>> DbBuilder<P> {
         ));
 
         // Initialize the database
-        let stored_manifest = match latest_manifest {
-            Some(manifest) => manifest,
-            None => {
+        enum FencerInput {
+            Stored(StoredManifest),
+            Preclaimed(FenceableManifest),
+        }
+        let fencer_input = match initial_manifest {
+            InitialManifest::Loaded(Some(manifest)) => FencerInput::Stored(manifest),
+            InitialManifest::Loaded(None) => {
                 let mut state = ManifestCore::new_with_wal_object_store(wal_object_store_uri);
                 // RFC-0024 lazy V2 bump: when the user configures an
                 // extractor at creation time, persist its name on the
@@ -781,12 +932,22 @@ impl<P: Into<Path>> DbBuilder<P> {
                 if let Some(extractor) = &self.segment_extractor {
                     state.segment_extractor_name = Some(extractor.name().to_string());
                 }
-                StoredManifest::create_new_db(manifest_store.clone(), state, system_clock.clone())
-                    .await?
+                FencerInput::Stored(
+                    StoredManifest::create_new_db(
+                        manifest_store.clone(),
+                        state,
+                        system_clock.clone(),
+                    )
+                    .await?,
+                )
             }
+            InitialManifest::Preclaimed(manifest) => FencerInput::Preclaimed(manifest),
         };
 
-        let manifest_dirty = stored_manifest.prepare_dirty()?;
+        let manifest_dirty = match &fencer_input {
+            FencerInput::Stored(stored_manifest) => stored_manifest.prepare_dirty()?,
+            FencerInput::Preclaimed(manifest) => manifest.prepare_dirty()?,
+        };
         let status_manager = Arc::new(DbStatusManager::new_with_initial_values(
             manifest_dirty.value.core.last_l0_seq,
             manifest_dirty.into(),
@@ -811,7 +972,12 @@ impl<P: Into<Path>> DbBuilder<P> {
             manifest,
             replay_iterator,
             mut wal_writer,
-        } = fencer.fence(stored_manifest, self.epoch_claim).await?;
+        } = match fencer_input {
+            FencerInput::Stored(stored_manifest) => {
+                fencer.fence(stored_manifest, self.epoch_claim).await?
+            }
+            FencerInput::Preclaimed(manifest) => fencer.fence_preclaimed(manifest).await?,
+        };
         let (wal_writer, wal_observer) = if DbInner::wal_enabled_in_options(&self.settings) {
             let wal_observer = wal_writer.observer();
             (Some(wal_writer), wal_observer)
@@ -858,6 +1024,10 @@ impl<P: Into<Path>> DbBuilder<P> {
             )
             .await?,
         );
+        inner
+            .skip_post_replay_manifest_refresh
+            .store(self.skip_post_replay_manifest_refresh, Ordering::Release);
+        let handoff_gate = Arc::clone(&inner.handoff_gate);
 
         // Setup background tasks
         let tokio_handle = Handle::current();
@@ -913,6 +1083,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                     compactor_table_store,
                     manifest_store.clone(),
                     compactions_store.clone(),
+                    Some(Arc::clone(&handoff_gate)),
                 )
             } else {
                 builder
@@ -920,6 +1091,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                         compactor_table_store,
                         manifest_store.clone(),
                         compactions_store.clone(),
+                        Some(Arc::clone(&handoff_gate)),
                     )
                     .await?
             };
@@ -989,7 +1161,8 @@ impl<P: Into<Path>> DbBuilder<P> {
                     manifest_store.clone(),
                     compactions_store.clone(),
                     gc_object_store,
-                );
+                )
+                .with_handoff_gate(Arc::clone(&handoff_gate));
             // Garbage collector only uses tickers, so pass in a dummy rx channel
             let (_, rx) = async_channel::unbounded();
             let gc_handle = self.gc_runtime.as_ref().unwrap_or(&tokio_handle);
@@ -1661,6 +1834,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         table_store: Arc<TableStore>,
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
+        handoff_gate: Option<Arc<HandoffGate>>,
     ) -> Result<CompactorHandlers, SlateDBError> {
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -1673,7 +1847,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         let (tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
-        let handler = CompactorEventHandler::new(
+        let mut handler = CompactorEventHandler::new(
             manifest_store.clone(),
             compactions_store.clone(),
             options.clone(),
@@ -1685,8 +1859,11 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
+        if let Some(gate) = handoff_gate.as_ref() {
+            handler = handler.with_handoff_gate(Arc::clone(gate));
+        }
         let worker = options.worker.clone().map(|worker_options| {
-            CompactionWorkerHandler::build_worker_handler(
+            let (mut worker_handler, worker_rx) = CompactionWorkerHandler::build_worker_handler(
                 manifest_store,
                 compactions_store,
                 table_store,
@@ -1700,7 +1877,11 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 self.merge_operator,
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
-            )
+            );
+            if let Some(gate) = handoff_gate {
+                worker_handler = worker_handler.with_handoff_gate(gate);
+            }
+            (worker_handler, worker_rx)
         });
         Ok(CompactorHandlers {
             handler: Box::new(handler),
@@ -1721,6 +1902,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         table_store: Arc<TableStore>,
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
+        handoff_gate: Option<Arc<HandoffGate>>,
     ) -> CompactorHandlers {
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -1750,6 +1932,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             recorder: recorder.clone(),
             expected_epoch: self.expected_epoch,
             ready_tx,
+            handoff_gate: handoff_gate.clone(),
         });
         let worker = options.worker.clone().map(|worker_options| {
             let (mut worker_handler, worker_rx) = CompactionWorkerHandler::build_worker_handler(
@@ -1769,6 +1952,9 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             );
             if let Some(ready_rx) = ready_rx {
                 worker_handler = worker_handler.with_coordinator_ready(ready_rx);
+            }
+            if let Some(gate) = handoff_gate {
+                worker_handler = worker_handler.with_handoff_gate(gate);
             }
             (worker_handler, worker_rx)
         });
@@ -4256,5 +4442,245 @@ mod tests {
         db.close_with_options(CloseOptions { flush_type: None })
             .await
             .expect("db close failed");
+    }
+
+    #[tokio::test]
+    async fn test_prepare_handoff_and_preclaimed_manifest_zero_s3_cutover() {
+        use super::PreparedWriterManifest;
+        use crate::config::FlushType;
+        use std::time::Duration;
+
+        let path = "zero-pause-handoff-cutover";
+        let main_backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let settings = Settings {
+            manifest_poll_interval: Duration::from_millis(20),
+            ..Settings::default()
+        };
+
+        // 1. Open `blue` with a separate WAL store (standing in for Quorum-WAL)
+        //    and write pre-handoff keys.
+        let blue_store = Arc::new(CountingGatedStore::new(main_backing.clone()));
+        let blue = crate::Db::builder(path, blue_store.clone())
+            .with_wal_object_store(wal_backing.clone())
+            .with_settings(settings.clone())
+            .with_deferred_compactor_init(true)
+            .build()
+            .await
+            .expect("blue open failed");
+
+        blue.put(b"pre_k1", b"pre_v1").await.unwrap();
+
+        // 2. Pre-cutover: `blue.prepare_handoff()` flushes L0 and pauses S3 tasks.
+        let prep = blue
+            .prepare_handoff()
+            .await
+            .expect("prepare_handoff failed");
+        assert!(prep.manifest_id >= 2);
+        assert_eq!(prep.writer_epoch, 1);
+        assert!(prep.last_l0_seq >= 1);
+
+        // 3. Pre-cutover: `green` pre-claims writer_epoch = 2 in object storage
+        //    while `blue` is still live!
+        let preclaimed = PreparedWriterManifest::claim(
+            path,
+            main_backing.clone(),
+            Some(prep.manifest_id),
+            EpochClaim::ExpectCurrent(prep.writer_epoch),
+            Duration::from_secs(30),
+            true,
+            None,
+        )
+        .await
+        .expect("preclaim failed");
+        assert_eq!(preclaimed.writer_epoch(), 2);
+        assert_eq!(preclaimed.manifest_id(), prep.manifest_id + 1);
+
+        // 4. Wait longer than several manifest_poll_interval ticks (5 x 20ms) and
+        //    keep reading & writing on `blue`: `blue` MUST stay live and unfenced!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        blue.put(b"post_k1", b"post_v1")
+            .await
+            .expect("blue must remain writable after green preclaimed manifest");
+        assert_eq!(
+            blue.get(b"pre_k1").await.unwrap().as_deref(),
+            Some(b"pre_v1".as_slice())
+        );
+        assert_eq!(
+            blue.get(b"post_k1").await.unwrap().as_deref(),
+            Some(b"post_v1".as_slice())
+        );
+
+        // 5. Cutover step 1: `blue.close_for_handoff(FlushType::Wal)` must succeed
+        //    cleanly with ZERO main object-store manifest writes!
+        let blue_before_close = blue_store.counts();
+        blue.close_for_handoff(Some(FlushType::Wal))
+            .await
+            .expect("blue close_for_handoff failed");
+        let blue_after_close = blue_store.counts();
+        assert_eq!(
+            blue_after_close.manifest_put - blue_before_close.manifest_put,
+            0,
+            "close_for_handoff must not write a manifest to main object store"
+        );
+        assert_eq!(
+            blue_after_close.manifest_get - blue_before_close.manifest_get,
+            0,
+            "close_for_handoff must not poll manifests on main object store"
+        );
+
+        // 6. Cutover step 2: `green` opens with the pre-claimed manifest,
+        //    deferred compactor init, and skip_post_replay_manifest_refresh:
+        //    ZERO manifest/compactions calls on the caller task during build!
+        let green_store = Arc::new(CountingGatedStore::new(main_backing.clone()));
+        let green = crate::Db::builder(path, green_store.clone())
+            .with_wal_object_store(wal_backing.clone())
+            .with_settings(settings)
+            .with_preclaimed_manifest(preclaimed)
+            .with_deferred_compactor_init(true)
+            .with_skip_post_replay_manifest_refresh(true)
+            .build()
+            .await
+            .expect("green preclaimed open failed");
+        let green_open_caller = green_store.caller_counts();
+        assert_eq!(
+            green_open_caller.manifest_get, 0,
+            "preclaimed build must do 0 manifest GETs on caller task"
+        );
+        assert_eq!(
+            green_open_caller.manifest_put, 0,
+            "preclaimed build must do 0 manifest PUTs on caller task"
+        );
+        assert_eq!(
+            green_open_caller.manifest_list, 0,
+            "preclaimed build must do 0 manifest LISTs on caller task"
+        );
+        assert_eq!(
+            green_open_caller.manifest_list_with_offset, 0,
+            "preclaimed build must do 0 manifest LIST-with-offset on caller task"
+        );
+        assert_eq!(
+            green_open_caller.compactions_put, 0,
+            "deferred compactor init must do 0 compactions PUTs on caller task"
+        );
+
+        // 7. Strict RPO=0 verification: green sees both pre-prepare (L0) and
+        //    post-prepare (WAL tail) writes and can accept new writes.
+        assert_eq!(
+            green.get(b"pre_k1").await.unwrap().as_deref(),
+            Some(b"pre_v1".as_slice())
+        );
+        assert_eq!(
+            green.get(b"post_k1").await.unwrap().as_deref(),
+            Some(b"post_v1".as_slice())
+        );
+        green.put(b"green_k1", b"green_v1").await.unwrap();
+        assert_eq!(
+            green.get(b"green_k1").await.unwrap().as_deref(),
+            Some(b"green_v1".as_slice())
+        );
+
+        green.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_resume_after_aborted_handoff() {
+        use crate::config::{FlushOptions, FlushType};
+        use std::time::Duration;
+
+        let path = "resume-aborted-handoff";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::Db::builder(path, backing.clone())
+            .with_settings(Settings {
+                manifest_poll_interval: Duration::from_millis(20),
+                ..Settings::default()
+            })
+            .with_deferred_compactor_init(true)
+            .build()
+            .await
+            .unwrap();
+
+        db.put(b"k1", b"v1").await.unwrap();
+        let prep1 = db.prepare_handoff().await.unwrap();
+        assert!(prep1.last_l0_seq >= 1);
+
+        // Calling prepare_handoff a second time is idempotent and flushes new writes.
+        db.put(b"k2", b"v2").await.unwrap();
+        let prep2 = db.prepare_handoff().await.unwrap();
+        assert!(prep2.last_l0_seq > prep1.last_l0_seq);
+
+        // Abort the handoff and resume normal background tasks.
+        db.resume_after_aborted_handoff().await.unwrap();
+        db.put(b"k3", b"v3").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .expect("memtable flush must work after resume_after_aborted_handoff");
+        assert!(db.status().current_manifest.last_l0_seq() > prep2.last_l0_seq);
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_preclaimed_manifest_fenced_by_rogue_writer() {
+        use super::PreparedWriterManifest;
+        use std::time::Duration;
+
+        let path = "preclaimed-rogue-fence";
+        let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let blue = crate::Db::builder(path, backing.clone())
+            .with_settings(Settings {
+                manifest_poll_interval: Duration::from_millis(20),
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        blue.put(b"k1", b"v1").await.unwrap();
+        let prep = blue.prepare_handoff().await.unwrap();
+
+        // Green pre-claims epoch 2.
+        let preclaimed = PreparedWriterManifest::claim(
+            path,
+            backing.clone(),
+            Some(prep.manifest_id),
+            EpochClaim::ExpectCurrent(prep.writer_epoch),
+            Duration::from_secs(30),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preclaimed.writer_epoch(), 2);
+
+        // Rogue writer steals epoch 3!
+        let rogue = crate::Db::builder(path, backing.clone())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(rogue.manifest().writer_epoch(), 3);
+        rogue.put(b"rogue", b"yes").await.unwrap();
+
+        // If green opens with skip_post_replay_manifest_refresh=false, replay
+        // immediately detects fencing; even with skip=true, refresh_manifest()
+        // detects fencing immediately.
+        let green = crate::Db::builder(path, backing.clone())
+            .with_preclaimed_manifest(preclaimed)
+            .with_skip_post_replay_manifest_refresh(true)
+            .with_deferred_compactor_init(true)
+            .build()
+            .await;
+        match green {
+            Err(err) => assert_eq!(err.kind(), ErrorKind::Closed(crate::CloseReason::Fenced)),
+            Ok(db) => {
+                let err = db.refresh_manifest().await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Closed(crate::CloseReason::Fenced));
+                let _ = db.close().await;
+            }
+        }
+
+        blue.close_for_handoff(None).await.unwrap();
+        let _ = rogue.close().await;
     }
 }

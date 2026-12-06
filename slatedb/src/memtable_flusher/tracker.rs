@@ -101,6 +101,11 @@ pub(crate) enum TrackerMessage {
         replay_point: ReplayPoint,
         sender: oneshot::Sender<Result<(), SlateDBError>>,
     },
+    /// Pause or resume L0 upload dispatch and forward to the manifest writer.
+    SetHandoffPaused {
+        paused: bool,
+        sender: oneshot::Sender<Result<crate::config::HandoffPrepInfo, SlateDBError>>,
+    },
 }
 
 impl std::fmt::Debug for TrackerMessage {
@@ -124,6 +129,9 @@ impl std::fmt::Debug for TrackerMessage {
             Self::AdvanceReplayAfter { replay_point, .. } => {
                 write!(f, "AdvanceReplayAfter({replay_point:?})")
             }
+            Self::SetHandoffPaused { paused, .. } => {
+                write!(f, "SetHandoffPaused(paused={paused})")
+            }
         }
     }
 }
@@ -140,6 +148,8 @@ pub(super) struct FlushTracker {
     l0_stall_tx: watch::Sender<u64>,
     /// Number of stalls started so far; the source of stall ids.
     l0_stalls: u64,
+    /// True while paused for a coordinated handoff (`Db::prepare_handoff`).
+    handoff_paused: bool,
 }
 
 impl FlushTracker {
@@ -158,6 +168,7 @@ impl FlushTracker {
             stats,
             l0_stall_tx,
             l0_stalls: 0,
+            handoff_paused: false,
         }
     }
 }
@@ -198,6 +209,18 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
             } => self
                 .manifest_writer
                 .send_advance_replay_after(replay_point, sender),
+            TrackerMessage::SetHandoffPaused { paused, sender } => {
+                self.handoff_paused = paused;
+                if paused {
+                    self.set_l0_stalled(false);
+                }
+                self.manifest_writer
+                    .send_set_handoff_paused(paused, sender)?;
+                if !paused {
+                    self.reconcile_and_dispatch().await?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -371,6 +394,9 @@ impl FlushTracker {
     }
 
     fn dispatch_ready_memtables(&mut self) -> Result<(), SlateDBError> {
+        if self.handoff_paused {
+            return Ok(());
+        }
         loop {
             // Strict seq order: skipping a blocked older imm
             // deadlocks against the manifest writer's FIFO commit
@@ -426,6 +452,9 @@ impl FlushTracker {
                     let _ = sender.send(Err(err.clone()));
                 }
                 TrackerMessage::AdvanceReplayAfter { sender, .. } => {
+                    let _ = sender.send(Err(err.clone()));
+                }
+                TrackerMessage::SetHandoffPaused { sender, .. } => {
                     let _ = sender.send(Err(err.clone()));
                 }
                 other => {

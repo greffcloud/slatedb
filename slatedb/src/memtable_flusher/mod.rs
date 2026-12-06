@@ -134,6 +134,18 @@ impl MemtableFlusher {
         rx.await.map_err(SlateDBError::ReadChannelError)?
     }
 
+    /// Pauses or resumes L0 upload dispatch and periodic manifest polling for a
+    /// coordinated handoff, returning the manifest writer's current coordinates.
+    pub(crate) async fn set_handoff_paused(
+        &self,
+        paused: bool,
+    ) -> Result<crate::config::HandoffPrepInfo, SlateDBError> {
+        let (tx, rx) = oneshot::channel();
+        self.messages_tx
+            .send(TrackerMessage::SetHandoffPaused { paused, sender: tx })?;
+        rx.await.map_err(SlateDBError::ReadChannelError)?
+    }
+
     /// Processes one flush request using the requested target.
     pub(crate) async fn flush(&self, target: FlushTarget) -> Result<FlushResult, SlateDBError> {
         let (tx, rx) = oneshot::channel();

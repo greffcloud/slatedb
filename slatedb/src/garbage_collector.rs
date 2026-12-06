@@ -109,6 +109,7 @@ pub struct GarbageCollector {
     compacted_gc_task: Option<CompactedGcTask>,
     compactions_gc_task: Option<CompactionsGcTask>,
     detach_gc_task: Option<DetachGcTask>,
+    handoff_gate: Option<Arc<crate::db::HandoffGate>>,
 }
 
 #[async_trait]
@@ -157,6 +158,15 @@ impl MessageHandler<GcMessage> for GarbageCollector {
     }
 
     async fn handle(&mut self, message: GcMessage) -> Result<(), SlateDBError> {
+        let gate = self.handoff_gate.clone();
+        let _handoff_guard = if let Some(gate) = gate.as_ref() {
+            match gate.try_enter().await {
+                Some(guard) => Some(guard),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
         match message {
             GcMessage::Manifest => {
                 let task = self
@@ -331,7 +341,13 @@ impl GarbageCollector {
             compacted_gc_task,
             compactions_gc_task,
             detach_gc_task,
+            handoff_gate: None,
         }
+    }
+
+    pub(crate) fn with_handoff_gate(mut self, gate: Arc<crate::db::HandoffGate>) -> Self {
+        self.handoff_gate = Some(gate);
+        self
     }
 
     /// Starts the garbage collector. This method runs the recurring garbage

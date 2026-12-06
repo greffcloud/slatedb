@@ -125,6 +125,40 @@ impl WriterFencer {
             replay_iterator: result.replay_iterator,
         })
     }
+
+    /// Completes WAL fencing using a `FenceableManifest` whose writer epoch was
+    /// already claimed ahead of cutover (see [`crate::PreparedWriterManifest`]).
+    /// Performs zero manifest object-store writes during cutover.
+    pub(crate) async fn fence_preclaimed(
+        mut self,
+        manifest: FenceableManifest,
+    ) -> Result<WriterFenceResult, SlateDBError> {
+        let wal_writer_init = match self.wal_writer_init.take() {
+            Some(wal_writer_init) => wal_writer_init,
+            None => Box::new(
+                SlateDbWalWriterInit::load(
+                    self.closed_result_reader.clone(),
+                    self.recorder.clone(),
+                    self.wal_store.clone(),
+                    self.wal_writer_init_options,
+                    manifest.manifest().1,
+                    self.task_executor.clone(),
+                    self.fp_tx.clone(),
+                )
+                .await?,
+            ),
+        };
+        self.fail_point_send("FenceManifest");
+
+        let mut manifest = crate::wal::WriterManifest::from_preclaimed(manifest);
+        let result = wal_writer_init.fence_and_init(&mut manifest).await?;
+
+        Ok(WriterFenceResult {
+            manifest: manifest.into(),
+            wal_writer: result.wal_writer,
+            replay_iterator: result.replay_iterator,
+        })
+    }
 }
 
 #[cfg(test)]

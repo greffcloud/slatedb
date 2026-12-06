@@ -197,6 +197,8 @@ pub(crate) struct CompactionWorkerHandler {
     /// Readiness signal from an embedded coordinator using deferred startup.
     /// When set, `init` waits for the coordinator before starting poll ticks.
     coordinator_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Gate pausing worker polls during a coordinated handoff.
+    handoff_gate: Option<Arc<crate::db::HandoffGate>>,
 }
 
 impl CompactionWorkerHandler {
@@ -222,6 +224,7 @@ impl CompactionWorkerHandler {
             fp_registry,
             job_progress: BTreeMap::new(),
             coordinator_ready: None,
+            handoff_gate: None,
         }
     }
 
@@ -231,6 +234,11 @@ impl CompactionWorkerHandler {
         ready_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         self.coordinator_ready = Some(ready_rx);
+        self
+    }
+
+    pub(crate) fn with_handoff_gate(mut self, gate: Arc<crate::db::HandoffGate>) -> Self {
+        self.handoff_gate = Some(gate);
         self
     }
 
@@ -750,6 +758,15 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
     }
 
     async fn handle(&mut self, message: WorkerMessage) -> Result<(), SlateDBError> {
+        let gate = self.handoff_gate.clone();
+        let _handoff_guard = if let Some(gate) = gate.as_ref() {
+            match gate.try_enter().await {
+                Some(guard) => Some(guard),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
         if !self.ensure_loaded().await? {
             warn!(
                 ".compactions does not exist yet; retrying on the next poll [worker_id={}]",
@@ -788,6 +805,14 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
         // heartbeat-timeout reclamation path. Stopping the executor also
         // decrements `running_compactions` for cancelled tasks.
         self.executor.stop();
+        if self
+            .handoff_gate
+            .as_ref()
+            .is_some_and(|gate| gate.is_paused())
+        {
+            self.job_progress.clear();
+            return Ok(());
+        }
         let claimed = std::mem::take(&mut self.job_progress);
         for id in claimed.into_keys() {
             if let Err(e) = self.release_claim(id).await {
