@@ -1,0 +1,370 @@
+//! Measure compaction with fixed flush boundaries and explicit run consolidation.
+
+#[path = "compaction_write_amp/store.rs"]
+mod store;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures::TryStreamExt;
+use object_store::{path::Path, ObjectStore};
+use slatedb::admin::Admin;
+use slatedb::compactor::{
+    CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView, SourceId,
+};
+use slatedb::config::*;
+use slatedb::{BlockCachePolicy, CacheTarget, CompactorBuilder, Db, WriteBatch};
+use store::{Metrics, Store};
+
+const TENANTS: usize = 40;
+const ROWS: usize = 2048;
+const BASE: usize = TENANTS * ROWS;
+const MIB: usize = 1 << 20;
+const WORKLOADS: [&str; 5] = [
+    "skewed_hot_prefix",
+    "monotonic_append_with_tail_updates",
+    "sparse_interior_overlap",
+    "embedded_control_plane_churn",
+    "uniform_random_full_overlap",
+];
+
+#[derive(Clone, Default)]
+struct Scheduler(Arc<Mutex<Option<CompactionSpec>>>);
+
+impl CompactionSchedulerSupplier for Scheduler {
+    fn compaction_scheduler(
+        &self,
+        _: &CompactorOptions,
+    ) -> Box<dyn CompactionScheduler + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+impl CompactionScheduler for Scheduler {
+    fn propose(&self, _: &CompactorStateView) -> Vec<CompactionSpec> {
+        self.0.lock().unwrap().take().into_iter().collect()
+    }
+}
+
+fn cpu_ticks() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<_> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+async fn compact(db: &Db, scheduler: &Scheduler, runs: bool, metrics: &mut Metrics) {
+    let manifest = db.manifest();
+    let mut sources: Vec<_> = manifest
+        .l0()
+        .iter()
+        .map(|v| SourceId::SstView(v.id))
+        .collect();
+    let dest = if runs {
+        sources.extend(
+            manifest
+                .compacted()
+                .iter()
+                .map(|sr| SourceId::SortedRun(sr.id)),
+        );
+        assert!(!manifest.compacted().is_empty());
+        0
+    } else {
+        assert!(!sources.is_empty());
+        manifest.compacted().len() as u32
+    };
+    let expected_runs = if runs { 1 } else { dest as usize + 1 };
+    let start = Instant::now();
+    let cpu = cpu_ticks();
+    *scheduler.0.lock().unwrap() = Some(CompactionSpec::new(sources, dest));
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let m = db.manifest();
+            if m.l0().is_empty() && m.compacted().len() == expected_runs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("compaction did not reach its manifest barrier");
+    *metrics.entry("compaction_wall_ms".into()).or_default() += start.elapsed().as_millis() as u64;
+    *metrics.entry("compaction_cpu_ticks".into()).or_default() += cpu_ticks() - cpu;
+    *metrics.entry("jobs".into()).or_default() += 1;
+}
+
+fn key(i: usize) -> Bytes {
+    Bytes::from(format!("t{:04}/{:08}", i / ROWS, i % ROWS))
+}
+
+async fn flush(db: &Db, rows: &[usize], wave: u8, model: &mut BTreeMap<usize, u8>) -> u64 {
+    let mut batch = WriteBatch::new();
+    let value = Bytes::from(vec![wave; 1024]);
+    let mut bytes = 0;
+    for &i in rows {
+        let k = key(i);
+        bytes += k.len() + value.len();
+        batch.put(k, value.clone());
+        model.insert(i, wave);
+    }
+    db.write(batch).await.unwrap();
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    bytes as u64
+}
+
+async fn files(store: &Store, dir: &str) -> Vec<object_store::ObjectMeta> {
+    store
+        .inner
+        .list(Some(&Path::from(format!("db/{dir}"))))
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+fn delta(metrics: &mut Metrics, store: &Store, before: Metrics, prefix: &str) {
+    for (name, value) in store.snapshot() {
+        metrics.insert(
+            format!("{prefix}_{name}"),
+            value - before.get(&name).unwrap_or(&0),
+        );
+    }
+}
+
+async fn run(workload: &str, hz: u64) -> BTreeMap<String, String> {
+    let store = Arc::new(Store::default());
+    let scheduler = Scheduler::default();
+    let options = CompactorOptions {
+        poll_interval: Duration::from_millis(50),
+        commit_compacted_interval: Duration::from_millis(50),
+        checkpoint_lifetime: Duration::from_millis(250),
+        worker: Some(CompactionWorkerOptions {
+            compactions_poll_interval: Duration::from_millis(50),
+            heartbeat_interval: Duration::from_millis(200),
+            max_sst_size: MIB,
+            max_subcompactions: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Older releases ignore these optional settings.
+    let mut options = serde_json::to_value(options).unwrap();
+    options["quiet_embedded"] = true.into();
+    options["worker"]["min_spliced_sst_size"] = (MIB / 2).into();
+    let settings = Settings {
+        wal_enabled: false,
+        l0_sst_size_bytes: 4 * MIB,
+        l0_max_ssts: 100,
+        l0_max_ssts_per_key: 100,
+        flush_interval: None,
+        manifest_poll_interval: Duration::from_millis(50),
+        garbage_collector_options: None,
+        ..Default::default()
+    };
+    let db = Db::builder("db", store.clone())
+        .with_seed(9182)
+        .with_settings(settings)
+        .with_block_cache_policy(
+            BlockCachePolicy::default()
+                .with_flush_targets(&[CacheTarget::Index, CacheTarget::Filters]),
+        )
+        .with_compactor_builder(
+            CompactorBuilder::new("db", store.clone())
+                .with_options(serde_json::from_value(options).unwrap())
+                .with_scheduler_supplier(Arc::new(scheduler.clone())),
+        )
+        .build()
+        .await
+        .unwrap();
+    let mut metrics = Metrics::new();
+    let mut model = BTreeMap::new();
+    let tenants = if workload == WORKLOADS[3] { 2 } else { TENANTS };
+    let mut logical = 0;
+    for t in 0..tenants {
+        logical += flush(
+            &db,
+            &(0..ROWS).map(|r| r * tenants + t).collect::<Vec<_>>(),
+            0,
+            &mut model,
+        )
+        .await;
+    }
+    compact(&db, &scheduler, false, &mut metrics).await;
+    assert!(tenants == 2 || db.manifest().compacted()[0].sst_views().len() >= 64);
+    let mut seed = 12345_u64;
+    let mut high = BASE;
+    for wave in 1..=3 {
+        for chunk in 0..8 {
+            let count = if workload == WORKLOADS[3] { 8 } else { 512 };
+            let mut rows = Vec::new();
+            for row in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let n = seed as usize;
+                let i = match workload {
+                    "skewed_hot_prefix" => [0, 19][chunk % 2] * ROWS + n % ROWS,
+                    "monotonic_append_with_tail_updates" if row % 10 == 0 => {
+                        high - 1 - n % (high / 16)
+                    }
+                    "monotonic_append_with_tail_updates" => {
+                        high += 1;
+                        high - 1
+                    }
+                    "sparse_interior_overlap" => chunk * 10 * 1024 + n % 768,
+                    "embedded_control_plane_churn" => n % (2 * ROWS),
+                    "uniform_random_full_overlap" => n % BASE,
+                    _ => unreachable!(),
+                };
+                rows.push(i);
+            }
+            logical += flush(&db, &rows, wave, &mut model).await;
+        }
+        if wave == 2 {
+            compact(&db, &scheduler, false, &mut metrics).await;
+        }
+        compact(&db, &scheduler, true, &mut metrics).await;
+    }
+    metrics.extend(store.snapshot());
+    metrics.insert("user_logical_bytes".into(), logical);
+    let ticks = metrics.remove("compaction_cpu_ticks").unwrap();
+    metrics.insert("compaction_cpu_ms".into(), ticks * 1000 / hz);
+    let m = db.manifest();
+    let views: Vec<_> = m.compacted().iter().flat_map(|sr| sr.sst_views()).collect();
+    let ids: HashSet<_> = views.iter().map(|v| v.sst.id.value().to_string()).collect();
+    metrics.insert("sorted_runs".into(), m.compacted().len() as u64);
+    metrics.insert("l0_ssts".into(), m.l0().len() as u64);
+    metrics.insert("sst_views".into(), views.len() as u64);
+    metrics.insert("unique_ssts".into(), ids.len() as u64);
+    metrics.insert(
+        "manifest_final_bytes".into(),
+        files(&store, "manifest")
+            .await
+            .iter()
+            .filter(|m| m.location.extension() == Some("manifest"))
+            .max_by_key(|m| &m.location)
+            .unwrap()
+            .size,
+    );
+    let physical = files(&store, "compacted").await;
+    metrics.insert(
+        "physical_bytes_before_gc".into(),
+        physical.iter().map(|m| m.size).sum(),
+    );
+    metrics.insert(
+        "live_sst_bytes".into(),
+        physical
+            .iter()
+            .filter(|m| ids.contains(m.location.filename().unwrap().trim_end_matches(".sst")))
+            .map(|m| m.size)
+            .sum(),
+    );
+    if workload == WORKLOADS[3] {
+        let before = store.snapshot();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        delta(&mut metrics, &store, before, "idle_minute");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let admin = Admin::builder("db", store.clone()).build();
+    let mut gc = GarbageCollectorOptions::default();
+    gc.compacted_options.as_mut().unwrap().min_age = Duration::ZERO;
+    admin.run_gc_once(gc).await.unwrap();
+    metrics.insert(
+        "physical_bytes_after_gc".into(),
+        files(&store, "compacted")
+            .await
+            .iter()
+            .map(|m| m.size)
+            .sum(),
+    );
+    let opts = ReadOptions::default().with_cache_blocks(false);
+    for v in &views {
+        db.get_with_options(v.sst.info.first_entry.as_ref().unwrap(), &opts)
+            .await
+            .unwrap();
+    }
+    let before = store.snapshot();
+    let start = Instant::now();
+    for n in 0..1000 {
+        let i = n * 49999 % (tenants * ROWS);
+        let hit = db.get_with_options(key(i), &opts).await.unwrap().unwrap();
+        assert_eq!(hit.as_ref(), &[model[&i]; 1024]);
+        let mut miss = key(i).to_vec();
+        miss.push(0);
+        assert!(db.get_with_options(miss, &opts).await.unwrap().is_none());
+    }
+    metrics.insert("point_us".into(), start.elapsed().as_micros() as u64);
+    delta(&mut metrics, &store, before, "point");
+    for short in [true, false] {
+        let label = if short { "short_scan" } else { "wide_scan" };
+        let start = Instant::now();
+        let before = store.snapshot();
+        for t in 0..if short { tenants } else { 1 } {
+            let lo = t * ROWS;
+            let end = if short {
+                lo + 16
+            } else {
+                *model.last_key_value().unwrap().0 + 1
+            };
+            let mut scan = db.scan(key(lo)..key(end)).await.unwrap();
+            for (i, w) in model.range(lo..end) {
+                let pair = scan.next().await.unwrap().unwrap();
+                assert_eq!(pair.key, key(*i));
+                assert_eq!(pair.value.as_ref(), &[*w; 1024]);
+            }
+            assert!(scan.next().await.unwrap().is_none());
+        }
+        metrics.insert(format!("{label}_us"), start.elapsed().as_micros() as u64);
+        delta(&mut metrics, &store, before, label);
+    }
+    db.close().await.unwrap();
+    let l0 = metrics["main_sst_put_bytes"];
+    let comp = metrics
+        .get("compaction_sst_put_bytes")
+        .copied()
+        .unwrap_or(0);
+    let mut report: BTreeMap<_, _> = metrics
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+    report.insert(
+        "total_sst_write_amp".into(),
+        format!("{:.6}", (l0 + comp) as f64 / logical as f64),
+    );
+    report.insert(
+        "compaction_only_write_amp".into(),
+        format!("{:.6}", comp as f64 / l0 as f64),
+    );
+    report.insert("l0_sst_put_bytes".into(), l0.to_string());
+    report.insert("l0_sst_puts".into(), report["main_sst_puts"].clone());
+    report
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let hz = std::process::Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .unwrap();
+    let hz = std::str::from_utf8(&hz.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    println!("workload,metric,value");
+    for name in WORKLOADS {
+        eprintln!("{name}");
+        for (metric, value) in run(name, hz).await {
+            println!("{name},{metric},{value}");
+        }
+    }
+}

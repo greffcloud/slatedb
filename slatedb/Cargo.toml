@@ -186,3 +186,6 @@ required-features = ["foyer"]
 [[example]]
 name = "scan_read_ahead"
 required-features = ["foyer", "lz4"]
+[[example]]
+name = "compaction_write_amp_bench"
+required-features = ["wal_disable", "foyer"]
