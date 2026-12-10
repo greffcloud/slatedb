@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
@@ -53,7 +53,16 @@ pub(crate) enum FetchedBlock {
     Encoded(Bytes, u64),
 }
 
+/// Inputs that a quiet job has already read to prove key gaps.
+#[derive(Default)]
+pub(crate) struct CompactionReadCache {
+    pub(crate) indices: HashMap<SsTableId, Arc<SsTableIndexOwned>>,
+    pub(crate) blocks: HashMap<(SsTableId, usize), Arc<Block>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct TableStore {
+    compaction_reads: Option<Arc<CompactionReadCache>>,
     object_store: Arc<dyn ObjectStore>,
     // `sst_format` and `path_resolver` are behind `Arc`s so that building a
     // cache-miss loader on every cached read is a few refcount bumps rather than
@@ -113,6 +122,7 @@ impl TableStore {
     ) -> Self {
         Self {
             object_store,
+            compaction_reads: None,
             sst_format: Arc::new(sst_format),
             path_resolver: Arc::new(path_resolver),
             fp_registry,
@@ -120,6 +130,39 @@ impl TableStore {
             block_cache_policy,
             kind,
         }
+    }
+
+    pub(crate) fn with_compaction_reads(self: &Arc<Self>, cache: CompactionReadCache) -> Arc<Self> {
+        if cache.indices.is_empty() {
+            return self.clone();
+        }
+        debug_assert_eq!(self.kind, TableStoreKind::Compactor);
+        Arc::new(Self {
+            compaction_reads: Some(Arc::new(cache)),
+            ..self.as_ref().clone()
+        })
+    }
+
+    /// A gap probe can use a warm index without putting compaction data in the reader cache.
+    pub(crate) async fn read_probe_index(
+        &self,
+        handle: &SsTableHandle,
+        segment: Bytes,
+    ) -> Result<Arc<SsTableIndexOwned>, SlateDBError> {
+        if let Some(cache) = &self.cache {
+            let key = (handle.id, handle.info.index_offset).into();
+            if let Some(index) = cache
+                .get_index(&key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|entry| entry.sst_index())
+            {
+                return Ok(index);
+            }
+        }
+        self.read_index(handle, false, Some(segment), &ReadTrace::none(), None)
+            .await
     }
 
     /// Gracefully close the block cache, flushing in-memory entries to disk.
@@ -569,6 +612,14 @@ impl TableStore {
         segment: Option<Bytes>,
         span: tracing::Span,
     ) -> Result<Arc<SsTableIndexOwned>, SlateDBError> {
+        if let Some(index) = self
+            .compaction_reads
+            .as_ref()
+            .and_then(|cache| cache.indices.get(&handle.id))
+        {
+            record_read_cached(&span, CacheLookup::Hit);
+            return Ok(index.clone());
+        }
         let cache_key = (handle.id, handle.info.index_offset).into();
         if let Some(cache) = self.cache_for_reads() {
             // See `read_filters` for the rationale on the fall-through path.
@@ -921,7 +972,19 @@ impl TableStore {
                 }))
                 .await
             }
-            None => vec![None; blocks.len()],
+            None => match &self.compaction_reads {
+                Some(cache) => blocks
+                    .clone()
+                    .map(|b| {
+                        cache
+                            .blocks
+                            .get(&(handle.id, b))
+                            .cloned()
+                            .map(FetchedBlock::Decoded)
+                    })
+                    .collect(),
+                None => vec![None; blocks.len()],
+            },
         };
         let cache_hits = slots.iter().filter(|slot| slot.is_some()).count();
         let cache_misses = slots.len() - cache_hits;

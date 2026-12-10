@@ -1,3 +1,5 @@
+mod splice;
+
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::{Bound, RangeBounds};
@@ -98,70 +100,54 @@ impl std::fmt::Debug for StartCompactionJobArgs {
 }
 
 /// Each merge covers consecutive inputs between two reusable views.
-enum SplicePart<'a> {
-    Move(&'a SsTableView),
+enum SplicePart {
+    Move(Box<SsTableView>),
     Merge(BytesRange),
 }
 
-fn splice_parts(
-    args: &StartCompactionJobArgs,
-    floor: u64,
-    can_move: impl Fn(&SsTableView) -> bool,
-) -> Option<Vec<SplicePart<'_>>> {
-    if floor == 0 {
-        return None;
-    }
-    let mut inputs: Vec<_> = args
-        .l0_sst_views
-        .iter()
-        .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
-        .collect();
-    inputs.sort_by_key(|v| v.compacted_effective_start_key());
+struct Occupied<'a> {
+    range: BytesRange,
+    movable: Option<&'a SsTableView>,
+}
+
+fn splice_parts(mut inputs: Vec<Occupied<'_>>) -> Option<Vec<SplicePart>> {
+    inputs.sort_by(|a, b| {
+        a.range
+            .comparable_start_bound()
+            .cmp(&b.range.comparable_start_bound())
+    });
     let mut parts = Vec::new();
-    let mut pending_start = None;
-    let mut pending_bytes = 0u64;
+    let mut pending = None;
     let mut pos = 0;
     while pos < inputs.len() {
-        let first = inputs[pos];
-        let mut furthest = first.compacted_effective_range();
+        let first = &inputs[pos];
+        let mut furthest = &first.range;
         let mut next = pos + 1;
-        while next < inputs.len() && furthest.intersects(inputs[next].compacted_effective_range()) {
-            let range = inputs[next].compacted_effective_range();
-            if range.comparable_end_bound() > furthest.comparable_end_bound() {
-                furthest = range;
+        while next < inputs.len() && furthest.intersects(&inputs[next].range) {
+            if inputs[next].range.comparable_end_bound() > furthest.comparable_end_bound() {
+                furthest = &inputs[next].range;
             }
             next += 1;
         }
-        let isolated = next == pos + 1 && first.estimate_visible_size() >= floor && can_move(first);
-        if isolated && (pending_start.is_none() || pending_bytes >= floor) {
-            if let Some(start) = pending_start.take() {
+        if let Some(view) = first.movable.filter(|_| next == pos + 1) {
+            if let Some(start) = pending.take() {
                 parts.push(SplicePart::Merge(BytesRange::new(
                     start,
-                    Bound::Excluded(first.compacted_effective_start_key().clone()),
+                    Bound::Excluded(view.compacted_effective_start_key().clone()),
                 )));
             }
-            parts.push(SplicePart::Move(first));
-            pending_bytes = 0;
+            parts.push(SplicePart::Move(Box::new(view.clone())));
         } else {
-            pending_start.get_or_insert_with(|| first.compacted_effective_start_bound());
-            for view in &inputs[pos..next] {
-                pending_bytes = pending_bytes.saturating_add(view.estimate_visible_size());
-            }
+            pending.get_or_insert_with(|| first.range.start_bound().cloned());
         }
         pos = next;
     }
-    if let Some(mut start) = pending_start {
-        if pending_bytes < floor {
-            if let Some(SplicePart::Move(view)) = parts.last() {
-                start = view.compacted_effective_start_bound();
-                parts.pop();
-            }
-        }
+    if let Some(start) = pending {
         parts.push(SplicePart::Merge(BytesRange::new(start, Bound::Unbounded)));
     }
     parts
         .iter()
-        .any(|part| matches!(part, SplicePart::Move(_)))
+        .any(|p| matches!(p, SplicePart::Move(_)))
         .then_some(parts)
 }
 
@@ -410,63 +396,108 @@ impl TokioCompactionExecutorInner {
         true
     }
 
+    async fn plan_splices(
+        &self,
+        args: &StartCompactionJobArgs,
+        floor: u64,
+    ) -> Result<(Option<Vec<SplicePart>>, Arc<TableStore>), SlateDBError> {
+        if floor == 0 || args.ctx.is_some() || self.merge_operator.is_some() {
+            return Ok((None, self.table_store.clone()));
+        }
+        let views: Vec<_> = args
+            .l0_sst_views
+            .iter()
+            .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
+            .collect();
+        let mut probe = splice::GapProbe::new(&self.table_store, &args.segment);
+        let inputs = probe
+            .occupied(views, |view| {
+                view.estimate_visible_size() >= floor && self.filter_allows_move(view)
+            })
+            .await?;
+        Ok((
+            splice_parts(inputs),
+            self.table_store.with_compaction_reads(probe.reads),
+        ))
+    }
+
     async fn execute_embedded(
         self: &Arc<Self>,
         args: StartCompactionJobArgs,
     ) -> Result<SortedRun, SlateDBError> {
         let floor = self.options.min_spliced_sst_size as u64;
-        let can_splice = args.ctx.is_none() && self.merge_operator.is_none();
-        let parts = can_splice
-            .then(|| splice_parts(&args, floor, |view| self.filter_allows_move(view)))
-            .flatten();
+        let (parts, store) = self.plan_splices(&args, floor).await?;
         let Some(parts) = parts else {
-            return self.plan_and_execute_compaction_job(args).await;
+            return self.execute_with_input_store(args, store).await;
         };
-        let mut views = Vec::new();
-        for part in parts {
-            match part {
-                SplicePart::Move(view) => {
-                    let mut view = view.clone();
-                    view.id = self.rand.rng().gen_ulid(self.clock.as_ref());
-                    views.push(view);
-                }
-                SplicePart::Merge(range) => {
-                    let overlaps =
-                        |v: &&SsTableView| v.compacted_effective_range().intersects(&range);
-                    let l0_sst_views = args.l0_sst_views.iter().filter(overlaps).cloned().collect();
-                    let sorted_runs = args
-                        .sorted_runs
-                        .iter()
-                        .filter_map(|sr| {
-                            let inputs: Vec<_> = sr
-                                .tables_covering_range(range.clone())
-                                .into_iter()
-                                .filter(overlaps)
-                                .cloned()
-                                .collect();
-                            (!inputs.is_empty()).then(|| SortedRun::new(sr.id, inputs))
-                        })
-                        .collect();
-                    let sub = SubcompactionArgs {
-                        index: 0,
-                        range,
-                        destination: args.destination,
-                        segment: args.segment.clone(),
-                        l0_sst_views,
-                        sorted_runs,
-                        compaction_clock_tick: args.compaction_clock_tick,
-                        is_dest_last_run: args.is_dest_last_run,
-                        retention_min_seq: args.retention_min_seq,
-                        output_ssts: Vec::new(),
-                    };
-                    let outputs = self.run_subcompaction_merge(sub, &|_, _| {}).await?;
-                    views.extend(outputs.into_iter().map(|sst| {
-                        SsTableView::new(self.rand.rng().gen_ulid(self.clock.as_ref()), sst)
-                    }));
-                }
-            }
+        use futures::{stream, StreamExt, TryStreamExt};
+        let mut spans: Vec<_> = stream::iter(parts.into_iter().enumerate())
+            .map(|(index, part)| self.execute_splice_part(&args, index, part, &store))
+            .buffer_unordered(self.options.max_subcompactions.max(1))
+            .try_collect()
+            .await?;
+        spans.sort_unstable_by_key(|(index, _)| *index);
+        let views: Vec<_> = spans.into_iter().flat_map(|(_, views)| views).collect();
+        if views.windows(2).any(|p| {
+            p[0].compacted_effective_start_key() >= p[1].compacted_effective_start_key()
+                || p[0]
+                    .compacted_effective_range()
+                    .intersects(p[1].compacted_effective_range())
+        }) {
+            return Err(SlateDBError::CompactorExecutorFailed);
         }
         Ok(SortedRun::new(args.destination, views))
+    }
+
+    async fn execute_splice_part(
+        &self,
+        args: &StartCompactionJobArgs,
+        index: usize,
+        part: SplicePart,
+        store: &Arc<TableStore>,
+    ) -> Result<(usize, Vec<SsTableView>), SlateDBError> {
+        let views = match part {
+            SplicePart::Move(view) => {
+                let mut view = *view;
+                view.id = self.rand.rng().gen_ulid(self.clock.as_ref());
+                vec![view]
+            }
+            SplicePart::Merge(range) => {
+                let overlaps = |v: &&SsTableView| v.compacted_effective_range().intersects(&range);
+                let l0_sst_views = args.l0_sst_views.iter().filter(overlaps).cloned().collect();
+                let sorted_runs = args
+                    .sorted_runs
+                    .iter()
+                    .filter_map(|sr| {
+                        let inputs: Vec<_> = sr
+                            .tables_covering_range(range.clone())
+                            .into_iter()
+                            .filter(overlaps)
+                            .cloned()
+                            .collect();
+                        (!inputs.is_empty()).then(|| SortedRun::new(sr.id, inputs))
+                    })
+                    .collect();
+                let sub = SubcompactionArgs {
+                    index,
+                    range,
+                    destination: args.destination,
+                    segment: args.segment.clone(),
+                    l0_sst_views,
+                    sorted_runs,
+                    compaction_clock_tick: args.compaction_clock_tick,
+                    is_dest_last_run: args.is_dest_last_run,
+                    retention_min_seq: args.retention_min_seq,
+                    output_ssts: Vec::new(),
+                };
+                self.run_subcompaction_merge(sub, store, true, &|_, _| {})
+                    .await?
+                    .into_iter()
+                    .map(|sst| SsTableView::new(self.rand.rng().gen_ulid(self.clock.as_ref()), sst))
+                    .collect()
+            }
+        };
+        Ok((index, views))
     }
 
     /// Builds input iterators for all sources (L0 and SR) restricted to `range` and
@@ -478,12 +509,12 @@ impl TokioCompactionExecutorInner {
     async fn load_iterators<'a>(
         &self,
         job_args: &'a SubcompactionArgs,
+        store: &Arc<TableStore>,
     ) -> Result<ResumingIterator<Box<dyn TrackedRowEntryIterator + 'a>>, SlateDBError> {
         let retention_min_seq = job_args.retention_min_seq;
         let resume_cursor = match job_args.output_ssts.last() {
             Some(output_sst) => {
-                last_written_key_and_seq(self.table_store.clone(), output_sst, &job_args.segment)
-                    .await?
+                last_written_key_and_seq(store.clone(), output_sst, &job_args.segment).await?
             }
             None => None,
         };
@@ -510,7 +541,7 @@ impl TokioCompactionExecutorInner {
             SstIterator::new_borrowed_initialized(
                 job_args.range.clone(),
                 h,
-                self.table_store.clone(),
+                store.clone(),
                 sst_iter_options,
             )
         });
@@ -523,14 +554,9 @@ impl TokioCompactionExecutorInner {
         let sr_iters_futures = build_concurrent(job_args.sorted_runs.iter(), max_parallel, |sr| {
             let sst_iter_options = sst_iter_options.clone();
             async move {
-                SortedRunIterator::new_borrowed(
-                    slice_range,
-                    sr,
-                    self.table_store.clone(),
-                    sst_iter_options,
-                )
-                .await
-                .map(Some)
+                SortedRunIterator::new_borrowed(slice_range, sr, store.clone(), sst_iter_options)
+                    .await
+                    .map(Some)
             }
         });
 
@@ -634,11 +660,12 @@ impl TokioCompactionExecutorInner {
     async fn plan_compaction_job(
         &self,
         args: StartCompactionJobArgs,
+        store: &Arc<TableStore>,
     ) -> Result<PlannedCompaction, SlateDBError> {
         let ctx = match args.ctx {
             Some(ctx) => ctx,
             None => CompactionContext::new(
-                self.plan_subcompactions(&args).await?,
+                self.plan_subcompactions(&args, store).await?,
                 args.retention_min_seq,
             ),
         };
@@ -682,6 +709,15 @@ impl TokioCompactionExecutorInner {
         self: &Arc<Self>,
         args: StartCompactionJobArgs,
     ) -> Result<SortedRun, SlateDBError> {
+        self.execute_with_input_store(args, self.table_store.clone())
+            .await
+    }
+
+    async fn execute_with_input_store(
+        self: &Arc<Self>,
+        args: StartCompactionJobArgs,
+        store: Arc<TableStore>,
+    ) -> Result<SortedRun, SlateDBError> {
         debug!("executing compaction [job_args={:?}]", args);
         let id = args.id;
         let destination = args.destination;
@@ -690,9 +726,10 @@ impl TokioCompactionExecutorInner {
         // ticker while planning is in flight. The executor only reports
         // progress when it has compaction context that may need to be persisted
         // for resume.
-        let planned = self.plan_compaction_job(args).await?;
+        let planned = self.plan_compaction_job(args, &store).await?;
 
-        self.execute_compaction_job(id, destination, planned).await
+        self.execute_compaction_job(id, destination, planned, store)
+            .await
     }
 
     /// Plans the subcompaction ranges for a fresh job (RFC-0028).
@@ -708,9 +745,10 @@ impl TokioCompactionExecutorInner {
     async fn plan_subcompactions(
         &self,
         args: &StartCompactionJobArgs,
+        store: &Arc<TableStore>,
     ) -> Result<Vec<Subcompaction>, SlateDBError> {
         let ranges = plan_subcompaction_ranges(
-            &self.table_store,
+            store,
             &args.l0_sst_views,
             &args.sorted_runs,
             &args.segment,
@@ -737,6 +775,7 @@ impl TokioCompactionExecutorInner {
         id: Ulid,
         destination: u32,
         planned: PlannedCompaction,
+        store: Arc<TableStore>,
     ) -> Result<SortedRun, SlateDBError> {
         let PlannedCompaction {
             mut ctx,
@@ -782,6 +821,7 @@ impl TokioCompactionExecutorInner {
                 continue;
             }
             let this = self.clone();
+            let store = store.clone();
             let index = args.index;
             let event_tx = sub_tx.clone();
             let finished_tx = sub_tx.clone();
@@ -811,7 +851,8 @@ impl TokioCompactionExecutorInner {
                             output_ssts: output_ssts.to_vec(),
                         });
                     };
-                    this.run_subcompaction_merge(args, &progress).await
+                    this.run_subcompaction_merge(args, &store, false, &progress)
+                        .await
                 },
             );
             // Wrapping each task in an `AbortOnDropHandle` is what propagates a
@@ -919,9 +960,11 @@ impl TokioCompactionExecutorInner {
     async fn run_subcompaction_merge(
         &self,
         args: SubcompactionArgs,
+        store: &Arc<TableStore>,
+        keep_key_versions_together: bool,
         progress: &(dyn Fn(u64, &[SsTableHandle]) + Send + Sync),
     ) -> Result<Vec<SsTableHandle>, SlateDBError> {
-        let mut all_iter = self.load_iterators(&args).await?;
+        let mut all_iter = self.load_iterators(&args, store).await?;
         let mut output_ssts = args.output_ssts.clone();
         let mut current_writer = self.table_store.table_writer(
             SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
@@ -970,11 +1013,23 @@ impl TokioCompactionExecutorInner {
                 progress(total_bytes, &output_ssts);
             }
 
+            let key = keep_key_versions_together.then(|| kv.key.clone());
             if let Some(block_size) = current_writer.add(kv).await? {
                 bytes_written += block_size;
             }
 
             if bytes_written > self.options.max_sst_size {
+                if let Some(key) = key {
+                    if all_iter
+                        .iterator
+                        .peek()
+                        .await?
+                        .is_some_and(|next| next.key == key)
+                    {
+                        tokio::task::coop::consume_budget().await;
+                        continue;
+                    }
+                }
                 // Depth-1 backpressure: drain the previous close (collecting its
                 // handle in order) before starting another.
                 if let Some(pending) = pending_close.take() {
@@ -1700,7 +1755,7 @@ mod tests {
         // after the persisted prefix and continuing in sorted order.
         let mut iter = executor
             .inner
-            .load_iterators(&subcompaction_args)
+            .load_iterators(&subcompaction_args, &table_store)
             .await
             .unwrap();
         let mut resumed_entries = Vec::new();
@@ -1979,7 +2034,7 @@ mod tests {
                 SsTableView::identity(sst)
             }).collect();
             let args = job_with_subcompactions(views, vec![], vec![]);
-            let plan = splice_parts(&args, 8, |_| true)
+            let plan = splice_parts(args.l0_sst_views.iter().map(|view| Occupied { range: view.compacted_effective_range().clone(), movable: (view.estimate_visible_size() >= 8).then_some(view) }).collect())
                 .unwrap_or_else(|| vec![SplicePart::Merge(BytesRange::unbounded())]);
             for input in &args.l0_sst_views {
                 let keys = input.compacted_effective_range();
@@ -2044,6 +2099,184 @@ mod tests {
                 .collect();
             assert_eq!(keys, ["key00002", "key00003", "key00004"]);
         }
+    }
+
+    #[tokio::test]
+    async fn split_spans_reuse_one_decoded_straddle_block() {
+        let backing = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let store = Arc::new(TableStore::new(
+            backing.clone(),
+            SsTableFormat::default(),
+            Path::from("block-reuse"),
+            None,
+            TableStoreKind::Compactor,
+            BlockCachePolicy::default(),
+        ));
+        let mut views = Vec::new();
+        for keys in [[b"a", b"z"], [b"c", b"d"], [b"l", b"m"]] {
+            let rows = keys.map(|key| RowEntry::new_value(key, b"x", 7));
+            views.push(SsTableView::identity(
+                write_sst(&store, &rows, usize::MAX).await.remove(0),
+            ));
+        }
+        let segment = Bytes::new();
+        let mut probe = splice::GapProbe::new(&store, &segment);
+        let before = backing.get_opts_gate.arrivals();
+        let occupied = probe
+            .occupied(views.iter().collect(), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(occupied.iter().filter(|p| p.movable.is_some()).count(), 2);
+        assert_eq!(probe.reads.blocks.len(), 1);
+        assert_eq!(backing.get_opts_gate.arrivals() - before, 2);
+        let input = store.with_compaction_reads(probe.reads);
+        let before = backing.get_opts_gate.arrivals();
+        for _ in 0..2 {
+            let mut iter = SstIterator::new(
+                SstView::Borrowed(&views[0], BytesRange::unbounded()),
+                input.clone(),
+                SstIteratorOptions::default(),
+            )
+            .unwrap();
+            iter.init().await.unwrap();
+            assert_eq!(iter.next().await.unwrap().unwrap().key.as_ref(), b"a");
+        }
+        assert_eq!(backing.get_opts_gate.arrivals(), before);
+    }
+
+    proptest! {
+        #![proptest_config(Config::with_cases(24))]
+        #[test]
+        fn sparse_projected_delta_preserves_gap_inserts_and_versions(
+            writes in proptest::collection::vec((0u8..4, 0u8..9, proptest::bool::ANY), 2..22)
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                // Run both block layouts for every generated trace.
+                for value_len in [1, 2100] {
+                    let (executor, store, _) = subcompaction_env_with_blocks("gap-model", 4096,
+                        #[cfg(feature = "compaction_filters")] None).await;
+                    let rand = DbRand::new(123);
+                    let mut base = Vec::new();
+                    let mut expected = BTreeMap::new();
+                    for prefix in [0, 1, 2, 3, 19] {
+                        let keys: Vec<_> = (0..5).map(|i| format!("t{prefix:02}/{i}")).collect();
+                        let rows: Vec<_> = keys.iter().map(|k| RowEntry::new_value(k.as_bytes(), b"base", 1)).collect();
+                        let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
+                        let projected = SsTableView::identity(handle).try_with_visible_range(
+                            BytesRange::from_slice(keys[1].as_bytes()..keys[4].as_bytes()), &rand).unwrap();
+                        for row in rows.into_iter().skip(1).take(3) {
+                            expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
+                        }
+                        base.push(projected);
+                    }
+                    let cold = base[1..4].to_vec();
+                    let mut rows = vec![RowEntry::new_value(b"a-hidden", b"x", 2),
+                        RowEntry::new_value(b"z-hidden", b"x", 2),
+                        RowEntry::new_value(b"t01_between", b"insert", 3),
+                        RowEntry::new_tombstone(b"t19/2", 4)];
+                    let value = vec![7; value_len];
+                    for seq in 5..12 {
+                        rows.push(RowEntry::new_value(b"t00/1", &value, seq));
+                    }
+                    for (i, (prefix, key, delete)) in writes.iter().enumerate() {
+                        let k = match prefix {
+                            0 => format!("t00/{key}"), 1 => format!("t19/{key}"),
+                            2 => format!("t01_between{key}"), _ => format!("t02_between{key}"),
+                        };
+                        let seq = 20 + i as u64;
+                        rows.push(if *delete {RowEntry::new_tombstone(k.as_bytes(), seq)}
+                            else {RowEntry::new_value(k.as_bytes(), &value, seq)});
+                    }
+                    rows.sort_by_key(|r| (r.key.clone(), std::cmp::Reverse(r.seq)));
+                    let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
+                    let index = store.read_index(&handle, false, None, &ReadTrace::none(), None).await.unwrap();
+                    assert_eq!(index.borrow().block_meta().len() == 1, value_len == 1);
+                    let delta = SsTableView::identity(handle).try_with_visible_range(
+                        BytesRange::from_slice(b"t00/".as_slice()..b"u".as_slice()), &rand).unwrap();
+                    for row in rows.into_iter().filter(|r| delta.compacted_effective_range().contains(&r.key)) {
+                        expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
+                    }
+                    let mut args = job_with_subcompactions(vec![delta], vec![SortedRun::new(0, base)], vec![]);
+                    args.ctx = None;
+                    let out = executor.execute_embedded(args).await.unwrap();
+                    for v in cold {
+                        assert!(out.sst_views().iter().any(|w| w.sst == v.sst && w.visible_range == v.visible_range));
+                    }
+                    assert_eq!(read_run_entries(&store, &out).await, expected.into_values().collect::<Vec<_>>());
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "compaction_filters")]
+    #[tokio::test]
+    async fn quiet_merge_spans_share_the_subcompaction_limit() {
+        use crate::compaction_filter::*;
+        use tokio::sync::Semaphore;
+        struct Supplier {
+            entered: Semaphore,
+            release: Semaphore,
+        }
+        struct Keep;
+        #[async_trait::async_trait]
+        impl CompactionFilterSupplier for Supplier {
+            fn can_skip_range(&self, first: &[u8], _: Bound<&[u8]>) -> bool {
+                first.ends_with(b"cold")
+            }
+            async fn create_compaction_filter(
+                &self,
+                _: &CompactionJobContext,
+            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
+                self.entered.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+                Ok(Box::new(Keep))
+            }
+        }
+        #[async_trait::async_trait]
+        impl CompactionFilter for Keep {
+            async fn filter(
+                &mut self,
+                _: &RowEntry,
+            ) -> Result<CompactionFilterDecision, CompactionFilterError> {
+                Ok(CompactionFilterDecision::Keep)
+            }
+            async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+                Ok(())
+            }
+        }
+        let supplier = Arc::new(Supplier {
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        let (executor, store, _) =
+            subcompaction_env("parallel-spans", Some(supplier.clone())).await;
+        let limit = executor.inner.options.max_subcompactions;
+        let mut views = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..limit + 1 {
+            for suffix in ["a-hot", "b-cold", "c-cold"] {
+                let row = RowEntry::new_value(format!("{i:02}-{suffix}").as_bytes(), b"v", 1);
+                expected.push(row.clone());
+                views.push(SsTableView::identity(
+                    write_sst(&store, &[row], usize::MAX).await.remove(0),
+                ));
+            }
+        }
+        let mut args = job_with_subcompactions(views, vec![], vec![]);
+        args.ctx = None;
+        let task = tokio::spawn(async move { executor.execute_embedded(args).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supplier.entered.acquire_many(limit as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+        assert_eq!(supplier.entered.available_permits(), 0);
+        supplier.release.add_permits(limit + 1);
+        let output = task.await.unwrap().unwrap();
+        assert_eq!(read_run_entries(&store, &output).await, expected);
     }
 
     /// Four contiguous ranges that partition the `key00000`..`key00399`
@@ -2120,13 +2353,31 @@ mod tests {
         Arc<TableStore>,
         async_channel::Receiver<WorkerMessage>,
     ) {
+        subcompaction_env_with_blocks(
+            path,
+            256,
+            #[cfg(feature = "compaction_filters")]
+            filter,
+        )
+        .await
+    }
+
+    async fn subcompaction_env_with_blocks(
+        path: &str,
+        block_size: usize,
+        #[cfg(feature = "compaction_filters")] filter: Option<Arc<dyn CompactionFilterSupplier>>,
+    ) -> (
+        TokioCompactionExecutor,
+        Arc<TableStore>,
+        async_channel::Receiver<WorkerMessage>,
+    ) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let root_path = Path::from(path);
         let clock = Arc::new(DefaultSystemClock::new());
         let table_store = Arc::new(TableStore::new(
             object_store.clone(),
             SsTableFormat {
-                block_size: 256,
+                block_size,
                 ..SsTableFormat::default()
             },
             root_path.clone(),
@@ -2693,7 +2944,7 @@ mod tests {
         let planned = ctx
             .executor
             .inner
-            .plan_compaction_job(args.clone())
+            .plan_compaction_job(args.clone(), &ctx.executor.inner.table_store)
             .await
             .unwrap();
         assert_eq!(planned.ctx.subcompactions().len(), 1);
@@ -2713,7 +2964,12 @@ mod tests {
         };
 
         // when/then: the persisted plan is returned verbatim.
-        let planned = ctx.executor.inner.plan_compaction_job(args).await.unwrap();
+        let planned = ctx
+            .executor
+            .inner
+            .plan_compaction_job(args, &ctx.executor.inner.table_store)
+            .await
+            .unwrap();
         assert_eq!(planned.ctx.subcompactions(), &persisted);
     }
 
@@ -2778,7 +3034,11 @@ mod tests {
         };
 
         // when: planning the job.
-        let planned = executor.inner.plan_compaction_job(args).await.unwrap();
+        let planned = executor
+            .inner
+            .plan_compaction_job(args, &executor.inner.table_store)
+            .await
+            .unwrap();
 
         // then: it splits into multiple ranges, capped at max_subcompactions.
         let n = planned.ctx.subcompactions().len();
