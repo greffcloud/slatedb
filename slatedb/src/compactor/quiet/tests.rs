@@ -117,6 +117,7 @@ async fn drain(db: &Db, admin: &Admin, prefix: &'static [u8]) {
 
 #[rstest::rstest]
 #[case("gc")]
+#[case("unanchored")]
 #[case("drain")]
 #[case("handoff")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -160,7 +161,9 @@ async fn dispatch_while_an_older_job_is_blocked(#[case] operation: &str) {
             flush_key(&db, key).await;
         }
         // Establish a terminal job so concurrent writer flushes can advance the L0 cutoff.
-        drain(&db, &admin, b"d").await;
+        if operation != "unanchored" {
+            drain(&db, &admin, b"d").await;
+        }
         scheduler.0.lock().push(spec(&db, b"a", Some(1)));
         db.wake_compactor();
         gate.entered.acquire().await.unwrap().forget();
@@ -187,6 +190,32 @@ async fn dispatch_while_an_older_job_is_blocked(#[case] operation: &str) {
                 gate.release.add_permits(1);
                 handoff.await.unwrap();
                 db.resume_after_aborted_handoff().await.unwrap();
+            }
+            "unanchored" => {
+                // The scheduler can repeat an older proposal while another segment makes progress.
+                scheduler
+                    .0
+                    .lock()
+                    .extend([spec(&db, b"a", Some(1)), spec(&db, b"b", Some(2))]);
+                db.wake_compactor();
+                loop {
+                    let m = admin.read_manifest(None).await.unwrap().unwrap();
+                    if !m.segment(b"b").unwrap().compacted().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(gate.entered.available_permits(), 0);
+                gate.release.add_permits(1);
+                loop {
+                    let m = admin.read_manifest(None).await.unwrap().unwrap();
+                    if !m.segment(b"a").unwrap().compacted().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let state = admin.read_compactor_state_view().await.unwrap();
+                assert_eq!(state.compactions().unwrap().recent_compactions().count(), 0);
             }
             "gc" => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
