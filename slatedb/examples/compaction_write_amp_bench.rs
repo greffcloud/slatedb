@@ -1,5 +1,11 @@
 //! Measure compaction with fixed flush boundaries and explicit run consolidation.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
 #[path = "compaction_write_amp/store.rs"]
 mod store;
 
@@ -172,7 +178,12 @@ fn delta(metrics: &mut Metrics, store: &Store, before: Metrics, prefix: &str) {
     }
 }
 
-async fn run(workload: &str, hz: u64) -> BTreeMap<String, String> {
+async fn run(
+    workload: &str,
+    hz: u64,
+    max_sst_size: usize,
+    floor: usize,
+) -> BTreeMap<String, String> {
     let store = Arc::new(Store::default());
     let scheduler = Scheduler::default();
     let options = CompactorOptions {
@@ -182,7 +193,7 @@ async fn run(workload: &str, hz: u64) -> BTreeMap<String, String> {
         worker: Some(CompactionWorkerOptions {
             compactions_poll_interval: Duration::from_millis(50),
             heartbeat_interval: Duration::from_millis(200),
-            max_sst_size: MIB,
+            max_sst_size,
             max_subcompactions: 1,
             ..Default::default()
         }),
@@ -191,7 +202,7 @@ async fn run(workload: &str, hz: u64) -> BTreeMap<String, String> {
     // Older releases ignore these optional settings.
     let mut options = serde_json::to_value(options).unwrap();
     options["quiet_embedded"] = true.into();
-    options["worker"]["min_spliced_sst_size"] = (MIB / 2).into();
+    options["worker"]["min_spliced_sst_size"] = floor.into();
     let settings = Settings {
         wal_enabled: false,
         l0_sst_size_bytes: 4 * MIB,
@@ -236,7 +247,9 @@ async fn run(workload: &str, hz: u64) -> BTreeMap<String, String> {
         .await;
     }
     compact(&db, &store, &scheduler, false, &mut metrics).await;
-    assert!(tenants == 2 || db.manifest().compacted()[0].sst_views().len() >= 64);
+    assert!(
+        tenants == 2 || db.manifest().compacted()[0].sst_views().len() >= 64 * MIB / max_sst_size
+    );
     let mut seed = 12345_u64;
     let mut high = BASE;
     for wave in 1..=3 {
@@ -424,10 +437,36 @@ async fn main() {
         .trim()
         .parse()
         .unwrap();
+    if std::env::args().nth(1).as_deref() == Some("--sweep") {
+        let metrics = [
+            "total_sst_write_amp",
+            "compaction_sst_puts",
+            "sst_views",
+            "manifest_final_bytes",
+            "point_main_sst_gets",
+            "wide_scan_main_sst_gets",
+        ];
+        println!(
+            "workload,l0_target_bytes,max_sst_size,min_spliced_sst_size,{}",
+            metrics.join(",")
+        );
+        for name in [WORKLOADS[0], WORKLOADS[2]] {
+            for divisor in [1, 2, 4, 8] {
+                let max = 4 * MIB / divisor;
+                for floor in [max / 2, max / 4] {
+                    eprintln!("{name} max={max} floor={floor}");
+                    let run = run(name, hz, max, floor).await;
+                    let fields = metrics.map(|key| run[key].as_str()).join(",");
+                    println!("{name},{},{max},{floor},{fields}", 4 * MIB);
+                }
+            }
+        }
+        return;
+    }
     println!("workload,metric,value");
     for name in WORKLOADS {
         eprintln!("{name}");
-        for (metric, value) in run(name, hz).await {
+        for (metric, value) in run(name, hz, MIB, MIB / 2).await {
             println!("{name},{metric},{value}");
         }
     }
