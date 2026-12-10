@@ -1667,7 +1667,16 @@ impl Manifest {
         // already delegated to an external_db.
         self.core
             .all_sst_views()
-            .map(|v| v.sst.id)
+            .flat_map(|v| {
+                std::iter::once(v.sst.id).chain(
+                    v.sst
+                        .info
+                        .blob_pack_ids
+                        .iter()
+                        .copied()
+                        .map(SsTableId::from),
+                )
+            })
             .filter(|id| !source_external_sst_ids.contains(id))
             .collect()
     }
@@ -1677,8 +1686,20 @@ impl Manifest {
     /// `sst_ids` becomes empty — detaching a clone from its parent is done by the GC,
     /// not here, because it also requires that no live checkpoint references those IDs.
     pub(crate) fn prune_external_sst_ids(&mut self) {
-        let used_sst_ids: HashSet<SsTableId> =
-            self.core.all_sst_views().map(|v| v.sst.id).collect();
+        let used_sst_ids: HashSet<SsTableId> = self
+            .core
+            .all_sst_views()
+            .flat_map(|v| {
+                std::iter::once(v.sst.id).chain(
+                    v.sst
+                        .info
+                        .blob_pack_ids
+                        .iter()
+                        .copied()
+                        .map(SsTableId::from),
+                )
+            })
+            .collect();
         for external_db in self.external_dbs.iter_mut() {
             external_db.sst_ids.retain(|id| used_sst_ids.contains(id));
         }

@@ -1,10 +1,7 @@
-use crate::block_iterator::BlockIterator;
-use crate::block_iterator_v2::BlockIteratorV2;
 use crate::db_state::SortedRun;
 use crate::db_state::SsTableHandle;
 use crate::error::SlateDBError;
-use crate::format::sst::{SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2};
-use crate::iter::{IterationOrder, RowEntryIterator};
+use crate::iter::IterationOrder;
 use crate::read_trace::ReadTrace;
 use crate::tablestore::TableStore;
 use bytes::{Buf, BufMut, Bytes};
@@ -257,25 +254,12 @@ pub(crate) async fn last_written_key_and_seq(
 
     // Sort descending so we get the last row from the last block, which
     // should be the last written key/seq.
-    let entry = match output_sst.format_version {
-        SST_FORMAT_VERSION => {
-            let mut block_iter = BlockIterator::new(block, IterationOrder::Descending);
-            block_iter.init().await?;
-            block_iter.next().await?
-        }
-        SST_FORMAT_VERSION_V2 => {
-            let mut block_iter = BlockIteratorV2::new(block, IterationOrder::Descending);
-            block_iter.init().await?;
-            block_iter.next().await?
-        }
-        _ => {
-            return Err(SlateDBError::InvalidVersion {
-                format_name: "SST",
-                supported_versions: vec![SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2],
-                actual_version: output_sst.format_version,
-            });
-        }
-    };
+    let mut iter = crate::block_iterator::DataBlockIterator::new(
+        block,
+        output_sst.format_version,
+        IterationOrder::Descending,
+    )?;
+    let entry = iter.next().await?;
     Ok(entry.map(|e| (e.key, e.seq)))
 }
 

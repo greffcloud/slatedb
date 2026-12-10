@@ -248,6 +248,23 @@ impl CompactionsStore {
         Ok(self.inner.delete_unchecked(MonotonicId::new(id)).await?)
     }
 
+    pub(crate) async fn has_compactions_after(&self, current: u64) -> Result<bool, SlateDBError> {
+        let Some(next) = current.checked_add(1) else {
+            return Ok(false);
+        };
+        if !self.inner.boundary_files_enabled() {
+            return Ok(!self.list_compactions(next..).await?.is_empty());
+        }
+        if self.inner.version_exists(next.into()).await? {
+            return Ok(true);
+        }
+        match self.inner.check(current.into()).await {
+            Ok(()) => Ok(false),
+            Err(TransactionalObjectError::ObjectVersionExists) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Read a compactions file from the object store. The last element in an unbounded
     /// range is the current compactions state.
     /// # Arguments

@@ -158,6 +158,7 @@ struct SerializedCompositeFilters(Vec<(String, Bytes)>);
 #[derive(Serialize, Deserialize)]
 enum SerializedCachedEntryV2 {
     Filters(SerializedCompositeFilters),
+    BlobRecord(Bytes),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +172,9 @@ impl SerializedCachedEntry {
         match self {
             SerializedCachedEntry::V1(entry) => entry.into_cached_entry(),
             SerializedCachedEntry::V2(entry) => match entry {
+                SerializedCachedEntryV2::BlobRecord(data) => {
+                    Ok(CachedEntry::with_blob_record(data))
+                }
                 SerializedCachedEntryV2::Filters(composite) => {
                     // Produce EncodedFilters; decoding is deferred until
                     // TableStore::read_filters resolves them against the
@@ -192,6 +196,7 @@ impl SerializedCachedEntry {
 impl From<CachedEntry> for SerializedCachedEntry {
     fn from(value: CachedEntry) -> Self {
         match value.item {
+            CachedItem::BlobRecord(data) => Self::V2(SerializedCachedEntryV2::BlobRecord(data)),
             CachedItem::Block(block) => {
                 let encoded = block.encode();
                 SerializedCachedEntry::V1(SerializedCachedEntryV1::Block(encoded))

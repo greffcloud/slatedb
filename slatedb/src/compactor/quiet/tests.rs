@@ -641,7 +641,7 @@ async fn concurrent_flush_keeps_the_first_quiet_result() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_admin_polls_only_list_and_find_an_unwoken_drain_in_two_seconds() {
+async fn idle_admin_polls_probe_the_successor_and_find_an_unwoken_drain_in_two_seconds() {
     use crate::test_utils::GatedObjectStore;
     let root = "idle-admin";
     let backing = Arc::new(InMemory::new());
@@ -666,10 +666,12 @@ async fn idle_admin_polls_only_list_and_find_an_unwoken_drain_in_two_seconds() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
     let before = counted.get_opts_gate.arrivals();
+    let heads = counted.head_gate.arrivals();
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    assert_eq!(counted.get_opts_gate.arrivals(), before);
+    assert_eq!(counted.head_gate.arrivals() - heads, 3);
+    assert_eq!(counted.get_opts_gate.arrivals() - before, 3);
     let job = admin
         .submit_compaction(spec(&db, b"a", None))
         .await

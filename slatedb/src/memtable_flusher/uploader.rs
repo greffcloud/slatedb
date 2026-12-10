@@ -40,6 +40,7 @@ const UPLOADER_TASK_NAME: &str = "l0_sst_uploader";
 /// SST ids are allocated at dispatch (in sequence order) and carried here, so
 /// the parallel upload workers never mint ids out of publish order (RFC-0029).
 pub(crate) struct UploadJob {
+    pub(crate) shard_limit: usize,
     /// Immutable memtable to build into one or more SSTs.
     pub(crate) imm_memtable: Arc<ImmutableMemtable>,
     /// Pre-allocated physical SST id per segment prefix. A segment that
@@ -58,8 +59,10 @@ impl UploadJob {
     pub(crate) fn new(
         imm_memtable: Arc<ImmutableMemtable>,
         segment_sst_ids: BTreeMap<Bytes, Ulid>,
+        shard_limit: usize,
     ) -> Self {
         Self {
+            shard_limit,
             imm_memtable,
             segment_sst_ids,
         }
@@ -67,16 +70,11 @@ impl UploadJob {
 }
 
 #[derive(Clone)]
-/// Result of a successfully uploaded immutable memtable. A flush produces
-/// one [`SegmentedSstHandle`] per segment that received at least one
-/// post-retention entry. Without an extractor configured every flush yields
-/// at most a single handle with empty prefix; with an extractor it yields
-/// one handle per touched segment. The Vec is empty when retention prunes
-/// every entry — per-memtable progress in the manifest still advances.
+/// Uploaded shards from one immutable memtable. Retention can prune all its rows.
 pub(crate) struct UploadedMemtable {
     /// Same immutable memtable that was uploaded.
     pub(crate) imm_memtable: Arc<ImmutableMemtable>,
-    /// Per-segment uploaded SSTs, sorted ascending by `prefix`. May be
+    /// Per-segment uploaded SSTs, sorted by prefix and physical id. May be
     /// empty when retention pruned every entry in the memtable.
     pub(crate) segments: Vec<SegmentedSstHandle>,
     /// Lowest sequence number present in the immutable memtable.
@@ -214,6 +212,7 @@ impl UploadHandler {
                     min_retention_seq,
                     &job.segment_sst_ids,
                     &self.upload_slots,
+                    job.shard_limit,
                 )
                 .await
             {
@@ -472,7 +471,7 @@ mod tests {
     fn next_upload_job(db: &DbInner, key: &[u8], value: &[u8], seq: u64) -> UploadJob {
         let imm_memtable = freeze_imm(db, key, value, seq);
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        UploadJob::new(imm_memtable, segment_sst_ids)
+        UploadJob::new(imm_memtable, segment_sst_ids, 1)
     }
 
     fn segmented_job(db: &DbInner, first_seq: u64, segment_count: usize) -> UploadJob {
@@ -492,7 +491,7 @@ mod tests {
         guard.memtable().table().record_touched_segments(prefixes);
         guard.freeze_memtable(0);
         let imm = guard.state().imm_memtable.front().cloned().unwrap();
-        UploadJob::new(Arc::clone(&imm), preallocate_ids(&imm))
+        UploadJob::new(Arc::clone(&imm), preallocate_ids(&imm), 1)
     }
 
     async fn setup_gated_db(parallelism: usize) -> (Arc<DbInner>, Arc<GatedObjectStore>) {
@@ -647,7 +646,13 @@ mod tests {
         let slots = Arc::new(Semaphore::new(2));
         let result = timeout(
             Duration::from_secs(1),
-            db.stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots),
+            db.stream_imm_ssts(
+                job.imm_memtable.table(),
+                None,
+                &job.segment_sst_ids,
+                &slots,
+                job.shard_limit,
+            ),
         )
         .await
         .expect("a build error must cancel pending uploads");
@@ -676,15 +681,21 @@ mod tests {
             );
             guard.freeze_memtable(0);
             let imm = guard.state().imm_memtable.front().cloned().unwrap();
-            UploadJob::new(Arc::clone(&imm), preallocate_ids(&imm))
+            UploadJob::new(Arc::clone(&imm), preallocate_ids(&imm), 1)
         };
         let slots = Arc::new(Semaphore::new(2));
         let task = tokio::spawn({
             let db = Arc::clone(&db);
             let slots = Arc::clone(&slots);
             async move {
-                db.stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
-                    .await
+                db.stream_imm_ssts(
+                    job.imm_memtable.table(),
+                    None,
+                    &job.segment_sst_ids,
+                    &slots,
+                    job.shard_limit,
+                )
+                .await
             }
         });
         timeout(Duration::from_secs(5), async {
@@ -728,8 +739,14 @@ mod tests {
             let db = Arc::clone(&db);
             let slots = Arc::clone(&slots);
             async move {
-                db.stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
-                    .await
+                db.stream_imm_ssts(
+                    job.imm_memtable.table(),
+                    None,
+                    &job.segment_sst_ids,
+                    &slots,
+                    job.shard_limit,
+                )
+                .await
             }
         });
         timeout(
@@ -754,7 +771,13 @@ mod tests {
 
         let job = segmented_job(&db, 5, 3);
         let uploaded = db
-            .stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
+            .stream_imm_ssts(
+                job.imm_memtable.table(),
+                None,
+                &job.segment_sst_ids,
+                &slots,
+                job.shard_limit,
+            )
             .await
             .unwrap();
         assert_eq!(uploaded.len(), 3);
@@ -770,8 +793,14 @@ mod tests {
             let db = Arc::clone(&db);
             let slots = Arc::clone(&slots);
             async move {
-                db.stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
-                    .await
+                db.stream_imm_ssts(
+                    job.imm_memtable.table(),
+                    None,
+                    &job.segment_sst_ids,
+                    &slots,
+                    job.shard_limit,
+                )
+                .await
             }
         });
         timeout(
@@ -815,7 +844,13 @@ mod tests {
 
         let job = segmented_job(&db, 5, 3);
         let uploaded = db
-            .stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
+            .stream_imm_ssts(
+                job.imm_memtable.table(),
+                None,
+                &job.segment_sst_ids,
+                &slots,
+                job.shard_limit,
+            )
             .await
             .unwrap();
         assert_eq!(uploaded.len(), 3);
@@ -831,8 +866,14 @@ mod tests {
             let db = Arc::clone(&db);
             let slots = Arc::clone(&slots);
             async move {
-                db.stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
-                    .await
+                db.stream_imm_ssts(
+                    job.imm_memtable.table(),
+                    None,
+                    &job.segment_sst_ids,
+                    &slots,
+                    job.shard_limit,
+                )
+                .await
             }
         });
         timeout(
@@ -851,7 +892,13 @@ mod tests {
         store.put_opts_gate.release();
         let job = segmented_job(&db, 5, 3);
         let uploaded = db
-            .stream_imm_ssts(job.imm_memtable.table(), None, &job.segment_sst_ids, &slots)
+            .stream_imm_ssts(
+                job.imm_memtable.table(),
+                None,
+                &job.segment_sst_ids,
+                &slots,
+                job.shard_limit,
+            )
             .await
             .unwrap();
         assert_eq!(uploaded.len(), 3);
@@ -977,7 +1024,7 @@ mod tests {
             guard.state().imm_memtable.front().cloned().unwrap()
         };
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        UploadJob::new(imm_memtable, segment_sst_ids)
+        UploadJob::new(imm_memtable, segment_sst_ids, 1)
     }
 
     /// Uploads `job` and returns the (key, seq, value) entries of its SST.
@@ -1309,7 +1356,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         test.submit(job).unwrap();
@@ -1369,7 +1416,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         let started = std::time::Instant::now();
@@ -1439,7 +1486,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         test.submit(job).unwrap();
@@ -1513,7 +1560,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let bad_job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let bad_job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         test.submit(bad_job).unwrap();
@@ -1607,7 +1654,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         test.submit(job).unwrap();
@@ -1692,7 +1739,7 @@ mod tests {
             .cloned()
             .unwrap();
         let segment_sst_ids = preallocate_ids(&imm_memtable);
-        let job = UploadJob::new(imm_memtable, segment_sst_ids);
+        let job = UploadJob::new(imm_memtable, segment_sst_ids, 1);
 
         let test = start_test_uploader(&db);
         test.submit(job).unwrap();

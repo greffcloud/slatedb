@@ -401,6 +401,14 @@ impl<T: Send + Sync> BoundaryObject for ObjectStoreSequencedStorageProtocol<T> {
 
 #[async_trait]
 impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorageProtocol<T> {
+    async fn version_exists(&self, id: MonotonicId) -> Result<bool, TransactionalObjectError> {
+        match self.object_store.head(&self.path_for(id)).await {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn write_unchecked(
         &self,
         current_id: Option<MonotonicId>,
@@ -521,34 +529,50 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         let mut saw_boundary_violation = false;
         let skip_pass1 = !self.boundary_files_enabled || current_id.checked_next().is_none();
 
-        // Pass 1: when boundary files are enabled, probe `current_id + 1` in parallel with
-        // `check(current_id)` so an idle refresh finishes in one round trip at GET pricing with
-        // zero directory listings.
         if !skip_pass1 {
-            if let Some(next_id) = current_id.checked_next() {
-                let (next_res, check_res) = futures::future::join(
-                    self.read_cached_or_fetch_bytes(next_id),
-                    self.check(current_id),
-                )
-                .await;
-                match (next_res?, check_res) {
-                    (None, Ok(())) => return Ok(None),
-                    (Some(bytes), Ok(()))
-                    | (Some(bytes), Err(TransactionalObjectError::ObjectVersionExists)) => {
-                        prefetched = Some((next_id, bytes));
-                    }
-                    (None, Err(TransactionalObjectError::ObjectVersionExists)) => {
-                        warn!("sequenced refresh behind boundary: id={current_id:?}");
+            let mut candidate = current_id;
+            for _ in 0..MAX_PROBES {
+                let Some(next) = candidate.checked_next() else {
+                    break;
+                };
+                let (bytes, boundary) = if candidate == current_id {
+                    let (bytes, check) = futures::future::join(
+                        self.read_cached_or_fetch_bytes(next),
+                        self.check(candidate),
+                    )
+                    .await;
+                    (bytes?, check)
+                } else {
+                    let bytes = self.read_cached_or_fetch_bytes(next).await?;
+                    let check = if bytes.is_none() {
+                        self.check(candidate).await
+                    } else {
+                        Ok(())
+                    };
+                    (bytes, check)
+                };
+                match boundary {
+                    Ok(()) => {}
+                    Err(TransactionalObjectError::ObjectVersionExists) => {
                         saw_boundary_violation = true;
+                        prefetched = bytes.map(|bytes| (next, bytes));
+                        break;
                     }
-                    (_, Err(err)) => return Err(err),
+                    Err(error) => return Err(error),
                 }
+                let Some(bytes) = bytes else {
+                    if let Some((id, bytes)) = prefetched {
+                        let value = self.codec.decode(&bytes).map_err(CallbackError)?;
+                        self.maybe_cache_latest(id, bytes);
+                        return Ok(Some((id, value)));
+                    }
+                    return Ok(None);
+                };
+                prefetched = Some((next, bytes));
+                candidate = next;
             }
         }
 
-        // Pass 2: list versions strictly above `min_id` when a successor exists, `current_id`
-        // failed the boundary check, `boundary_files_enabled` is `false`, or `current_id` is
-        // `u64::MAX`.
         loop {
             let (files, prefetched_with_check) =
                 if let Some((prefetched_id, bytes)) = prefetched.take() {
@@ -1716,6 +1740,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_lists_only_after_the_probe_window_fills() {
+        for ahead in 1..=super::MAX_PROBES + 1 {
+            let (counts, protocol) = new_counting_protocol();
+            let value = TestVal {
+                epoch: 1,
+                payload: 10,
+            };
+            let mut id = protocol.write(None, &value).await.unwrap();
+            let initial = id;
+            for _ in 0..ahead {
+                id = protocol.write(Some(id), &value).await.unwrap();
+            }
+            counts.reset_counts();
+            let (latest, _) = protocol
+                .try_read_latest_after_checked(initial)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(latest, id);
+            assert_eq!(counts.list_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                counts.list_with_offset_calls.load(Ordering::SeqCst),
+                usize::from(ahead >= super::MAX_PROBES)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_refresh_reuses_pass1_bytes_when_next_id_is_latest_and_updates_cache() {
         let counting_store = Arc::new(CountingGetStore::new());
         let object_store: Arc<dyn ObjectStore> = counting_store.clone();
@@ -1763,14 +1815,10 @@ mod tests {
         assert_eq!(2, obj_a.id());
         assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
         assert_eq!(
-            1,
+            0,
             counting_store.list_with_offset_calls.load(Ordering::SeqCst)
         );
-        assert_eq!(
-            1,
-            counting_store.object_get_calls.load(Ordering::SeqCst),
-            "refresh must reuse Pass 1 GET(current+1) bytes without a redundant second GET"
-        );
+        assert_eq!(2, counting_store.object_get_calls.load(Ordering::SeqCst));
         assert_eq!(
             Some(MonotonicId::new(2)),
             store_a.latest.lock().as_ref().map(|(id, _)| *id),
@@ -1846,14 +1894,10 @@ mod tests {
         assert_eq!(4, fenced_a.object().payload);
         assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
         assert_eq!(
-            1,
+            0,
             counting_store.list_with_offset_calls.load(Ordering::SeqCst)
         );
-        assert_eq!(
-            2,
-            counting_store.object_get_calls.load(Ordering::SeqCst),
-            "refresh must issue Pass 1 GET(current+1) and Pass 2 GET(highest)"
-        );
+        assert_eq!(3, counting_store.object_get_calls.load(Ordering::SeqCst));
         assert_eq!(
             Some(MonotonicId::new(4)),
             store_a.latest.lock().as_ref().map(|(id, _)| *id),
@@ -2021,7 +2065,7 @@ mod tests {
             dir_path: Path::default(),
             codec: Box::new(TestValCodec),
             file_suffix: "val",
-            boundary: Arc::new(CountingBoundary::new(0)),
+            boundary: Arc::new(CountingBoundary::new(1)),
             latest: parking_lot::Mutex::new(None),
             boundary_files_enabled: true,
         });
@@ -2319,23 +2363,37 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate an eventually-consistent store whose Pass 2 listing lags and returns empty
-        // even though Pass 1 GET(2) and check(2) both succeeded.
+        for current in 2..=super::MAX_PROBES as u64 {
+            store_b
+                .write(
+                    Some(current.into()),
+                    &TestVal {
+                        epoch: 1,
+                        payload: 20,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // A full probe window triggers a listing. Keep the last verified successor.
         counting_store.reset_counts();
         counting_store.list_empty.store(true, Ordering::SeqCst);
         let refreshed = obj_a.refresh().await.unwrap();
         counting_store.list_empty.store(false, Ordering::SeqCst);
 
         assert_eq!(20, refreshed.payload);
-        assert_eq!(2, obj_a.id());
+        assert_eq!(1 + super::MAX_PROBES as u64, obj_a.id());
         assert_eq!(0, counting_store.list_calls.load(Ordering::SeqCst));
         assert_eq!(
             1,
             counting_store.list_with_offset_calls.load(Ordering::SeqCst)
         );
-        assert_eq!(1, counting_store.object_get_calls.load(Ordering::SeqCst));
         assert_eq!(
-            Some(MonotonicId::new(2)),
+            super::MAX_PROBES,
+            counting_store.object_get_calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            Some(MonotonicId::new(1 + super::MAX_PROBES as u64)),
             store_a.latest.lock().as_ref().map(|(id, _)| *id)
         );
     }

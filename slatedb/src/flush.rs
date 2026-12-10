@@ -20,6 +20,8 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
+pub(crate) const MAX_L0_SHARDS: usize = 1 << 24;
+
 /// Best-effort cleanup after a writer fails partway through.
 ///
 /// Tells object storage to discard any part of this SST already
@@ -166,13 +168,14 @@ impl PendingSstUploads {
             }
         }
         result?;
-        self.uploaded.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        self.uploaded
+            .sort_by(|a, b| (&a.prefix, a.sst_handle.id).cmp(&(&b.prefix, b.sst_handle.id)));
         Ok(self.uploaded)
     }
 }
 
 impl DbInner {
-    /// Stream one SST per segment that retains entries from this memtable.
+    /// Stream the retained rows into one or more SSTs per segment.
     /// Without a segment extractor, all entries belong to the empty prefix.
     ///
     /// Each writer holds a shared upload slot from creation through completion.
@@ -189,6 +192,7 @@ impl DbInner {
         min_retention_seq: Option<u64>,
         segment_sst_ids: &BTreeMap<Bytes, Ulid>,
         upload_slots: &Arc<Semaphore>,
+        shard_limit: usize,
     ) -> Result<Vec<SegmentedSstHandle>, SlateDBError> {
         let touched = if self.segment_extractor.is_none() {
             std::collections::BTreeSet::from([Bytes::new()])
@@ -203,22 +207,73 @@ impl DbInner {
         let Some(mut prefix) = prefixes.next() else {
             return Ok(Vec::new());
         };
-        let mut entries = self.iter_imm_table(imm_table, min_retention_seq).await?;
+        let mut entries = self
+            .iter_imm_table(imm_table.clone(), min_retention_seq)
+            .await?;
         let mut uploads = PendingSstUploads::new(upload_slots);
         let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
+        let target = self.settings.l0_max_sst_size.filter(|size| *size > 0);
+        let mut can_roll = target.is_some();
+        let mut packs = crate::blob_pack::PackWriter::default();
+        let mut shard = 0usize;
+        let mut shard_bytes = 0usize;
+        let mut previous_key = Bytes::new();
         let result = async {
-            while let Some(entry) = entries.next().await? {
+            while let Some(mut entry) = entries.next().await? {
                 while !entry.key.starts_with(prefix.as_ref()) {
                     if let Some((writer, permit)) = active.take() {
                         uploads.close(prefix.clone(), writer, permit);
                     }
+                    shard = 0;
+                    shard_bytes = 0;
+                    can_roll = target.is_some();
                     prefix = prefixes.next().ok_or(SlateDBError::InvalidDBState)?;
+                }
+                if let Some(max) = target.filter(|max| {
+                    can_roll
+                        && (shard + 1) < shard_limit
+                        && shard_bytes >= *max
+                        && entry.key != previous_key
+                }) {
+                    // Check the tail only at a possible split. The immutable table stays pinned.
+                    let mut tail = imm_table.range_ascending(entry.key.clone()..);
+                    let mut remaining = 0usize;
+                    while remaining < max / 4 {
+                        let Some(row) = tail.next_sync() else { break };
+                        if !row.key.starts_with(&prefix) {
+                            break;
+                        }
+                        let mut bytes = row.estimated_size();
+                        if let crate::types::ValueDeletable::Value(value) = &row.value {
+                            if self
+                                .settings
+                                .blob_min_value_size
+                                .is_some_and(|min| value.len() >= min)
+                            {
+                                bytes =
+                                    bytes - value.len() + crate::blob_pack::BlobRef::ENCODED_LEN;
+                            }
+                        }
+                        remaining = remaining.saturating_add(bytes);
+                    }
+                    if remaining >= max / 4 {
+                        let (writer, permit) = active.take().ok_or(SlateDBError::InvalidDBState)?;
+                        uploads.close(prefix.clone(), writer, permit);
+                        shard += 1;
+                        if shard >= MAX_L0_SHARDS {
+                            return Err(SlateDBError::InvalidDBState);
+                        }
+                        shard_bytes = 0;
+                    } else {
+                        can_roll = false;
+                    }
                 }
                 if active.is_none() {
                     let id = segment_sst_ids
                         .get(&prefix)
                         .copied()
                         .ok_or(SlateDBError::InvalidDBState)?;
+                    let id = Ulid(id.0 + shard as u128);
                     let permit = uploads.acquire().await?;
                     active = Some((
                         self.table_store
@@ -226,7 +281,41 @@ impl DbInner {
                         permit,
                     ));
                 }
-                let finished_block = active.as_mut().expect("active writer").0.add(entry).await?;
+                let mut pack_id = None;
+                if let crate::types::ValueDeletable::Value(value) = &entry.value {
+                    if self
+                        .settings
+                        .blob_min_value_size
+                        .is_some_and(|min| value.len() >= min)
+                    {
+                        #[cfg(feature = "lz4")]
+                        let compress = self.settings.compression_codec
+                            == Some(crate::config::CompressionCodec::Lz4);
+                        #[cfg(not(feature = "lz4"))]
+                        let compress = false;
+                        let reference = packs
+                            .append(
+                                &self.table_store,
+                                segment_sst_ids[&prefix],
+                                value,
+                                compress,
+                                self.settings.blob_target_pack_size,
+                            )
+                            .await?;
+                        pack_id = Some(reference.id);
+                        entry.value = crate::types::ValueDeletable::Value(reference.encode());
+                    }
+                }
+                if can_roll {
+                    previous_key = entry.key.clone();
+                    shard_bytes = shard_bytes.saturating_add(entry.estimated_size());
+                }
+                let finished_block = active
+                    .as_mut()
+                    .expect("active writer")
+                    .0
+                    .add_row(entry, pack_id)
+                    .await?;
                 if finished_block.is_some() {
                     uploads.collect_ready()?;
                 }
@@ -235,9 +324,12 @@ impl DbInner {
             if let Some((writer, permit)) = active.take() {
                 uploads.close(prefix, writer, permit);
             }
-            Ok(())
+            packs.close().await
         }
         .await;
+        if result.is_err() {
+            packs.abort().await;
+        }
         if let Some((mut writer, _permit)) = active {
             abort_writer(&mut writer).await;
         }
@@ -290,6 +382,7 @@ impl DbInner {
                 min_retention_seq,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(self.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await?;
         Ok(segments.into_iter().map(|s| s.sst_handle).collect())
@@ -385,6 +478,7 @@ impl DbInner {
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_L0_SHARDS;
     use crate::block_iterator::BlockIteratorLatest;
     use crate::db::Db;
     use crate::db_state::SsTableHandle;
@@ -873,6 +967,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shards_keep_versions_together_and_fold_a_short_tail() {
+        use crate::config::Settings;
+        let mib = 1 << 20;
+        let db = Db::builder("shards", Arc::new(InMemory::new()))
+            .with_settings(Settings {
+                l0_max_sst_size: Some(mib),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let base = Ulid::from_parts(123, 0);
+        let ids = BTreeMap::from([(Bytes::new(), base)]);
+        let slots = Arc::new(Semaphore::new(2));
+        let table = WritableKVTable::new();
+        let value = vec![7; mib / 8];
+        for i in 0..17 {
+            table.put(RowEntry::new_value(&[1 + i / 3], &value, i as u64 + 1));
+        }
+        for _ in 0..2 {
+            let shards = db
+                .inner
+                .stream_imm_ssts(table.table().clone(), Some(0), &ids, &slots, MAX_L0_SHARDS)
+                .await
+                .unwrap();
+            assert_eq!(shards.len(), 2);
+            assert_eq!(shards[0].sst_handle.id.value(), base);
+            assert_eq!(shards[1].sst_handle.id.value(), Ulid(base.0 + 1));
+            assert!(shards[0].sst_handle.info.last_entry < shards[1].sst_handle.info.first_entry);
+        }
+        let tail = WritableKVTable::new();
+        for i in 0..9 {
+            tail.put(RowEntry::new_value(&[1 + i], &value, i as u64 + 1));
+        }
+        assert_eq!(
+            db.inner
+                .stream_imm_ssts(tail.table().clone(), Some(0), &ids, &slots, MAX_L0_SHARDS)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserve_shard_slots_before_dispatch() {
+        use crate::config::{FlushOptions, FlushType, Settings};
+        let db = Db::builder("shard-limit", Arc::new(InMemory::new()))
+            .with_settings(Settings {
+                compactor_options: None,
+                l0_max_ssts: 3,
+                l0_max_sst_size: Some(1024),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let flush = || {
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+        };
+        db.put(b"a", b"small").await.unwrap();
+        flush().await.unwrap();
+        let mut batch = crate::WriteBatch::new();
+        for key in 0..10u8 {
+            batch.put([key], vec![key; 1024]);
+        }
+        db.write(batch).await.unwrap();
+        flush().await.unwrap();
+        assert_eq!(db.manifest().l0().len(), 3);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blob_rows_survive_reads_snapshots_and_clones() {
+        use crate::admin::{Admin, CloneSourceSpec};
+        use crate::config::{FlushOptions, FlushType, ReadOptions, Settings};
+        use object_store::{path::Path, ObjectStoreExt};
+        let backing = Arc::new(InMemory::new());
+        let counted = Arc::new(crate::test_utils::GatedObjectStore::new(backing.clone()));
+        let root = "blob-parent";
+        let db = Db::builder(root, counted.clone())
+            .with_settings(Settings {
+                blob_min_value_size: Some(1024),
+                blob_target_pack_size: 2048,
+                compactor_options: None,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let flush = || {
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+        };
+        let large = vec![9; 2048];
+        db.put(b"a", &large).await.unwrap();
+        db.put(b"b", b"inline").await.unwrap();
+        db.put(b"c", &large).await.unwrap();
+        let snapshot = db.snapshot().unwrap();
+        flush().await.unwrap();
+        let handle = &db.manifest().l0()[0].sst.clone();
+        assert_eq!(handle.format_version, crate::SST_FORMAT_VERSION_V3);
+        assert_eq!(handle.info.blob_pack_ids.len(), 2);
+        assert_eq!(db.get_key_value(b"a").await.unwrap().unwrap().value, large);
+        let before = counted.get_opts_gate.arrivals();
+        assert_eq!(db.get(b"a").await.unwrap().unwrap(), large);
+        assert_eq!(counted.get_opts_gate.arrivals(), before);
+        db.put(b"a", b"changed").await.unwrap();
+        flush().await.unwrap();
+        assert_eq!(db.manifest().l0()[0].sst.format_version, 2);
+        assert_eq!(snapshot.get(b"a").await.unwrap().unwrap(), large);
+        drop(snapshot);
+        let reader = crate::DbReader::builder(root, backing.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut scan = reader.scan(..).await.unwrap();
+        for expected in [b"changed".as_slice(), b"inline", &large] {
+            assert_eq!(scan.next().await.unwrap().unwrap().value.as_ref(), expected);
+        }
+        assert!(scan.next().await.unwrap().is_none());
+        reader.close().await.unwrap();
+        let clone_admin = Admin::builder("blob-clone", backing.clone()).build();
+        clone_admin
+            .create_clone_builder_from_source(CloneSourceSpec::new(root))
+            .build()
+            .await
+            .unwrap();
+        let clone = Db::open("blob-clone", backing.clone()).await.unwrap();
+        assert_eq!(clone.get(b"c").await.unwrap().unwrap(), large);
+        clone.close().await.unwrap();
+        for id in &handle.info.blob_pack_ids {
+            let path = Path::from(format!("{root}/blobs/{id}.blob"));
+            let mut pack = backing
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec();
+            assert_eq!(&pack[..8], b"SLBP\x00\x01\x00\x00");
+            pack[21] ^= 1;
+            backing.put(&path, pack.into()).await.unwrap();
+        }
+        assert!(db
+            .get_with_options(b"c", &ReadOptions::default().with_cache_blocks(false))
+            .await
+            .is_err());
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stream_imm_ssts_reuses_a_pinned_retention_boundary() {
         let db = setup_test_db_with_merge_operator().await;
         db.inner.oracle.advance_durable_seq(4);
@@ -901,6 +1152,7 @@ mod tests {
                     pinned,
                     &ids,
                     &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                    MAX_L0_SHARDS,
                 )
                 .await
                 .unwrap();
@@ -927,6 +1179,7 @@ mod tests {
                 live,
                 &ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -990,6 +1243,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -1020,6 +1274,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -1045,6 +1300,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -1089,6 +1345,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -1157,6 +1414,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
             .unwrap();
@@ -1190,6 +1448,7 @@ mod tests {
                 None,
                 &segment_sst_ids,
                 &Arc::new(Semaphore::new(db.inner.settings.l0_flush_parallelism)),
+                MAX_L0_SHARDS,
             )
             .await
         {

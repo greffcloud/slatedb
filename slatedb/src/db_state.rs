@@ -559,6 +559,8 @@ pub enum FilterFormat {
 /// more information on the format of the SSTable and its metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SsTableInfo {
+    /// Blob packs referenced by rows in this SST.
+    pub blob_pack_ids: Vec<Ulid>,
     /// The first entry in the SSTable, if any.
     /// The first entry is a key in an SST for compacted data
     /// and it is a sequence number in a WAL SST.

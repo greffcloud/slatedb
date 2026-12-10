@@ -149,6 +149,12 @@ impl FlatBufferSsTableInfoCodec {
             .map(|entry| Bytes::copy_from_slice(entry.bytes()));
 
         SsTableInfo {
+            blob_pack_ids: info
+                .blob_pack_ids()
+                .into_iter()
+                .flatten()
+                .map(|id| id.ulid())
+                .collect(),
             first_entry,
             last_entry,
             index_offset: info.index_offset(),
@@ -807,9 +813,12 @@ impl<'b> DbFlatBufferBuilder<'b> {
             None => None,
             Some(last_entry_vector) => Some(self.builder.create_vector(last_entry_vector)),
         };
+        let blob_pack_ids =
+            (!info.blob_pack_ids.is_empty()).then(|| self.add_ulids(info.blob_pack_ids.iter()));
         FbSsTableInfo::create(
             &mut self.builder,
             &SsTableInfoArgs {
+                blob_pack_ids,
                 first_entry,
                 last_entry,
                 index_offset: info.index_offset,

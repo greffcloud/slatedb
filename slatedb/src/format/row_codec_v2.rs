@@ -34,6 +34,7 @@ use bytes::{Buf, BufMut, Bytes};
 /// - Fixed-width encoding simplifies parsing and provides predictable performance
 #[derive(Debug, Clone)]
 pub(crate) struct SstRowEntryV2 {
+    pub blob_ref: bool,
     /// Bytes shared with previous key (0 at restart points)
     pub shared_bytes: u32,
     /// The key bytes after the part shared with the previous key
@@ -54,6 +55,7 @@ impl SstRowEntryV2 {
         expire_ts: Option<i64>,
     ) -> Self {
         Self {
+            blob_ref: false,
             shared_bytes,
             key_suffix,
             seq,
@@ -69,6 +71,7 @@ impl SstRowEntryV2 {
             ValueDeletable::Merge(_) => RowFlags::MERGE_OPERAND,
             ValueDeletable::Tombstone => RowFlags::TOMBSTONE,
         };
+        flags.set(RowFlags::BLOB_REF, self.blob_ref);
         if self.expire_ts.is_some() {
             flags |= RowFlags::HAS_EXPIRE_TS;
         }
@@ -163,6 +166,7 @@ impl SstRowHeaderV2 {
 /// The fields of a V2 row after the key.
 #[derive(Debug, Clone)]
 pub(crate) struct SstRowTailV2 {
+    pub blob_ref: bool,
     pub seq: u64,
     pub expire_ts: Option<i64>,
     pub create_ts: Option<i64>,
@@ -196,6 +200,7 @@ impl SstRowTailV2 {
             ValueDeletable::Value(value)
         };
         let tail = Self {
+            blob_ref: flags.contains(RowFlags::BLOB_REF),
             seq,
             expire_ts,
             create_ts,

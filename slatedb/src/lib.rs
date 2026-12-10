@@ -110,6 +110,7 @@ mod block_iterator;
 mod block_iterator_v2;
 #[cfg(feature = "bench-internal")]
 pub use block_iterator_v2::benches as block_iterator_v2_benches;
+mod blob_pack;
 #[cfg(any(test, feature = "bencher"))]
 mod bytes_generator;
 mod bytes_range;
@@ -143,6 +144,8 @@ pub mod filter_policy;
 mod flatbuffer_types;
 mod flush;
 mod format;
+pub use blob_pack::BLOB_PACK_FORMAT_VERSION_V1;
+pub use format::sst::SST_FORMAT_VERSION_V3;
 mod garbage_collector;
 mod incremental_progress;
 mod instrumented_object_store;

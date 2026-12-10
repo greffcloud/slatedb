@@ -701,6 +701,9 @@ pub struct CompactionWorkerOptions {
     /// Minimum visible bytes required to reuse an SST in a quiet job.
     #[uniffi(default = 0)]
     pub min_spliced_sst_size: u64,
+    /// Maximum unused fraction of a clipped SST.
+    #[uniffi(default = 0.25)]
+    pub max_spliced_sst_waste_ratio: f64,
     /// How many block fetches run concurrently per input SST.
     #[uniffi(default = 4)]
     pub max_fetch_tasks: u64,
@@ -730,6 +733,7 @@ impl Default for CompactionWorkerOptions {
             heartbeat_interval_ms: millis(core.heartbeat_interval),
             max_sst_size: core.max_sst_size as u64,
             min_spliced_sst_size: core.min_spliced_sst_size as u64,
+            max_spliced_sst_waste_ratio: core.max_spliced_sst_waste_ratio,
             max_fetch_tasks: core.max_fetch_tasks as u64,
             bytes_to_fetch: core.bytes_to_fetch as u64,
             max_subcompactions: core.max_subcompactions as u64,
@@ -752,6 +756,7 @@ impl TryFrom<CompactionWorkerOptions> for slatedb::config::CompactionWorkerOptio
             heartbeat_interval: Duration::from_millis(value.heartbeat_interval_ms),
             max_sst_size: usize_field(value.max_sst_size, "max_sst_size")?,
             min_spliced_sst_size: usize_field(value.min_spliced_sst_size, "min_spliced_sst_size")?,
+            max_spliced_sst_waste_ratio: value.max_spliced_sst_waste_ratio,
             max_fetch_tasks: usize_field(value.max_fetch_tasks, "max_fetch_tasks")?,
             bytes_to_fetch: usize_field(value.bytes_to_fetch, "bytes_to_fetch")?,
             max_subcompactions: usize_field(value.max_subcompactions, "max_subcompactions")?,

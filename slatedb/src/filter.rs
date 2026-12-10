@@ -133,6 +133,10 @@ impl BloomFilter {
 }
 
 impl FilterBuilder for BloomFilterBuilder {
+    fn inspects_values(&self) -> bool {
+        false
+    }
+
     fn add_entry(&mut self, entry: &RowEntry) {
         self.add_key(&entry.key);
     }

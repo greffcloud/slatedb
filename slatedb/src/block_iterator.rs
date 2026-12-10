@@ -62,18 +62,28 @@ impl<B: BlockLike> DataBlockIterator<B> {
         sst_version: u16,
         order: IterationOrder,
     ) -> Result<Self, SlateDBError> {
-        use crate::format::sst::{SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2};
+        use crate::format::sst::{
+            SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2, SST_FORMAT_VERSION_V3,
+        };
         match sst_version {
             SST_FORMAT_VERSION => Ok(Self::V1(BlockIterator::new(block, order))),
-            SST_FORMAT_VERSION_V2 => Ok(Self::V2(crate::block_iterator_v2::BlockIteratorV2::new(
-                block, order,
-            ))),
+            SST_FORMAT_VERSION_V2 | SST_FORMAT_VERSION_V3 => Ok(Self::V2(
+                crate::block_iterator_v2::BlockIteratorV2::new(block, order),
+            )),
             _ => Err(SlateDBError::InvalidVersion {
                 format_name: "SST",
-                supported_versions: vec![SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2],
+                supported_versions: vec![
+                    SST_FORMAT_VERSION,
+                    SST_FORMAT_VERSION_V2,
+                    SST_FORMAT_VERSION_V3,
+                ],
                 actual_version: sst_version,
             }),
         }
+    }
+
+    pub(crate) fn last_blob_ref(&self) -> bool {
+        matches!(self, Self::V2(iter) if iter.last_blob_ref())
     }
 
     pub(crate) async fn next(&mut self) -> Result<Option<RowEntry>, SlateDBError> {

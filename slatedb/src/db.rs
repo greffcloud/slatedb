@@ -8735,6 +8735,9 @@ mod tests {
         default_ttl_millis: Option<u64>,
     ) -> Settings {
         Settings {
+            l0_max_sst_size: None,
+            blob_min_value_size: None,
+            blob_target_pack_size: 32 * 1024 * 1024,
             flush_interval: Some(Duration::from_millis(100)),
             #[cfg(feature = "wal_disable")]
             wal_enabled: true,

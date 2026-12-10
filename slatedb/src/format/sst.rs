@@ -29,10 +29,14 @@ const NUM_FOOTER_BYTES_LONG: u64 = NUM_FOOTER_BYTES as u64;
 const SEQNUM_SIZE: usize = size_of::<u64>();
 pub(crate) const SST_FORMAT_VERSION: u16 = 1;
 pub(crate) const SST_FORMAT_VERSION_V2: u16 = 2;
+pub const SST_FORMAT_VERSION_V3: u16 = 3;
 pub(crate) const SST_FORMAT_VERSION_LATEST: u16 = SST_FORMAT_VERSION_V2;
 
 fn is_supported_version(version: u16) -> bool {
-    matches!(version, SST_FORMAT_VERSION | SST_FORMAT_VERSION_V2)
+    matches!(
+        version,
+        SST_FORMAT_VERSION | SST_FORMAT_VERSION_V2 | SST_FORMAT_VERSION_V3
+    )
 }
 
 #[allow(private_interfaces)]
@@ -122,13 +126,24 @@ impl BlockBuilderWithStats {
         self.builder.would_fit(entry)
     }
 
-    pub(crate) fn add(&mut self, entry: crate::types::RowEntry) -> Result<bool, SlateDBError> {
+    pub(crate) fn add_row(
+        &mut self,
+        entry: crate::types::RowEntry,
+        blob_ref: bool,
+    ) -> Result<bool, SlateDBError> {
         match &entry.value {
             crate::types::ValueDeletable::Value(_) => self.stats.num_puts += 1,
             crate::types::ValueDeletable::Merge(_) => self.stats.num_merges += 1,
             crate::types::ValueDeletable::Tombstone => self.stats.num_deletes += 1,
         }
-        self.builder.add(entry)
+        if blob_ref {
+            match &mut self.builder {
+                BlockBuilder::V2(builder) => builder.add_row(entry, true),
+                BlockBuilder::V1(_) => Err(SlateDBError::InvalidDBState),
+            }
+        } else {
+            self.builder.add(entry)
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -426,6 +441,7 @@ pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
     filters: Arc<[NamedFilter]>,
     /// stats block
     stats: Option<SstStats>,
+    pub(crate) blob_pack_ids: Vec<ulid::Ulid>,
     /// SST format version
     sst_format_version: u16,
     /// type of SST (Compacted or Wal)
@@ -444,6 +460,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
         sst_type: SstType,
     ) -> Self {
         Self {
+            blob_pack_ids: Vec::new(),
             blocks_size: blocks_len,
             first_entry: sst_first_entry,
             last_entry: sst_last_entry,
@@ -555,6 +572,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
         let meta_offset = self.blocks_size + buf.len() as u64;
         let filter_format = FilterFormat::Composite;
         let info = SsTableInfo {
+            blob_pack_ids: self.blob_pack_ids,
             first_entry: self.first_entry,
             last_entry: self.last_entry,
             index_offset,
@@ -771,7 +789,11 @@ impl SsTableFormat {
         if !is_supported_version(version) {
             return Err(SlateDBError::InvalidVersion {
                 format_name: "SST",
-                supported_versions: vec![SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2],
+                supported_versions: vec![
+                    SST_FORMAT_VERSION,
+                    SST_FORMAT_VERSION_V2,
+                    SST_FORMAT_VERSION_V3,
+                ],
                 actual_version: version,
             });
         }

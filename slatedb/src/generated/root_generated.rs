@@ -1314,6 +1314,7 @@ impl<'a> SsTableInfo<'a> {
   pub const VT_STATS_OFFSET: flatbuffers::VOffsetT = 20;
   pub const VT_STATS_LEN: flatbuffers::VOffsetT = 22;
   pub const VT_FILTER_FORMAT: flatbuffers::VOffsetT = 24;
+  pub const VT_BLOB_PACK_IDS: flatbuffers::VOffsetT = 26;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1331,6 +1332,7 @@ impl<'a> SsTableInfo<'a> {
     builder.add_filter_offset(args.filter_offset);
     builder.add_index_len(args.index_len);
     builder.add_index_offset(args.index_offset);
+    if let Some(x) = args.blob_pack_ids { builder.add_blob_pack_ids(x); }
     if let Some(x) = args.last_entry { builder.add_last_entry(x); }
     if let Some(x) = args.first_entry { builder.add_first_entry(x); }
     builder.add_filter_format(args.filter_format);
@@ -1417,6 +1419,13 @@ impl<'a> SsTableInfo<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<FilterFormat>(SsTableInfo::VT_FILTER_FORMAT, Some(FilterFormat::Legacy)).unwrap()}
   }
+  #[inline]
+  pub fn blob_pack_ids(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<Ulid<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<Ulid>>>>(SsTableInfo::VT_BLOB_PACK_IDS, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for SsTableInfo<'_> {
@@ -1437,6 +1446,7 @@ impl flatbuffers::Verifiable for SsTableInfo<'_> {
      .visit_field::<u64>("stats_offset", Self::VT_STATS_OFFSET, false)?
      .visit_field::<u64>("stats_len", Self::VT_STATS_LEN, false)?
      .visit_field::<FilterFormat>("filter_format", Self::VT_FILTER_FORMAT, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<Ulid>>>>("blob_pack_ids", Self::VT_BLOB_PACK_IDS, false)?
      .finish();
     Ok(())
   }
@@ -1453,6 +1463,7 @@ pub struct SsTableInfoArgs<'a> {
     pub stats_offset: u64,
     pub stats_len: u64,
     pub filter_format: FilterFormat,
+    pub blob_pack_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<Ulid<'a>>>>>,
 }
 impl<'a> Default for SsTableInfoArgs<'a> {
   #[inline]
@@ -1469,6 +1480,7 @@ impl<'a> Default for SsTableInfoArgs<'a> {
       stats_offset: 0,
       stats_len: 0,
       filter_format: FilterFormat::Legacy,
+      blob_pack_ids: None,
     }
   }
 }
@@ -1523,6 +1535,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> SsTableInfoBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<FilterFormat>(SsTableInfo::VT_FILTER_FORMAT, filter_format, FilterFormat::Legacy);
   }
   #[inline]
+  pub fn add_blob_pack_ids(&mut self, blob_pack_ids: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<Ulid<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(SsTableInfo::VT_BLOB_PACK_IDS, blob_pack_ids);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> SsTableInfoBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     SsTableInfoBuilder {
@@ -1551,6 +1567,7 @@ impl core::fmt::Debug for SsTableInfo<'_> {
       ds.field("stats_offset", &self.stats_offset());
       ds.field("stats_len", &self.stats_len());
       ds.field("filter_format", &self.filter_format());
+      ds.field("blob_pack_ids", &self.blob_pack_ids());
       ds.finish()
   }
 }

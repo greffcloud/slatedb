@@ -165,6 +165,14 @@ impl BlockBuilderV2 {
 
     /// Add an entry to the block. Returns Ok(true) if the entry was added.
     pub(crate) fn add(&mut self, entry: RowEntry) -> Result<bool, SlateDBError> {
+        self.add_row(entry, false)
+    }
+
+    pub(crate) fn add_row(
+        &mut self,
+        entry: RowEntry,
+        blob_ref: bool,
+    ) -> Result<bool, SlateDBError> {
         if entry.key.is_empty() {
             return Err(SlateDBError::EmptyKey);
         }
@@ -205,7 +213,7 @@ impl BlockBuilderV2 {
 
         let key_suffix = Bytes::copy_from_slice(&entry.key[shared_bytes as usize..]);
 
-        let sst_row = SstRowEntryV2::new(
+        let mut sst_row = SstRowEntryV2::new(
             shared_bytes,
             key_suffix,
             entry.seq,
@@ -214,6 +222,7 @@ impl BlockBuilderV2 {
             entry.expire_ts,
         );
 
+        sst_row.blob_ref = blob_ref;
         let codec = SstRowCodecV2::new();
         codec.encode(&mut self.data, &sst_row);
 

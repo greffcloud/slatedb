@@ -705,6 +705,11 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
         id: MonotonicId,
     ) -> Result<Option<T>, TransactionalObjectError>;
 
+    /// Check if an object version exists.
+    async fn version_exists(&self, id: MonotonicId) -> Result<bool, TransactionalObjectError> {
+        Ok(self.try_read_unchecked(id).await?.is_some())
+    }
+
     /// Reports whether GC advances the durable boundary before deleting old versions.
     ///
     /// Defaults to `true`. When `true`, [`Self::try_read_latest_after_checked`] probes

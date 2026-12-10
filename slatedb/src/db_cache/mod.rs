@@ -409,6 +409,7 @@ pub(crate) struct EncodedCachedFilter {
 #[non_exhaustive]
 #[derive(Clone)]
 enum CachedItem {
+    BlobRecord(Bytes),
     Block(Arc<Block>),
     SsTableIndex(Arc<SsTableIndexOwned>),
     Filters(Arc<[NamedFilter]>),
@@ -427,6 +428,20 @@ pub struct CachedEntry {
 }
 
 impl CachedEntry {
+    pub(crate) fn with_blob_record(bytes: Bytes) -> Self {
+        Self {
+            item: CachedItem::BlobRecord(bytes),
+        }
+    }
+
+    pub(crate) fn blob_record(&self) -> Option<Bytes> {
+        if let CachedItem::BlobRecord(bytes) = &self.item {
+            Some(bytes.clone())
+        } else {
+            None
+        }
+    }
+
     /// Create a new `CachedEntry` with a clamped copy of the given block.
     pub(crate) fn with_block(block: &Block) -> Self {
         Self {
@@ -505,6 +520,7 @@ impl CachedEntry {
     /// to use it to implement custom weighers.
     pub fn size(&self) -> usize {
         match &self.item {
+            CachedItem::BlobRecord(bytes) => bytes.len(),
             CachedItem::Block(block) => block.size(),
             CachedItem::SsTableIndex(sst_index) => sst_index.size(),
             CachedItem::Filters(filters) => filters.iter().map(|nf| nf.filter.size()).sum(),
@@ -594,7 +610,7 @@ impl DbCache for SplitCache {
 
     async fn insert(&self, key: CachedKey, value: CachedEntry) {
         match &value.item {
-            CachedItem::Block(_) => {
+            CachedItem::BlobRecord(_) | CachedItem::Block(_) => {
                 if let Some(ref cache) = self.block_cache {
                     cache.insert(key, value).await;
                 } else {

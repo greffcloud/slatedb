@@ -96,6 +96,192 @@ impl<'a> GapProbe<'a> {
         Ok(occupied)
     }
 
+    async fn first_block_key(
+        &mut self,
+        view: &SsTableView,
+        block: usize,
+    ) -> Result<Bytes, SlateDBError> {
+        self.block_keys(view, block)
+            .await?
+            .first()
+            .cloned()
+            .ok_or(SlateDBError::InvalidDBState)
+    }
+
+    async fn last_block_key(
+        &mut self,
+        view: &SsTableView,
+        block: usize,
+    ) -> Result<Bytes, SlateDBError> {
+        self.block_keys(view, block)
+            .await?
+            .last()
+            .cloned()
+            .ok_or(SlateDBError::InvalidDBState)
+    }
+
+    /// Split partially covered inputs at full data blocks. Count bytes per physical SST.
+    pub(super) async fn clipped_inputs(
+        &mut self,
+        views: &[&SsTableView],
+        targets: &BTreeSet<SsTableId>,
+        floor: u64,
+        waste: f64,
+        rand: &slatedb_common::DbRand,
+        allows: impl Fn(&SsTableView) -> bool,
+    ) -> Result<(Vec<SsTableView>, BTreeSet<ulid::Ulid>), SlateDBError> {
+        let mut candidates = Vec::new();
+        let mut totals = HashMap::<SsTableId, u64>::new();
+        for &view in views {
+            if !targets.contains(&view.sst.id) {
+                candidates.push(Vec::new());
+                continue;
+            }
+            let outer = view.compacted_effective_range();
+            let others: Vec<_> = views
+                .iter()
+                .filter(|other| other.id != view.id)
+                .map(|other| other.compacted_effective_range())
+                .filter(|range| outer.intersects(range))
+                .collect();
+            let mut slices = Vec::new();
+            if view.sst.info.filter_offset >= floor
+                && view.sst.info.last_entry.is_some()
+                && (!others.is_empty() || view.visible_range().is_some())
+                && !others
+                    .iter()
+                    .any(|range| range.intersect(outer).as_ref() == Some(outer))
+            {
+                let index = self.index(view).await?;
+                let meta = index.borrow().block_meta();
+                let physical_end = view.sst.info.filter_offset;
+                let offset = |i| {
+                    if i == meta.len() {
+                        physical_end
+                    } else {
+                        meta.get(i).offset()
+                    }
+                };
+                let separator = |i| Bytes::copy_from_slice(meta.get(i).first_key().bytes());
+                // A separator can precede the first key. Its predecessor can contain the same key.
+                // Inclusive bounds make this first pass conservative at both ends.
+                let mut clean = Vec::with_capacity(meta.len());
+                for b in 0..meta.len() {
+                    let start = separator(b);
+                    let end = if b + 1 < meta.len() {
+                        separator(b + 1)
+                    } else {
+                        view.sst
+                            .info
+                            .last_entry
+                            .clone()
+                            .ok_or(SlateDBError::InvalidDBState)?
+                    };
+                    let span = BytesRange::new(Bound::Included(start), Bound::Included(end));
+                    clean.push(
+                        outer.intersects(&span) && others.iter().all(|r| !r.intersects(&span)),
+                    );
+                }
+                let mut b = 0;
+                while b < clean.len() {
+                    if !clean[b] {
+                        b += 1;
+                        continue;
+                    }
+                    let mut start = b;
+                    while b < clean.len() && clean[b] {
+                        b += 1;
+                    }
+                    // Keep complete blocks. Check actual keys on both sides of each cut.
+                    let mut end = b;
+                    while start < end {
+                        let key = self.first_block_key(view, start).await?;
+                        if outer.contains(&key)
+                            && (start == 0 || self.last_block_key(view, start - 1).await? < key)
+                        {
+                            break;
+                        }
+                        start += 1;
+                    }
+                    while end > start {
+                        let last = self.last_block_key(view, end - 1).await?;
+                        if outer.contains(&last)
+                            && (end == meta.len() || self.first_block_key(view, end).await? > last)
+                        {
+                            break;
+                        }
+                        end -= 1;
+                    }
+                    let bytes = offset(end) - offset(start);
+                    if bytes < floor {
+                        continue;
+                    }
+                    let lo = self.first_block_key(view, start).await?;
+                    let hi = if end == meta.len() {
+                        outer.end_bound().cloned()
+                    } else {
+                        let next = self.first_block_key(view, end).await?;
+                        Bound::Excluded(next)
+                    };
+                    let Some(range) = outer.intersect(&BytesRange::new(Bound::Included(lo), hi))
+                    else {
+                        continue;
+                    };
+                    if others.iter().any(|r| r.intersects(&range)) {
+                        continue;
+                    }
+                    if let Some(slice) = view.try_with_visible_range(range, rand).filter(&allows) {
+                        slices.push(slice);
+                        *totals.entry(view.sst.id).or_default() += bytes;
+                    }
+                }
+            }
+            candidates.push(slices);
+        }
+
+        let mut result = Vec::new();
+        let mut blocked = BTreeSet::new();
+        for (&view, slices) in views.iter().zip(candidates) {
+            let retained = totals.get(&view.sst.id).copied().unwrap_or(0);
+            if slices.is_empty()
+                || (retained as f64) < (1.0 - waste) * view.sst.info.filter_offset.max(1) as f64
+            {
+                if targets.contains(&view.sst.id) && view.visible_range().is_some() {
+                    blocked.insert(view.id);
+                }
+                result.push(view.clone());
+                continue;
+            }
+            let outer = view.compacted_effective_range();
+            let mut cursor = outer.start_bound().cloned();
+            for slice in slices {
+                let start = slice.compacted_effective_start_key();
+                if let Some(range) =
+                    BytesRange::try_new(cursor.clone(), Bound::Excluded(start.clone()))
+                {
+                    if let Some(dirty) = view.try_with_visible_range(range, rand) {
+                        blocked.insert(dirty.id);
+                        result.push(dirty);
+                    }
+                }
+                cursor = match slice.compacted_effective_range().end_bound() {
+                    Bound::Excluded(k) => Bound::Included(k.clone()),
+                    _ => Bound::Unbounded,
+                };
+                result.push(slice);
+            }
+            if cursor != Bound::Unbounded {
+                if let Some(range) = BytesRange::try_new(cursor, outer.end_bound().cloned()) {
+                    if let Some(dirty) = view.try_with_visible_range(range, rand) {
+                        blocked.insert(dirty.id);
+                        result.push(dirty);
+                    }
+                }
+            }
+        }
+        Ok((result, blocked))
+    }
+
     async fn prove_gap(
         &mut self,
         candidate: &SsTableView,

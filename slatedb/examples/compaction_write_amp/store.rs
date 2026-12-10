@@ -44,6 +44,7 @@ fn category(path: &Path, extensions: Option<&Extensions>) -> &'static str {
             "compactions.boundary" => Some("compactions_boundary"),
             "manifest" => Some("manifest"),
             "compactions" => Some("compactions"),
+            "blobs" => Some("blob"),
             "wal" => Some("wal"),
             "compacted" => Some("untagged_sst"),
             _ => None,

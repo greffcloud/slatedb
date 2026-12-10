@@ -58,26 +58,6 @@ impl CompactedGcTask {
         chrono::Duration::from_std(self.compacted_options.min_age).expect("invalid duration")
     }
 
-    /// Lists all SSTs referenced by the latest manifest and its checkpoints.
-    ///
-    /// ## Arguments
-    /// - `manifest_id`: The id of the latest manifest.
-    /// - `manifest`: The latest manifest contents.
-    ///
-    /// ## Returns
-    /// - A set of SST ids referenced by L0 and compacted runs across all referenced manifests.
-    async fn list_active_l0_and_compacted_ssts(
-        &self,
-        manifest_id: u64,
-        manifest: &Manifest,
-    ) -> Result<HashSet<SsTableId>, SlateDBError> {
-        let active_manifests = self
-            .manifest_store
-            .read_referenced_manifests(manifest_id, manifest)
-            .await?;
-        Ok(collect_active_ssts(active_manifests.values()))
-    }
-
     /// Returns the minimum starting timestamp of:
     ///
     /// 1. All on-going compactions, and
@@ -211,6 +191,7 @@ impl GcTask for CompactedGcTask {
         // Take the inventory before reading either watermark. A later coordinator can start
         // work in a new epoch while this collector still holds the previous manifest.
         let inventory = self.table_store.list_compacted_ssts(..).await?;
+        let packs = self.table_store.list_blob_packs().await?;
         let state_reader = CompactorStateReader::new(&self.manifest_store, &self.compactions_store);
         let view = state_reader.read_view().await?;
         let compactions = view.compactions;
@@ -245,9 +226,20 @@ impl GcTask for CompactedGcTask {
                 }
             }
         }
-        let active_ssts = self
-            .list_active_l0_and_compacted_ssts(manifest_id, &manifest)
+        let active_manifests = self
+            .manifest_store
+            .read_referenced_manifests(manifest_id, &manifest)
             .await?;
+        let active_ssts = collect_active_ssts(active_manifests.values());
+        let active_packs: HashSet<_> = active_manifests
+            .values()
+            .flat_map(|manifest| {
+                manifest
+                    .core
+                    .all_sst_views()
+                    .flat_map(|view| view.sst.info.blob_pack_ids.iter().copied())
+            })
+            .collect();
         // Don't delete any SSTs that are newer than the configured minimum age.
         let configured_min_age_dt = utc_now - self.compacted_sst_min_age();
         // Don't delete SSTs that are newer than this SST since they're probably an L0 that hasn't yet
@@ -265,6 +257,20 @@ impl GcTask for CompactedGcTask {
             compaction_low_watermark_dt,
             newest_l0_dt,
         );
+        let stale = packs
+            .into_iter()
+            .filter(|pack| {
+                !active_packs.contains(&pack.id)
+                    && DateTime::<Utc>::from(pack.id.datetime()) < cutoff_dt
+            })
+            .collect();
+        if !self.compacted_options.dry_run {
+            for pack in retain_allowed_by_gc_filter(&self.gc_filter, stale).await {
+                self.table_store
+                    .delete_blob(&pack.metadata.location)
+                    .await?;
+            }
+        }
         let ssts_to_delete = inventory
             .into_iter()
             .filter(|sst| {
@@ -369,11 +375,26 @@ mod tests {
             .write_sst(&id_within_min_age, &sst_within_min_age, Some(Bytes::new()))
             .await
             .unwrap();
-        let active_handle = table_store
+        let mut active_handle = table_store
             .write_sst(&id_active_recent, &sst_active_recent, Some(Bytes::new()))
             .await
             .unwrap();
 
+        use object_store::ObjectStoreExt;
+        let pinned_pack = ulid::Ulid::from_parts(1_000, 10);
+        let live_pack = ulid::Ulid::from_parts(1_000, 11);
+        let stale_pack = ulid::Ulid::from_parts(1_000, 12);
+        let young_pack = ulid::Ulid::from_parts(7_000, 12);
+        for id in [pinned_pack, live_pack, stale_pack, young_pack] {
+            main_store
+                .put(
+                    &Path::from(format!("root/blobs/{id}.blob")),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        active_handle.info.blob_pack_ids = vec![pinned_pack, live_pack];
         // Mark one SST as active in the manifest so that most_recent_sst_dt
         // is newer than the configured minimum-age cutoff.
         let mut dirty = stored_manifest.prepare_dirty().unwrap();
@@ -382,6 +403,16 @@ mod tests {
             .push_back(SsTableView::identity(active_handle));
         stored_manifest.update(dirty).await.unwrap();
 
+        let checkpoint = stored_manifest
+            .write_checkpoint(uuid::Uuid::from_u128(123), &Default::default())
+            .await
+            .unwrap();
+        let mut dirty = stored_manifest.prepare_dirty().unwrap();
+        Arc::make_mut(&mut dirty.value.core.tree).l0[0]
+            .sst
+            .info
+            .blob_pack_ids = vec![live_pack];
+        stored_manifest.update(dirty).await.unwrap();
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
 
         // GC task with min_age = 5 seconds. Using utc_now at 10 seconds after the epoch
@@ -414,6 +445,25 @@ mod tests {
             .collect();
 
         assert_eq!(remaining, vec![id_within_min_age, id_active_recent]);
+        let pack_ids = || async {
+            table_store
+                .list_blob_packs()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(
+            pack_ids().await,
+            HashSet::from([pinned_pack, live_pack, young_pack])
+        );
+        stored_manifest
+            .delete_checkpoint(checkpoint.id)
+            .await
+            .unwrap();
+        task.collect(utc_now).await.unwrap();
+        assert_eq!(pack_ids().await, HashSet::from([live_pack, young_pack]));
     }
 
     #[tokio::test]

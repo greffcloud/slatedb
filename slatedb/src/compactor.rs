@@ -361,12 +361,6 @@ impl Compactor {
             Arc<dyn CompactionFilterSupplier>,
         >,
     ) -> Self {
-        #[cfg(feature = "compaction_filters")]
-        let options = CompactorOptions {
-            enable_trivial_move: options.enable_trivial_move
-                && compaction_filter_supplier.is_none(),
-            ..options
-        };
         let stats = Arc::new(CompactionStats::new(recorder));
         let task_executor = Arc::new(MessageHandlerExecutor::new(
             closed_result,
@@ -421,7 +415,7 @@ impl Compactor {
         }
         let (_tx, rx) = async_channel::unbounded::<CompactorMessage>();
         let scheduler = Arc::from(self.scheduler_supplier.compaction_scheduler(&self.options));
-        let handler = CompactorEventHandler::new(
+        let mut handler = CompactorEventHandler::new(
             self.manifest_store.clone(),
             self.compactions_store.clone(),
             self.options.clone(),
@@ -434,6 +428,11 @@ impl Compactor {
         )
         .await?;
 
+        handler.has_merge_operator = self.merge_operator.is_some();
+        #[cfg(feature = "compaction_filters")]
+        {
+            handler.compaction_filter_supplier = self.compaction_filter_supplier.clone();
+        }
         // Spawn an in-process worker if configured. The worker runs under its
         // own cancellation token; Compactor::stop and run() are responsible for
         // shutting it down alongside the coordinator. Handlers only start in
@@ -586,6 +585,9 @@ pub(crate) struct QuietExecutor {
 /// runs inside the compactor task's message loop. It reacts to periodic tickers and
 /// executor callbacks, and coordinates scheduling and execution of compactions.
 pub(crate) struct CompactorEventHandler {
+    pub(crate) has_merge_operator: bool,
+    #[cfg(feature = "compaction_filters")]
+    pub(crate) compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
     pub(crate) quiet: Option<Arc<QuietExecutor>>,
     compactions_store: Arc<CompactionsStore>,
     local_jobs: HashMap<Ulid, LocalJob>,
@@ -725,6 +727,9 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
 
 /// Parameters needed to construct [`CompactorEventHandler`] inside its background task.
 pub(crate) struct DeferredCompactorInit {
+    pub(crate) has_merge_operator: bool,
+    #[cfg(feature = "compaction_filters")]
+    pub(crate) compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
     pub(crate) quiet: Option<Arc<QuietExecutor>>,
     pub(crate) manifest_store: Arc<ManifestStore>,
     pub(crate) compactions_store: Arc<CompactionsStore>,
@@ -783,6 +788,11 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
             cfg.expected_epoch,
         )
         .await?;
+        handler.has_merge_operator = cfg.has_merge_operator;
+        #[cfg(feature = "compaction_filters")]
+        {
+            handler.compaction_filter_supplier = cfg.compaction_filter_supplier.clone();
+        }
         handler.quiet = cfg.quiet.clone();
         if let Some(gate) = gate.clone() {
             handler = handler.with_handoff_gate(gate);
@@ -849,6 +859,9 @@ impl CompactorEventHandler {
         stats.compactor_epoch.set(compactor_epoch as i64);
         Ok(Self {
             quiet: None,
+            has_merge_operator: false,
+            #[cfg(feature = "compaction_filters")]
+            compaction_filter_supplier: None,
             compactions_store,
             local_jobs: HashMap::new(),
             paused_results: Vec::new(),
@@ -876,6 +889,36 @@ impl CompactorEventHandler {
 
     fn state(&self) -> &CompactorState {
         &self.state_writer.state
+    }
+
+    fn trivial_move_output(&self, job: &Compaction) -> Option<SortedRun> {
+        if !self.options.enable_trivial_move || self.has_merge_operator {
+            return None;
+        }
+        let run = job.trivial_move_output(self.state().db_state())?;
+        let floor = self
+            .options
+            .worker
+            .as_ref()
+            .map_or(0, |w| w.min_spliced_sst_size as u64);
+        for view in run.sst_views() {
+            if view.estimate_visible_size() < floor {
+                return None;
+            }
+            #[cfg(feature = "compaction_filters")]
+            if let Some(supplier) = &self.compaction_filter_supplier {
+                use std::ops::RangeBounds;
+                if !supplier.can_skip_range(
+                    view.compacted_effective_start_key(),
+                    view.compacted_effective_range()
+                        .end_bound()
+                        .map(Bytes::as_ref),
+                ) {
+                    return None;
+                }
+            }
+        }
+        Some(run)
     }
 
     fn state_mut(&mut self) -> &mut CompactorState {
@@ -1030,11 +1073,10 @@ impl CompactorEventHandler {
         let mut refresh = active;
         if check_admin {
             let current: u64 = self.state().compactions().id.into();
-            refresh |= !self
+            refresh |= self
                 .compactions_store
-                .list_compactions(current + 1..)
-                .await?
-                .is_empty();
+                .has_compactions_after(current)
+                .await?;
             self.last_admin_poll = Some(now);
         }
         if refresh {
@@ -1745,11 +1787,7 @@ impl CompactorEventHandler {
 
             // Coordinator-local compactions never enter Scheduled because no
             // worker runs them. Everything else becomes ready to claim.
-            let trivial_move_output = self
-                .options
-                .enable_trivial_move
-                .then(|| compaction.trivial_move_output(self.state().db_state()))
-                .flatten();
+            let trivial_move_output = self.trivial_move_output(compaction);
 
             if compaction.spec().is_drain() {
                 self.state_mut().finish_drain_compaction(compaction.id());

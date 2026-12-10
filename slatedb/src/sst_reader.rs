@@ -327,6 +327,13 @@ impl SstFile {
             DataBlockIterator::new(block, self.handle.format_version, IterationOrder::Ascending)?;
         let mut rows = Vec::new();
         while let Some(row) = iter.next().await? {
+            let row = if iter.last_blob_ref() {
+                self.table_store
+                    .read_blob_row(row, &self.handle, true)
+                    .await?
+            } else {
+                row
+            };
             rows.push(row);
         }
         Ok(rows)

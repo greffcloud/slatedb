@@ -382,3 +382,129 @@ async fn bridging_flushes_retain_cold_files_and_match_the_scan_model(#[case] mut
     }
     db.close().await.unwrap();
 }
+
+#[path = "../examples/compaction_write_amp/store.rs"]
+mod counted_store;
+
+#[tokio::test]
+async fn sharded_blob_compaction_moves_cold_views_and_copies_hot_references() {
+    let store = Arc::new(counted_store::Store::default());
+    let scheduler = MergeAll::default();
+    let compactor = CompactorBuilder::new(ROOT, store.clone())
+        .with_scheduler_supplier(Arc::new(scheduler.clone()))
+        .with_options(CompactorOptions {
+            quiet_embedded: true,
+            enable_trivial_move: true,
+            worker: Some(CompactionWorkerOptions {
+                min_spliced_sst_size: 128,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    #[cfg(feature = "compaction_filters")]
+    let compactor = {
+        use slatedb::{
+            CompactionFilter, CompactionFilterDecision, CompactionFilterError,
+            CompactionFilterSupplier, CompactionJobContext, RowEntry,
+        };
+        struct Keep;
+        #[async_trait::async_trait]
+        impl CompactionFilterSupplier for Keep {
+            fn inspects_values(&self) -> bool {
+                false
+            }
+            fn can_skip_range(&self, _: &[u8], _: std::ops::Bound<&[u8]>) -> bool {
+                true
+            }
+            async fn create_compaction_filter(
+                &self,
+                _: &CompactionJobContext,
+            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
+                Ok(Box::new(Keep))
+            }
+        }
+        #[async_trait::async_trait]
+        impl CompactionFilter for Keep {
+            async fn filter(
+                &mut self,
+                _: &RowEntry,
+            ) -> Result<CompactionFilterDecision, CompactionFilterError> {
+                Ok(CompactionFilterDecision::Keep)
+            }
+            async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+                Ok(())
+            }
+        }
+        compactor.with_compaction_filter_supplier(Arc::new(Keep))
+    };
+    let db = Db::builder(ROOT, store.clone())
+        .with_settings(Settings {
+            l0_max_sst_size: Some(32 * 1024),
+            blob_min_value_size: Some(1024),
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .with_sst_block_size(SstBlockSize::Block1Kib)
+        .with_compactor_builder(compactor)
+        .build()
+        .await
+        .unwrap();
+    let mut batch = WriteBatch::new();
+    let base = Bytes::from(vec![7; 1024]);
+    for i in 0..1000u32 {
+        batch.put(i.to_be_bytes(), base.clone());
+    }
+    db.write(batch).await.unwrap();
+    flush(&db).await;
+    let m = db.manifest();
+    let shards: Vec<_> = m.l0().iter().map(|v| v.id).collect();
+    assert!(shards.len() > 1);
+    assert!(shards
+        .windows(2)
+        .all(|p| p[0] > p[1] && p[0].timestamp_ms() == p[1].timestamp_ms()));
+    compact(&db, &scheduler).await;
+    assert_eq!(
+        db.manifest().last_compacted_l0_sst_view_id(),
+        Some(shards[0])
+    );
+    let m = db.manifest();
+    let run = &m.compacted()[0];
+    assert_eq!(
+        run.sst_views()
+            .iter()
+            .map(|v| v.sst.id.value())
+            .collect::<Vec<_>>(),
+        shards.iter().copied().rev().collect::<Vec<_>>()
+    );
+    let index = 155u32;
+    let replacement = Bytes::from(vec![3; 1024]);
+    db.put(index.to_be_bytes(), &replacement).await.unwrap();
+    flush(&db).await;
+    let before = store.snapshot();
+    compact(&db, &scheduler).await;
+    let after = store.snapshot();
+    for metric in [
+        "blob_gets",
+        "blob_puts",
+        "compactions_lists",
+        "compactions_gets",
+    ] {
+        assert_eq!(before.get(metric), after.get(metric), "{metric}");
+    }
+    assert!(
+        db.manifest().compacted()[0]
+            .sst_views()
+            .iter()
+            .filter(|v| v.visible_range().is_some())
+            .count()
+            >= 2
+    );
+    let mut scan = db.scan(..).await.unwrap();
+    for i in 0..1000u32 {
+        let row = scan.next().await.unwrap().unwrap();
+        assert_eq!(row.key.as_ref(), i.to_be_bytes());
+        assert_eq!(&row.value, if i == index { &replacement } else { &base });
+    }
+    assert!(scan.next().await.unwrap().is_none());
+    db.close().await.unwrap();
+}

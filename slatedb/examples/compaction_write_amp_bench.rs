@@ -28,12 +28,13 @@ const TENANTS: usize = 40;
 const ROWS: usize = 2048;
 const BASE: usize = TENANTS * ROWS;
 const MIB: usize = 1 << 20;
-const WORKLOADS: [&str; 5] = [
+const WORKLOADS: [&str; 6] = [
     "skewed_hot_prefix",
     "monotonic_append_with_tail_updates",
     "sparse_interior_overlap",
     "embedded_control_plane_churn",
     "uniform_random_full_overlap",
+    "large_payload_full_overlap",
 ];
 
 #[derive(Clone, Default)]
@@ -115,6 +116,12 @@ async fn compact(db: &Db, store: &Store, scheduler: &Scheduler, runs: bool, metr
     *metrics.entry("compaction_cpu_ticks".into()).or_default() += cpu_ticks() - cpu;
     let after = store.snapshot();
     for name in [
+        "compactions_lists",
+        "manifest_lists",
+        "blob_gets",
+        "blob_get_bytes",
+        "blob_puts",
+        "blob_put_bytes",
         "manifest_gets",
         "manifest_puts",
         "compactions_gets",
@@ -130,9 +137,15 @@ fn key(i: usize) -> Bytes {
     Bytes::from(format!("t{:04}/{:08}", i / ROWS, i % ROWS))
 }
 
-async fn flush(db: &Db, rows: &[usize], wave: u8, model: &mut BTreeMap<usize, u8>) -> u64 {
+async fn flush(
+    db: &Db,
+    rows: &[usize],
+    wave: u8,
+    value_size: usize,
+    model: &mut BTreeMap<usize, u8>,
+) -> u64 {
     let mut batch = WriteBatch::new();
-    let value = Bytes::from(vec![wave; 1024]);
+    let value = Bytes::from(vec![wave; value_size]);
     let mut bytes = 0;
     for &i in rows {
         let k = key(i);
@@ -168,6 +181,8 @@ fn delta(metrics: &mut Metrics, store: &Store, before: Metrics, prefix: &str) {
     }
     if prefix == "idle_minute" {
         for name in [
+            "compactions_lists",
+            "manifest_lists",
             "manifest_gets",
             "manifest_puts",
             "compactions_gets",
@@ -186,7 +201,10 @@ async fn run(
 ) -> BTreeMap<String, String> {
     let store = Arc::new(Store::default());
     let scheduler = Scheduler::default();
+    let large = workload == WORKLOADS[5];
+    let value_size = if large { 32 * 1024 } else { 1024 };
     let options = CompactorOptions {
+        quiet_embedded: true,
         poll_interval: Duration::from_millis(50),
         commit_compacted_interval: Duration::from_millis(50),
         checkpoint_lifetime: Duration::from_millis(250),
@@ -194,18 +212,18 @@ async fn run(
             compactions_poll_interval: Duration::from_millis(50),
             heartbeat_interval: Duration::from_millis(200),
             max_sst_size,
+            min_spliced_sst_size: floor,
+            max_spliced_sst_waste_ratio: 0.25,
             max_subcompactions: 1,
             ..Default::default()
         }),
         ..Default::default()
     };
-    // Older releases ignore these optional settings.
-    let mut options = serde_json::to_value(options).unwrap();
-    options["quiet_embedded"] = true.into();
-    options["worker"]["min_spliced_sst_size"] = floor.into();
     let settings = Settings {
         wal_enabled: false,
-        l0_sst_size_bytes: 4 * MIB,
+        l0_sst_size_bytes: 32 * MIB,
+        l0_max_sst_size: Some(8 * MIB),
+        blob_min_value_size: large.then_some(16 * 1024),
         l0_max_ssts: 100,
         l0_max_ssts_per_key: 100,
         flush_interval: None,
@@ -222,7 +240,7 @@ async fn run(
         )
         .with_compactor_builder(
             CompactorBuilder::new("db", store.clone())
-                .with_options(serde_json::from_value(options).unwrap())
+                .with_options(options)
                 .with_scheduler_supplier(Arc::new(scheduler.clone())),
         )
         .build()
@@ -230,21 +248,18 @@ async fn run(
         .unwrap();
     let mut metrics = Metrics::new();
     let mut model = BTreeMap::new();
-    let tenants = if workload == WORKLOADS[3] { 2 } else { TENANTS };
+    let tenants = if large || workload == WORKLOADS[3] {
+        2
+    } else {
+        TENANTS
+    };
     let mut logical = 0;
-    for t in 0..tenants {
-        logical += flush(
-            &db,
-            &(0..ROWS)
-                .map(|r| r * tenants + t)
-                .filter(|i| {
-                    workload != WORKLOADS[0] || ![0, 19].contains(&(i / ROWS)) || i % 64 != 63
-                })
-                .collect::<Vec<_>>(),
-            0,
-            &mut model,
-        )
-        .await;
+    let initial: Vec<_> = (0..tenants)
+        .flat_map(|t| (0..ROWS).map(move |r| r * tenants + t))
+        .filter(|i| workload != WORKLOADS[0] || ![0, 19].contains(&(i / ROWS)) || i % 64 != 63)
+        .collect();
+    for rows in initial.chunks(32 * MIB / value_size) {
+        logical += flush(&db, rows, 0, value_size, &mut model).await;
     }
     compact(&db, &store, &scheduler, false, &mut metrics).await;
     assert!(
@@ -254,7 +269,13 @@ async fn run(
     let mut high = BASE;
     for wave in 1..=3 {
         for chunk in 0..8 {
-            let count = if workload == WORKLOADS[3] { 8 } else { 512 };
+            let count = if workload == WORKLOADS[3] {
+                8
+            } else if large {
+                16
+            } else {
+                512
+            };
             let mut rows = Vec::new();
             for row in 0..count {
                 seed ^= seed << 13;
@@ -272,12 +293,14 @@ async fn run(
                     }
                     "sparse_interior_overlap" => chunk * 10 * 1024 + n % 768,
                     "embedded_control_plane_churn" => n % (2 * ROWS),
-                    "uniform_random_full_overlap" => n % BASE,
+                    "uniform_random_full_overlap" | "large_payload_full_overlap" => {
+                        n % (tenants * ROWS)
+                    }
                     _ => unreachable!(),
                 };
                 rows.push(i);
             }
-            logical += flush(&db, &rows, wave, &mut model).await;
+            logical += flush(&db, &rows, wave, value_size, &mut model).await;
         }
         if wave == 2 {
             compact(&db, &store, &scheduler, false, &mut metrics).await;
@@ -304,6 +327,11 @@ async fn run(
             .max_by_key(|m| &m.location)
             .unwrap()
             .size,
+    );
+    let packs = files(&store, "blobs").await;
+    metrics.insert(
+        "physical_blob_bytes_before_gc".into(),
+        packs.iter().map(|m| m.size).sum(),
     );
     let physical = files(&store, "compacted").await;
     metrics.insert(
@@ -338,6 +366,10 @@ async fn run(
             .map(|m| m.size)
             .sum(),
     );
+    metrics.insert(
+        "physical_blob_bytes_after_gc".into(),
+        files(&store, "blobs").await.iter().map(|m| m.size).sum(),
+    );
     let opts = ReadOptions::default().with_cache_blocks(false);
     for v in &views {
         db.get_with_options(v.sst.info.first_entry.as_ref().unwrap(), &opts)
@@ -352,7 +384,7 @@ async fn run(
             i -= 1;
         }
         let hit = db.get_with_options(key(i), &opts).await.unwrap().unwrap();
-        assert_eq!(hit.as_ref(), &[model[&i]; 1024]);
+        assert_eq!(hit.as_ref(), &vec![model[&i]; value_size]);
         let mut miss = key(i).to_vec();
         miss.push(0);
         assert!(db.get_with_options(miss, &opts).await.unwrap().is_none());
@@ -374,7 +406,7 @@ async fn run(
             for (i, w) in model.range(lo..end) {
                 let pair = scan.next().await.unwrap().unwrap();
                 assert_eq!(pair.key, key(*i));
-                assert_eq!(pair.value.as_ref(), &[*w; 1024]);
+                assert_eq!(pair.value.as_ref(), &vec![*w; value_size]);
             }
             assert!(scan.next().await.unwrap().is_none());
         }
@@ -395,10 +427,15 @@ async fn run(
     ] {
         metrics.entry(name.into()).or_default();
     }
+    let blob_put = metrics.get("blob_put_bytes").copied().unwrap_or(0);
     let mut report: BTreeMap<_, _> = metrics
         .into_iter()
         .map(|(k, v)| (k, v.to_string()))
         .collect();
+    report.insert(
+        "total_write_amp".into(),
+        format!("{:.6}", (l0 + comp + blob_put) as f64 / logical as f64),
+    );
     report.insert(
         "total_sst_write_amp".into(),
         format!("{:.6}", (l0 + comp) as f64 / logical as f64),
@@ -452,12 +489,12 @@ async fn main() {
         );
         for name in [WORKLOADS[0], WORKLOADS[2]] {
             for divisor in [1, 2, 4, 8] {
-                let max = 4 * MIB / divisor;
+                let max = 32 * MIB / divisor;
                 for floor in [max / 2, max / 4] {
                     eprintln!("{name} max={max} floor={floor}");
                     let run = run(name, hz, max, floor).await;
                     let fields = metrics.map(|key| run[key].as_str()).join(",");
-                    println!("{name},{},{max},{floor},{fields}", 4 * MIB);
+                    println!("{name},{},{max},{floor},{fields}", 32 * MIB);
                 }
             }
         }
@@ -465,8 +502,11 @@ async fn main() {
     }
     println!("workload,metric,value");
     for name in WORKLOADS {
+        if std::env::args().nth(1).is_some_and(|arg| arg != name) {
+            continue;
+        }
         eprintln!("{name}");
-        for (metric, value) in run(name, hz, MIB, MIB / 2).await {
+        for (metric, value) in run(name, hz, 8 * MIB, 2 * MIB).await {
             println!("{name},{metric},{value}");
         }
     }

@@ -919,6 +919,27 @@ impl<'a> InternalSstIterator<'a> {
         Ok(())
     }
 
+    async fn next_block_row(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+        let Some(iter) = &mut self.state.current_iter else {
+            return Ok(None);
+        };
+        let Some(row) = iter.next().await? else {
+            return Ok(None);
+        };
+        if iter.last_blob_ref() && self.view.contains(&row.key) {
+            return self
+                .table_store
+                .read_blob_row(
+                    row,
+                    &self.view.table_as_ref().sst,
+                    self.options.cache_blocks,
+                )
+                .await
+                .map(Some);
+        }
+        Ok(Some(row))
+    }
+
     async fn fill_descending_buffer(&mut self) -> Result<(), SlateDBError> {
         let mut temp_buffer = Vec::new();
         let mut target_key: Option<Bytes> = None;
@@ -929,11 +950,7 @@ impl<'a> InternalSstIterator<'a> {
         }
 
         loop {
-            let next = if let Some(iter) = self.state.current_iter.as_mut() {
-                iter.next().await?
-            } else {
-                None
-            };
+            let next = self.next_block_row().await?;
 
             match next {
                 Some(kv) => {
@@ -1008,11 +1025,7 @@ impl RowEntryIterator for InternalSstIterator<'_> {
         }
 
         while !self.state.is_finished() {
-            let next = if let Some(iter) = self.state.current_iter.as_mut() {
-                iter.next().await?
-            } else {
-                None
-            };
+            let next = self.next_block_row().await?;
 
             match next {
                 Some(kv) => {

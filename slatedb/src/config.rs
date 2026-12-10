@@ -975,6 +975,19 @@ pub struct Settings {
     ///   secondary readers to see new data.
     pub l0_sst_size_bytes: usize,
 
+    /// Target size of each L0 shard. The writer keeps versions of each key together.
+    #[serde(default)]
+    pub l0_max_sst_size: Option<usize>,
+
+    /// Store values at or above this size in blob packs. None keeps new flushes inline.
+    /// Enable this option after all readers support v3 SSTs.
+    #[serde(default)]
+    pub blob_min_value_size: Option<usize>,
+
+    /// Target number of bytes in each blob pack.
+    #[serde(default = "default_blob_target_pack_size")]
+    pub blob_target_pack_size: usize,
+
     /// The maximum number of WAL flushes that can occur before the active memtable is
     /// frozen and flushed to L0, regardless of memtable size.
     ///
@@ -1301,6 +1314,10 @@ impl Provider for Settings {
     }
 }
 
+fn default_blob_target_pack_size() -> usize {
+    32 * 1024 * 1024
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1315,6 +1332,9 @@ impl Default for Settings {
             max_wal_flushes_before_l0_flush: 4096,
             l0_max_ssts: 8,
             l0_max_ssts_per_key: 8,
+            l0_max_sst_size: None,
+            blob_min_value_size: None,
+            blob_target_pack_size: default_blob_target_pack_size(),
             l0_flush_parallelism: 4,
             compactor_options: Some(CompactorOptions::default()),
             compression_codec: None,
@@ -1605,10 +1625,14 @@ pub struct CompactionWorkerOptions {
     pub max_sst_size: usize,
 
     /// Minimum visible bytes for a disjoint SST to move during quiet embedded compaction.
-    /// Zero disables splicing. A positive minimum takes precedence over trivial moves.
+    /// Zero disables splice planning. Trivial moves must also meet a positive minimum.
     /// A merge operator requires a full merge. A filter supplier must approve each moved range.
     #[serde(default)]
     pub min_spliced_sst_size: usize,
+
+    /// Maximum fraction of physical data bytes that clipped views can leave unused.
+    #[serde(default = "default_max_spliced_sst_waste_ratio")]
+    pub max_spliced_sst_waste_ratio: f64,
 
     /// Maximum number of concurrent tasks for fetching SST blocks during
     /// compaction. Higher values can improve throughput but use more resources.
@@ -1674,6 +1698,10 @@ pub struct CompactionWorkerOptions {
 }
 
 /// Default options for the compaction worker.
+fn default_max_spliced_sst_waste_ratio() -> f64 {
+    0.25
+}
+
 impl Default for CompactionWorkerOptions {
     /// Returns a `CompactionWorkerOptions` with a 5 second poll interval
     fn default() -> Self {
@@ -1682,6 +1710,7 @@ impl Default for CompactionWorkerOptions {
             compactions_poll_interval: Duration::from_secs(5),
             heartbeat_interval: Duration::from_secs(10),
             min_spliced_sst_size: 0,
+            max_spliced_sst_waste_ratio: default_max_spliced_sst_waste_ratio(),
             max_sst_size: 256 * 1024 * 1024,
             max_fetch_tasks: 4,
             bytes_to_fetch: 2 * 1024 * 1024,

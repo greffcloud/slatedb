@@ -1050,10 +1050,6 @@ impl<P: Into<Path>> DbBuilder<P> {
 
         let mut compactor_tx = None;
         if let Some(mut compactor_builder) = compactor_builder {
-            #[cfg(feature = "compaction_filters")]
-            if compactor_builder.compaction_filter_supplier.is_some() {
-                compactor_builder.options.enable_trivial_move = false;
-            }
             compactor_builder.options.metric_level = compactor_builder
                 .options
                 .metric_level
@@ -1906,6 +1902,11 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
+        handler.has_merge_operator = self.merge_operator.is_some();
+        #[cfg(feature = "compaction_filters")]
+        {
+            handler.compaction_filter_supplier = self.compaction_filter_supplier.clone();
+        }
         handler.quiet = quiet.clone();
         if let Some(gate) = handoff_gate.as_ref() {
             handler = handler.with_handoff_gate(Arc::clone(gate));
@@ -1973,6 +1974,9 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             (None, None)
         };
         let handler = DeferredCompactorEventHandler::new(DeferredCompactorInit {
+            has_merge_operator: self.merge_operator.is_some(),
+            #[cfg(feature = "compaction_filters")]
+            compaction_filter_supplier: self.compaction_filter_supplier.clone(),
             quiet: quiet.clone(),
             manifest_store: manifest_store.clone(),
             compactions_store: compactions_store.clone(),

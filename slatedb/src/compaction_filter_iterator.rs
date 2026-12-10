@@ -6,6 +6,7 @@ use async_trait::async_trait;
 
 /// Iterator that applies a compaction filter to entries during compaction.
 pub(crate) struct CompactionFilterIterator<T: RowEntryIterator> {
+    pub(crate) blob_refs: Option<crate::blob_pack::BlobPassthrough>,
     inner: T,
     filter: Box<dyn CompactionFilter>,
 }
@@ -13,12 +14,21 @@ pub(crate) struct CompactionFilterIterator<T: RowEntryIterator> {
 impl<T: RowEntryIterator> CompactionFilterIterator<T> {
     /// Creates a new CompactionFilterIterator.
     pub(crate) fn new(inner: T, filter: Box<dyn CompactionFilter>) -> Self {
-        Self { inner, filter }
+        Self {
+            inner,
+            filter,
+            blob_refs: None,
+        }
     }
 
     async fn apply_filter(&mut self, entry: RowEntry) -> Result<Option<RowEntry>, SlateDBError> {
         let decision = self.filter.filter(&entry).await?;
 
+        if !matches!(decision, CompactionFilterDecision::Keep) {
+            if let Some(refs) = &self.blob_refs {
+                refs.lock().remove(&(entry.key.clone(), entry.seq));
+            }
+        }
         match decision {
             CompactionFilterDecision::Keep => Ok(Some(entry)),
             CompactionFilterDecision::Drop => Ok(None),

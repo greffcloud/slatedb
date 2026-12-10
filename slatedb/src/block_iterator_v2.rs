@@ -12,6 +12,7 @@ use crate::types::RowEntry;
 struct AscendingState<B: BlockLike> {
     block: B,
     offset_in_block: usize,
+    last_blob_ref: bool,
     /// Buffer for full keys, reused for each row.
     current_key: Vec<u8>,
     exhausted: bool,
@@ -45,6 +46,13 @@ impl<B: BlockLike> BlockIteratorV2<B> {
         Self::new(block, IterationOrder::Ascending)
     }
 
+    pub(crate) fn last_blob_ref(&self) -> bool {
+        match &self.inner {
+            BlockIteratorInner::Ascending(state) => state.last_blob_ref,
+            BlockIteratorInner::Descending(iter) => iter.last_blob_ref,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         match &self.inner {
             BlockIteratorInner::Ascending(state) => state.is_empty(),
@@ -59,6 +67,7 @@ impl<B: BlockLike> AscendingState<B> {
         Self {
             block,
             offset_in_block: 0,
+            last_blob_ref: false,
             current_key: Vec::new(),
             exhausted: false,
         }
@@ -101,6 +110,7 @@ impl<B: BlockLike> AscendingState<B> {
     /// header is `header`, and moves the offset to the next row.
     fn finish_entry(&mut self, header: &SstRowHeaderV2) -> Result<RowEntry, SlateDBError> {
         let (tail, new_offset) = SstRowTailV2::decode(self.block.data(), header)?;
+        self.last_blob_ref = tail.blob_ref;
         self.offset_in_block = new_offset;
 
         Ok(RowEntry::new(
@@ -256,7 +266,8 @@ pub(crate) struct DescendingBlockIteratorV2<B: BlockLike> {
     current_restart_idx: isize,
     /// The rows of the current region that `next` has not returned yet, in
     /// ascending order. `next` pops them from the end.
-    cached_entries: Vec<RowEntry>,
+    cached_entries: Vec<(RowEntry, bool)>,
+    last_blob_ref: bool,
     exhausted: bool,
     initialized: bool,
 }
@@ -273,6 +284,7 @@ impl<B: BlockLike> DescendingBlockIteratorV2<B> {
             ascending: AscendingState::new(block),
             current_restart_idx: num_restarts as isize - 1,
             cached_entries: Vec::new(),
+            last_blob_ref: false,
             exhausted: num_restarts == 0,
             initialized: false,
         }
@@ -303,7 +315,8 @@ impl<B: BlockLike> DescendingBlockIteratorV2<B> {
                 break;
             }
             let entry = self.ascending.finish_entry(&header)?;
-            self.cached_entries.push(entry);
+            self.cached_entries
+                .push((entry, self.ascending.last_blob_ref));
         }
 
         Ok(())
@@ -340,13 +353,17 @@ impl<B: BlockLike> RowEntryIterator for DescendingBlockIteratorV2<B> {
             return Ok(None);
         }
 
-        if let Some(entry) = self.cached_entries.pop() {
+        if let Some((entry, flag)) = self.cached_entries.pop() {
+            self.last_blob_ref = flag;
             return Ok(Some(entry));
         }
 
         self.move_to_previous_region()?;
 
-        let entry = self.cached_entries.pop();
+        let entry = self.cached_entries.pop().map(|(row, flag)| {
+            self.last_blob_ref = flag;
+            row
+        });
         if entry.is_none() {
             self.exhausted = true;
         }

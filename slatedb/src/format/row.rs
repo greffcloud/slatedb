@@ -6,11 +6,12 @@ use bitflags::bitflags;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 bitflags! {
-    #[derive(Debug, Clone, PartialEq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Default)]
     pub(crate) struct RowFlags: u8 {
         const TOMBSTONE = 0b00000001;
         const HAS_EXPIRE_TS = 0b00000010;
         const HAS_CREATE_TS = 0b00000100;
+        const BLOB_REF = 0b0001_0000;
         const MERGE_OPERAND = 0b00001000;
     }
 }
@@ -27,11 +28,16 @@ impl TryFrom<u8> for RowFlags {
                 known_bits: RowFlags::all().bits(),
                 message: "Unable to parse flags. This may be caused by reading data encoded with a newer codec.".to_string(),
             })?;
-        if parsed.contains(RowFlags::TOMBSTONE | RowFlags::MERGE_OPERAND) {
+        if (parsed & (RowFlags::BLOB_REF | RowFlags::TOMBSTONE | RowFlags::MERGE_OPERAND))
+            .bits()
+            .count_ones()
+            > 1
+        {
             return Err(SlateDBError::InvalidRowFlags {
                 encoded_bits: parsed.bits(),
                 known_bits: RowFlags::all().bits(),
-                message: "Tombstone and Merge Operand are mutually exclusive.".to_string(),
+                message: "Blob references, tombstones, and merge operands are mutually exclusive."
+                    .to_string(),
             });
         }
         Ok(parsed)
@@ -229,6 +235,9 @@ impl SstRowCodecV0 {
         // decode seq & flags
         let seq = data.get_u64();
         let flags = RowFlags::try_from(data.get_u8())?;
+        if flags.contains(RowFlags::BLOB_REF) {
+            return Err(SlateDBError::InvalidDBState);
+        }
 
         // decode expire_ts & create_ts
         let (expire_ts, create_ts) =
@@ -477,7 +486,8 @@ mod tests {
         // Tombstone and Merge Operand are mutually exclusive
         tests.push(0b00001001);
         // Unknown bits
-        tests.push(0b00010000);
+        tests.push(0b00010001);
+        tests.push(0b00011000);
         tests.push(0b00100000);
         tests.push(0b01000000);
         tests.push(0b10000000);

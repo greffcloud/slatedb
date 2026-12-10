@@ -65,6 +65,11 @@ pub trait FilterPolicy: Send + Sync {
 
 /// Accumulator for entries during SST construction that produces a [`Filter`].
 pub trait FilterBuilder: Send {
+    /// Return false if the builder can index a row from its key and metadata alone.
+    fn inspects_values(&self) -> bool {
+        true
+    }
+
     /// Feeds an SST entry to the filter being built.
     ///
     /// The builder receives the full `RowEntry`so that filter implementations

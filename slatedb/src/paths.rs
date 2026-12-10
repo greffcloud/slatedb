@@ -69,6 +69,19 @@ impl PathResolver {
         }
     }
 
+    pub(crate) fn blobs_dir(&self) -> Path {
+        self.root_path.clone().join("blobs")
+    }
+
+    pub(crate) fn blob_path(&self, id: Ulid) -> Path {
+        let root = self
+            .external_compacted_dirs
+            .get(&SsTableId::from(id))
+            .and_then(|dir| dir.parent())
+            .unwrap_or_else(|| self.root_path.clone());
+        root.join("blobs").join(format!("{id}.blob"))
+    }
+
     fn compacted_dir_of(root_path: &Path) -> Path {
         Path::from(format!("{}/{}", root_path, COMPACTED_PATH))
     }

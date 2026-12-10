@@ -141,6 +141,7 @@ pub(super) struct FlushTracker {
     uploader: Uploader,
     manifest_writer: ManifestWriter,
     frontier: TrackedImmFrontier,
+    last_segment_base: Ulid,
     stats: FlushTrackerStats,
     /// Publishes the L0 stall state to the manifest writer: 0 while the
     /// oldest pending memtable can be dispatched, otherwise an id that is
@@ -159,12 +160,27 @@ impl FlushTracker {
         manifest_writer: ManifestWriter,
         l0_stall_tx: watch::Sender<u64>,
     ) -> Self {
+        let last_segment_base = inner
+            .state
+            .read()
+            .state()
+            .core()
+            .trees()
+            .flat_map(|tree| {
+                tree.l0
+                    .iter()
+                    .map(|view| view.id)
+                    .chain(tree.last_compacted_l0_sst_view_id)
+            })
+            .max()
+            .unwrap_or(Ulid::nil());
         let stats = FlushTrackerStats::new(&inner.recorder);
         Self {
             inner,
             uploader,
             manifest_writer,
             frontier: TrackedImmFrontier::new(),
+            last_segment_base,
             stats,
             l0_stall_tx,
             l0_stalls: 0,
@@ -305,21 +321,26 @@ impl FlushTracker {
         self.dispatch_ready_memtables()
     }
 
-    /// RFC-0024 §Backpressure: returns `true` iff every segment the
-    /// next memtable will touch has room for one more L0 SST under
-    /// both `l0_max_ssts` and `l0_max_ssts_per_key`. A memtable that
-    /// touches multiple segments waits for all of them — its SSTs
-    /// publish atomically and the global `last_l0_seq` invariant
-    /// pins commits to seqno order.
-    ///
-    /// When the imm's touched-segment set is empty (no extractor
-    /// configured, or the imm came from a path that bypassed
-    /// validation) we fall back to the max-across-trees heuristic.
-    fn can_dispatch(&self, imm: &ImmutableMemtable) -> bool {
+    /// Reserve room in every touched tree. Shards of one flush have disjoint key ranges.
+    /// A full tree or per-key limit stalls the dispatch.
+    fn shard_budget(&self, imm: &ImmutableMemtable) -> usize {
         let state = self.inner.state.read().state();
         let core = state.core();
         let settings = &self.inner.settings;
         let touched = imm.touched_segments();
+        let mut budget = settings
+            .l0_max_sst_size
+            .filter(|size| *size > 0)
+            .map_or(1, |target| {
+                let meta = imm.table().metadata();
+                let growth = settings.blob_min_value_size.map_or(0, |min| {
+                    crate::blob_pack::BlobRef::ENCODED_LEN.saturating_sub(min)
+                });
+                meta.entries_size_in_bytes
+                    .saturating_add(meta.entry_num.saturating_mul(growth))
+                    .div_ceil(target)
+                    .clamp(1, crate::flush::MAX_L0_SHARDS)
+            });
         if touched.is_empty() {
             // Fallback path — no precomputed segment set. Use the
             // legacy max-across-trees heuristic with `reserved`
@@ -331,19 +352,19 @@ impl FlushTracker {
                         peak.max(crate::db_state::max_l0_overlap(&tree.l0)),
                     )
                 });
-            let reserved = self.frontier.reserved_l0_slots();
+            let (reserved, writers) = self.frontier.reserved_l0_slots(None);
             if max_l0_len + reserved >= settings.l0_max_ssts {
                 self.inner.db_stats.l0_stall_count_num_ssts.increment(1);
-                return false;
+                return 0;
             }
-            if max_peak + reserved >= settings.l0_max_ssts_per_key {
+            if max_peak + writers >= settings.l0_max_ssts_per_key {
                 self.inner
                     .db_stats
                     .l0_stall_count_num_ssts_per_key
                     .increment(1);
-                return false;
+                return 0;
             }
-            return true;
+            return budget.min(settings.l0_max_ssts - max_l0_len - reserved);
         }
         // Per-segment check: every touched segment must have room
         // accounting for in-flight reservations against that segment.
@@ -358,20 +379,21 @@ impl FlushTracker {
                     }
                     Err(_) => (0, 0),
                 };
-            let reserved = self.frontier.reserved_l0_slots_for(prefix);
+            let (reserved, writers) = self.frontier.reserved_l0_slots(Some(prefix));
             if tree_l0_len + reserved >= settings.l0_max_ssts {
                 self.inner.db_stats.l0_stall_count_num_ssts.increment(1);
-                return false;
+                return 0;
             }
-            if tree_peak + reserved >= settings.l0_max_ssts_per_key {
+            if tree_peak + writers >= settings.l0_max_ssts_per_key {
                 self.inner
                     .db_stats
                     .l0_stall_count_num_ssts_per_key
                     .increment(1);
-                return false;
+                return 0;
             }
+            budget = budget.min(settings.l0_max_ssts - tree_l0_len - reserved);
         }
-        true
+        budget
     }
 
     /// Publishes a stall transition. Only a change wakes the manifest
@@ -410,10 +432,12 @@ impl FlushTracker {
                 self.set_l0_stalled(false);
                 return Ok(());
             };
-            if !self.can_dispatch(&self.frontier.tracked[idx].imm_memtable) {
+            let shard_limit = self.shard_budget(&self.frontier.tracked[idx].imm_memtable);
+            if shard_limit == 0 {
                 self.set_l0_stalled(true);
                 return Ok(());
             }
+            self.frontier.tracked[idx].shard_limit = shard_limit;
             self.frontier.tracked[idx].state = TrackedImmState::Uploading;
             let tracked = &self.frontier.tracked[idx];
             let imm_memtable = Arc::clone(&tracked.imm_memtable);
@@ -426,9 +450,10 @@ impl FlushTracker {
             // Allocate physical SST ids here, in seqno-ordered dispatch, so
             // their ULID timestamps never fall below an earlier-dispatched
             // (and thus earlier-published) L0's (RFC-0029).
-            let segment_sst_ids = allocate_segment_sst_ids(&self.inner, &imm_memtable);
-            self.uploader
-                .submit(UploadJob::new(imm_memtable, segment_sst_ids))?;
+            let segment_sst_ids =
+                allocate_segment_sst_ids(&self.inner, &imm_memtable, &mut self.last_segment_base);
+            let job = UploadJob::new(imm_memtable, segment_sst_ids, shard_limit);
+            self.uploader.submit(job)?;
         }
     }
 
@@ -471,20 +496,32 @@ impl FlushTracker {
 /// Without an extractor the sole segment is the compatibility-encoded
 /// `prefix=""` segment; with one, the segments are the imm's touched prefixes.
 /// A segment that retention later prunes to empty simply leaves its id unused.
-fn allocate_segment_sst_ids(inner: &DbInner, imm: &ImmutableMemtable) -> BTreeMap<Bytes, Ulid> {
+fn allocate_segment_sst_ids(
+    inner: &DbInner,
+    imm: &ImmutableMemtable,
+    last: &mut Ulid,
+) -> BTreeMap<Bytes, Ulid> {
     let prefixes: BTreeSet<Bytes> = if inner.segment_extractor.is_some() {
         imm.touched_segments()
     } else {
         BTreeSet::from([Bytes::new()])
     };
     let mut rng = inner.rand.rng();
+    let dispatch = rng.gen_ulid(inner.system_clock.as_ref());
+    // Reserve the low bits for shards and leave room for dispatches in this millisecond.
+    let mask = crate::flush::MAX_L0_SHARDS as u128 - 1;
+    let base = Ulid(dispatch.0 & !(1u128 << 79) & !mask);
     prefixes
         .into_iter()
-        .map(|prefix| (prefix, rng.gen_ulid(inner.system_clock.as_ref())))
+        .map(|prefix| {
+            *last = base.max(Ulid((last.0 | mask) + 1));
+            (prefix, *last)
+        })
         .collect()
 }
 
 struct TrackedImm {
+    shard_limit: usize,
     first_seq: u64,
     last_seq: u64,
     imm_memtable: Arc<ImmutableMemtable>,
@@ -520,6 +557,7 @@ impl TrackedImmFrontier {
                 continue;
             }
             self.tracked.push_back(TrackedImm {
+                shard_limit: 1,
                 first_seq,
                 last_seq,
                 imm_memtable,
@@ -535,43 +573,20 @@ impl TrackedImmFrontier {
         }
     }
 
-    /// Number of in-flight slots (uploading or writing manifest).
-    /// Used by the legacy fallback path in `can_dispatch` when no
-    /// touched-segment set is available.
-    fn reserved_l0_slots(&self) -> usize {
+    /// Count physical shard slots and the maximum number of writers that can cover one key.
+    fn reserved_l0_slots(&self, prefix: Option<&Bytes>) -> (usize, usize) {
         self.tracked
             .iter()
             .filter(|t| {
                 matches!(
                     t.state,
                     TrackedImmState::Uploading | TrackedImmState::WritingManifest
-                )
+                ) && prefix
+                    .is_none_or(|p| t.imm_memtable.table().touched_segments_empty_or_contains(p))
             })
-            .count()
-    }
-
-    /// Number of in-flight slots that target the segment with the
-    /// given `prefix`. An in-flight imm with a populated
-    /// `touched_segments` is counted iff the set contains `prefix`.
-    /// An in-flight imm with an *empty* set is conservatively counted
-    /// against every prefix — its targets are unknown so we can't
-    /// rule it out. In a fully wired pipeline (writes + replay both
-    /// stamp the set) this fallback path doesn't fire.
-    fn reserved_l0_slots_for(&self, prefix: &Bytes) -> usize {
-        self.tracked
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TrackedImmState::Uploading | TrackedImmState::WritingManifest
-                )
+            .fold((0, 0), |(shards, writers), t| {
+                (shards + t.shard_limit, writers + 1)
             })
-            .filter(|t| {
-                t.imm_memtable
-                    .table()
-                    .touched_segments_empty_or_contains(prefix)
-            })
-            .count()
     }
 
     /// Transition the next `PendingDispatch` entry to `Uploading` and return it.
@@ -806,6 +821,7 @@ mod tests {
             SsTableId::from(ulid::Ulid::from_parts(0, seed)),
             SST_FORMAT_VERSION_LATEST,
             SsTableInfo {
+                blob_pack_ids: Vec::new(),
                 first_entry: Some(Bytes::copy_from_slice(first_key)),
                 last_entry: last_key.map(Bytes::copy_from_slice),
                 index_offset: 0,
@@ -1777,7 +1793,7 @@ mod tests {
         .await;
         let imm = imm_with_touched(&[(b"k1", b"v1", 1)], &[]);
 
-        let ids = super::allocate_segment_sst_ids(&harness.inner, &imm);
+        let ids = super::allocate_segment_sst_ids(&harness.inner, &imm, &mut ulid::Ulid::nil());
 
         assert_eq!(ids.len(), 1);
         assert!(ids.contains_key(&Bytes::new()));
@@ -1799,7 +1815,7 @@ mod tests {
             &[b"aaa", b"bbb"],
         );
 
-        let ids = super::allocate_segment_sst_ids(&harness.inner, &imm);
+        let ids = super::allocate_segment_sst_ids(&harness.inner, &imm, &mut ulid::Ulid::nil());
 
         let prefixes: Vec<&[u8]> = ids.keys().map(|k| k.as_ref()).collect();
         assert_eq!(prefixes, vec![&b"aaa"[..], &b"bbb"[..]]);
@@ -1821,15 +1837,21 @@ mod tests {
         )
         .await;
 
+        let mut last = ulid::Ulid::nil();
         let imm1 = imm_with_touched(&[(b"k1", b"v1", 1)], &[]);
-        let first =
-            super::allocate_segment_sst_ids(&harness.inner, &imm1)[&Bytes::new()].timestamp_ms();
+        let base = super::allocate_segment_sst_ids(&harness.inner, &imm1, &mut last)[&Bytes::new()];
+        let same_tick =
+            super::allocate_segment_sst_ids(&harness.inner, &imm1, &mut last)[&Bytes::new()];
+        assert_eq!(same_tick.timestamp_ms(), base.timestamp_ms());
+        assert!(same_tick.0 > base.0 + 0xff_ffff);
+        let first = same_tick.timestamp_ms();
 
         clock.advance(Duration::from_millis(10)).await;
 
         let imm2 = imm_with_touched(&[(b"k2", b"v2", 2)], &[]);
-        let second =
-            super::allocate_segment_sst_ids(&harness.inner, &imm2)[&Bytes::new()].timestamp_ms();
+        let second = super::allocate_segment_sst_ids(&harness.inner, &imm2, &mut last)
+            [&Bytes::new()]
+            .timestamp_ms();
 
         assert!(
             second > first,
@@ -1923,13 +1945,13 @@ mod tests {
         fn reserved_l0_slots_counts_in_flight() {
             let mut frontier = TrackedImmFrontier::new();
             frontier.register([make_imm(1), make_imm(2), make_imm(3)].into_iter());
-            assert_eq!(frontier.reserved_l0_slots(), 0);
+            assert_eq!(frontier.reserved_l0_slots(None), (0, 0));
             frontier.prepare_next_upload(); // seq 1 -> Uploading
-            assert_eq!(frontier.reserved_l0_slots(), 1);
+            assert_eq!(frontier.reserved_l0_slots(None), (1, 1));
             frontier.set_state(1, TrackedImmState::WritingManifest);
-            assert_eq!(frontier.reserved_l0_slots(), 1);
+            assert_eq!(frontier.reserved_l0_slots(None), (1, 1));
             frontier.retire_through(1);
-            assert_eq!(frontier.reserved_l0_slots(), 0);
+            assert_eq!(frontier.reserved_l0_slots(None), (0, 0));
         }
     }
 }

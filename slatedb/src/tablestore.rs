@@ -62,6 +62,7 @@ pub(crate) struct CompactionReadCache {
 
 #[derive(Clone)]
 pub(crate) struct TableStore {
+    pub(crate) blob_passthrough: Option<crate::blob_pack::BlobPassthrough>,
     compaction_reads: Option<Arc<CompactionReadCache>>,
     object_store: Arc<dyn ObjectStore>,
     // `sst_format` and `path_resolver` are behind `Arc`s so that building a
@@ -122,6 +123,7 @@ impl TableStore {
     ) -> Self {
         Self {
             object_store,
+            blob_passthrough: None,
             compaction_reads: None,
             sst_format: Arc::new(sst_format),
             path_resolver: Arc::new(path_resolver),
@@ -141,6 +143,115 @@ impl TableStore {
             compaction_reads: Some(Arc::new(cache)),
             ..self.as_ref().clone()
         })
+    }
+
+    pub(crate) fn with_blob_passthrough(
+        self: &Arc<Self>,
+        refs: Option<crate::blob_pack::BlobPassthrough>,
+    ) -> Arc<Self> {
+        if refs.is_none() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            blob_passthrough: refs,
+            ..self.as_ref().clone()
+        })
+    }
+
+    pub(crate) async fn list_blob_packs(
+        &self,
+    ) -> Result<Vec<IdentifiedObjectMetadata<Ulid>>, SlateDBError> {
+        let dir = self.path_resolver.blobs_dir();
+        let mut files = self.object_store.list(Some(&dir));
+        let mut packs = Vec::new();
+        while let Some(file) = files.next().await.transpose()? {
+            if file.location.parent().as_ref() != Some(&dir) {
+                continue;
+            }
+            if let Some(id) = file
+                .location
+                .filename()
+                .and_then(|s| s.strip_suffix(".blob"))
+                .and_then(|s| Ulid::from_string(s).ok())
+            {
+                packs.push(IdentifiedObjectMetadata::from_object_meta(id, file));
+            }
+        }
+        Ok(packs)
+    }
+
+    pub(crate) async fn delete_blob(&self, path: &Path) -> Result<(), SlateDBError> {
+        Ok(self.object_store.delete(path).await?)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Blob packs use their own paths and do not carry SST tags."
+    )]
+    pub(crate) fn blob_writer(&self, id: Ulid) -> (BufWriter, SstUploadGuard) {
+        let (store, guard) = SstUploadGuard::new(self.object_store.clone());
+        (
+            BufWriter::new(store, self.path_resolver.blob_path(id)),
+            guard,
+        )
+    }
+
+    pub(crate) async fn read_blob_row(
+        &self,
+        mut row: RowEntry,
+        handle: &SsTableHandle,
+        cache_blocks: bool,
+    ) -> Result<RowEntry, SlateDBError> {
+        use crate::types::ValueDeletable;
+        let ValueDeletable::Value(encoded) = &row.value else {
+            return Err(SlateDBError::InvalidDBState);
+        };
+        let reference = crate::blob_pack::BlobRef::parse(encoded)?;
+        if handle.format_version != crate::SST_FORMAT_VERSION_V3
+            || handle
+                .info
+                .blob_pack_ids
+                .binary_search(&reference.id)
+                .is_err()
+        {
+            return Err(SlateDBError::InvalidDBState);
+        }
+        if let Some(refs) = &self.blob_passthrough {
+            refs.lock().insert((row.key.clone(), row.seq), reference);
+            return Ok(row);
+        }
+        let cache = self.cache_for_reads().filter(|_| cache_blocks);
+        let key: CachedKey = (SsTableId::from(reference.id), reference.offset).into();
+        let record = if let Some(cache) = cache {
+            cache
+                .get_block(&key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|entry| entry.blob_record())
+        } else {
+            None
+        };
+        let raw = if let Some(record) = record {
+            reference.decode(record)?
+        } else {
+            let record = self
+                .object_store
+                .get_range(
+                    &self.path_resolver.blob_path(reference.id),
+                    reference.offset..reference.offset + u64::from(reference.len),
+                )
+                .await?;
+            let raw = reference.decode(record.clone())?;
+            if let Some(cache) = cache {
+                cache
+                    .insert(key, CachedEntry::with_blob_record(record))
+                    .await;
+            }
+            raw
+        };
+        row.value = ValueDeletable::Value(raw);
+        Ok(row)
     }
 
     /// A gap probe can use a warm index without putting compaction data in the reader cache.
@@ -1274,8 +1385,17 @@ impl EncodedSsTableWriter {
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.
+    #[cfg(any(test, feature = "test-util", feature = "bench-internal"))]
     pub(crate) async fn add(&mut self, entry: RowEntry) -> Result<Option<usize>, SlateDBError> {
-        let block_size = self.builder.add(entry).await?;
+        self.add_row(entry, None).await
+    }
+
+    pub(crate) async fn add_row(
+        &mut self,
+        entry: RowEntry,
+        pack: Option<Ulid>,
+    ) -> Result<Option<usize>, SlateDBError> {
+        let block_size = self.builder.add_row(entry, pack).await?;
         self.drain_blocks().await?;
         Ok(block_size)
     }

@@ -125,6 +125,7 @@ impl SsTableFormat {
 
 /// Builds an SSTable from key-value pairs.
 pub(crate) struct EncodedSsTableBuilder {
+    blob_pack_ids: std::collections::BTreeSet<ulid::Ulid>,
     builder: BlockBuilderWithStats,
     index_builder: flatbuffers::FlatBufferBuilder<'static, DefaultAllocator>,
     first_key: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'static, u8>>>,
@@ -175,6 +176,7 @@ impl EncodedSsTableBuilder {
             block_alignment,
             block_format,
             builder: Self::block_builder(block_size, block_alignment, None, block_format),
+            blob_pack_ids: Default::default(),
             sst_format_version: block_format.sst_format_version(),
             min_filter_keys,
             stats: SstStats::default(),
@@ -255,7 +257,24 @@ impl EncodedSsTableBuilder {
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.
+    #[cfg(test)]
     pub(crate) async fn add(&mut self, entry: RowEntry) -> Result<Option<usize>, SlateDBError> {
+        self.add_row(entry, None).await
+    }
+
+    pub(crate) async fn add_row(
+        &mut self,
+        entry: RowEntry,
+        pack: Option<ulid::Ulid>,
+    ) -> Result<Option<usize>, SlateDBError> {
+        if let Some(id) = pack {
+            if self.blob_pack_ids.is_empty() {
+                self.filter_builders
+                    .retain(|(_, builder)| !builder.inspects_values());
+            }
+            self.blob_pack_ids.insert(id);
+            self.sst_format_version = crate::SST_FORMAT_VERSION_V3;
+        }
         self.stats.raw_key_size += entry.key.len() as u64;
         self.stats.raw_val_size += entry.value.len() as u64;
 
@@ -282,7 +301,7 @@ impl EncodedSsTableBuilder {
         }
         self.current_block_max_key = Some(entry.key.clone());
 
-        self.builder.add(entry)?;
+        self.builder.add_row(entry, pack.is_some())?;
 
         Ok(block_size)
     }
@@ -441,6 +460,7 @@ impl EncodedSsTableBuilder {
                 .into();
             footer_builder = footer_builder.with_filters(filters);
         }
+        footer_builder.blob_pack_ids = self.blob_pack_ids.into_iter().collect();
         footer_builder = footer_builder.with_stats(self.stats);
 
         let footer = footer_builder.build().await?;
@@ -1737,7 +1757,7 @@ mod tests {
 
         let mut invalid_bytes = BytesMut::from(bytes.clone());
         // Corrupt the version
-        invalid_bytes[bytes.len() - 1] ^= 1;
+        invalid_bytes[bytes.len() - 1] = 0xff;
         let invalid_blob = BytesBlob {
             bytes: invalid_bytes.freeze(),
         };

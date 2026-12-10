@@ -407,11 +407,47 @@ impl TokioCompactionExecutorInner {
             .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
             .collect();
         let mut probe = splice::GapProbe::new(&self.table_store, &args.segment);
-        let inputs = probe
-            .occupied(views, |view| {
-                view.estimate_visible_size() >= floor && self.filter_allows_move(view)
-            })
-            .await?;
+        let waste = self.options.max_spliced_sst_waste_ratio.clamp(0.0, 0.95);
+        let eligible = |view: &SsTableView| {
+            view.estimate_visible_size() >= floor && self.filter_allows_move(view)
+        };
+        let mut inputs = probe.occupied(views.clone(), eligible).await?;
+        let expanded;
+        if waste > 0.0 {
+            let whole: std::collections::BTreeSet<_> = inputs
+                .iter()
+                .filter_map(|item| item.movable.map(|v| v.id))
+                .collect();
+            let targets: std::collections::BTreeSet<_> = views
+                .iter()
+                .filter(|v| {
+                    !whole.contains(&v.id)
+                        && v.sst.info.filter_offset >= floor
+                        && v.sst.info.last_entry.is_some()
+                        && views.iter().any(|other| {
+                            other.id != v.id
+                                && v.compacted_effective_range()
+                                    .intersects(other.compacted_effective_range())
+                        })
+                })
+                .map(|v| v.sst.id)
+                .collect();
+            if !targets.is_empty() {
+                let blocked;
+                (expanded, blocked) = probe
+                    .clipped_inputs(&views, &targets, floor, waste, &self.rand, |view| {
+                        self.filter_allows_move(view)
+                    })
+                    .await?;
+                let original: std::collections::BTreeSet<_> = views.iter().map(|v| v.id).collect();
+                inputs = probe
+                    .occupied(expanded.iter().collect(), |view| {
+                        !blocked.contains(&view.id)
+                            && (!original.contains(&view.id) || eligible(view))
+                    })
+                    .await?;
+            }
+        }
         Ok((
             splice_parts(inputs),
             self.table_store.with_compaction_reads(probe.reads),
@@ -618,7 +654,8 @@ impl TokioCompactionExecutorInner {
                 retention_min_seq,
             };
             let filter = supplier.create_compaction_filter(&context).await?;
-            let filter_iter = CompactionFilterIterator::new(retention_iter, filter);
+            let mut filter_iter = CompactionFilterIterator::new(retention_iter, filter);
+            filter_iter.blob_refs = store.blob_passthrough.clone();
             let boxed: Box<dyn TrackedRowEntryIterator> = Box::new(filter_iter);
             let resuming_iter = ResumingIterator::new(boxed, resume_cursor).await?;
             return Ok(resuming_iter);
@@ -980,7 +1017,22 @@ impl TokioCompactionExecutorInner {
         keep_key_versions_together: bool,
         progress: &(dyn Fn(u64, &[SsTableHandle]) + Send + Sync),
     ) -> Result<Vec<SsTableHandle>, SlateDBError> {
-        let mut all_iter = self.load_iterators(&args, store).await?;
+        let passthrough = self.merge_operator.is_none();
+        #[cfg(feature = "compaction_filters")]
+        let passthrough = passthrough
+            && self
+                .compaction_filter_supplier
+                .as_ref()
+                .is_none_or(|supplier| !supplier.inspects_values());
+        let inputs_have_packs = args
+            .l0_sst_views
+            .iter()
+            .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
+            .any(|v| !v.sst.info.blob_pack_ids.is_empty());
+        let refs: Option<crate::blob_pack::BlobPassthrough> =
+            (passthrough && inputs_have_packs).then(Default::default);
+        let read_store = store.with_blob_passthrough(refs.clone());
+        let mut all_iter = self.load_iterators(&args, &read_store).await?;
         let mut output_ssts = args.output_ssts.clone();
         let mut current_writer = self.table_store.table_writer(
             SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
@@ -1030,7 +1082,21 @@ impl TokioCompactionExecutorInner {
             }
 
             let key = keep_key_versions_together.then(|| kv.key.clone());
-            if let Some(block_size) = current_writer.add(kv).await? {
+            let pack = refs
+                .as_ref()
+                .and_then(|refs| {
+                    let mut refs = refs.lock();
+                    while refs
+                        .first_key_value()
+                        .is_some_and(|((key, _), _)| key < &kv.key)
+                    {
+                        refs.pop_first();
+                    }
+                    refs.remove(&(kv.key.clone(), kv.seq))
+                })
+                .filter(|_| matches!(kv.value, crate::types::ValueDeletable::Value(_)))
+                .map(|r| r.id);
+            if let Some(block_size) = current_writer.add_row(kv, pack).await? {
                 bytes_written += block_size;
             }
 
@@ -2076,6 +2142,39 @@ mod tests {
                 }
                 assert_eq!(owners, 1);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn clip_an_interior_update_and_reclaim_the_sst_after_a_larger_update() {
+        let (executor, store, _) = subcompaction_env_with_blocks(
+            "clip",
+            256,
+            #[cfg(feature = "compaction_filters")]
+            None,
+        )
+        .await;
+        let base = rows(0..1000, 1, "original", 0);
+        let sst = write_sst(&store, &base, usize::MAX).await.remove(0);
+        let mut run = SortedRun::new(0, [SsTableView::identity(sst.clone())]);
+        let mut expected = base;
+        for (range, count) in [(490..500, 2), (100..460, 0)] {
+            let update = rows(range, 1, "update", expected.len() as u64);
+            let hot = write_sst(&store, &update, usize::MAX).await.remove(0);
+            let mut args =
+                job_with_subcompactions(vec![SsTableView::identity(hot)], vec![run], vec![]);
+            args.ctx = None;
+            run = executor.execute_embedded(args).await.unwrap();
+            assert_eq!(
+                run.sst_views()
+                    .iter()
+                    .filter(|v| v.sst.id == sst.id)
+                    .count(),
+                count
+            );
+            expected.extend(update);
+            expected.sort_by_key(|r| (r.key.clone(), std::cmp::Reverse(r.seq)));
+            assert_eq!(read_run_entries(&store, &run).await, expected);
         }
     }
 

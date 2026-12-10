@@ -196,6 +196,11 @@ pub trait CompactionFilter: Send + Sync {
 /// It creates a new filter instance for each compaction job, providing isolated state per job.
 #[async_trait]
 pub trait CompactionFilterSupplier: Send + Sync {
+    /// Return false if the filter only reads keys and row metadata.
+    fn inspects_values(&self) -> bool {
+        true
+    }
+
     /// Return true if every entry in this range can bypass the filter during this compaction.
     /// The range includes `first_key`. The upper bound can be inclusive, exclusive, or unbounded.
     /// A skipped range produces no filter callbacks. Each remaining merge span uses its own filter.

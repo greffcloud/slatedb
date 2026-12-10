@@ -2618,6 +2618,9 @@ mod tests {
         compactor_options: Option<crate::config::CompactorOptions>,
     ) -> crate::config::Settings {
         crate::config::Settings {
+            l0_max_sst_size: None,
+            blob_min_value_size: None,
+            blob_target_pack_size: 32 * 1024 * 1024,
             flush_interval: None,
             #[cfg(feature = "wal_disable")]
             wal_enabled: true,

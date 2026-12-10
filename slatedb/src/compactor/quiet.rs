@@ -218,15 +218,7 @@ impl CompactorEventHandler {
             .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
             .map(|v| v.sst.id)
             .collect();
-        let allow_trivial = self.options.enable_trivial_move
-            && self
-                .options
-                .worker
-                .as_ref()
-                .is_some_and(|w| w.min_spliced_sst_size == 0);
-        let trivial = allow_trivial
-            .then(|| job.trivial_move_output(self.state().db_state()))
-            .flatten();
+        let trivial = self.trivial_move_output(&job);
         let gate = self.handoff_gate.clone();
         let runtime = quiet.executor.runtime().clone();
         let quiet = quiet.clone();
@@ -273,11 +265,10 @@ impl CompactorEventHandler {
         };
         if let Some(version) = local.initial_compactions_version {
             if self.state().compactions().value.get(&id).is_none()
-                && !self
+                && self
                     .compactions_store
-                    .list_compactions(version + 1..)
+                    .has_compactions_after(version)
                     .await?
-                    .is_empty()
             {
                 self.state_writer.refresh().await?;
                 self.service_durable_jobs().await?;
