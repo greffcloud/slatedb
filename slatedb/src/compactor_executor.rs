@@ -428,9 +428,28 @@ impl TokioCompactionExecutorInner {
             return self.execute_with_input_store(args, store).await;
         };
         use futures::{stream, StreamExt, TryStreamExt};
+        let limit = self.options.max_subcompactions.max(1);
+        let args = Arc::new(args);
         let mut spans: Vec<_> = stream::iter(parts.into_iter().enumerate())
-            .map(|(index, part)| self.execute_splice_part(&args, index, part, &store))
-            .buffer_unordered(self.options.max_subcompactions.max(1))
+            .map(|(index, part)| {
+                let args = args.clone();
+                let store = store.clone();
+                async move {
+                    if limit == 1 || matches!(part, SplicePart::Move(_)) {
+                        return self.execute_splice_part(&args, index, part, &store).await;
+                    }
+                    let executor = self.clone();
+                    let task = self.handle.spawn(async move {
+                        executor
+                            .execute_splice_part(&args, index, part, &store)
+                            .await
+                    });
+                    AbortOnDropHandle::new(task)
+                        .await
+                        .map_err(|_| SlateDBError::CompactorExecutorFailed)?
+                }
+            })
+            .buffer_unordered(limit)
             .try_collect()
             .await?;
         spans.sort_unstable_by_key(|(index, _)| *index);
@@ -2031,7 +2050,11 @@ mod tests {
                 SsTableView::identity(sst)
             }).collect();
             let args = job_with_subcompactions(views, vec![], vec![]);
-            let plan = splice_parts(args.l0_sst_views.iter().map(|view| Occupied { range: view.compacted_effective_range().clone(), movable: (view.estimate_visible_size() >= 8).then_some(view) }).collect())
+            let occupied = args.l0_sst_views.iter().map(|view| Occupied {
+                range: view.compacted_effective_range().clone(),
+                movable: (view.estimate_visible_size() >= 8).then_some(view),
+            }).collect();
+            let plan = splice_parts(occupied)
                 .unwrap_or_else(|| vec![SplicePart::Merge(BytesRange::unbounded())]);
             for input in &args.l0_sst_views {
                 let keys = input.compacted_effective_range();
@@ -2141,67 +2164,105 @@ mod tests {
         assert_eq!(backing.get_opts_gate.arrivals(), before);
     }
 
+    async fn check_projected_delta(writes: &[(u8, u8, bool)], value_len: usize) {
+        let (executor, store, _) = subcompaction_env_with_blocks(
+            "gap-model",
+            4096,
+            #[cfg(feature = "compaction_filters")]
+            None,
+        )
+        .await;
+        let rand = DbRand::new(123);
+        let mut base = Vec::new();
+        let mut expected = BTreeMap::new();
+        for prefix in [0, 1, 2, 3, 19] {
+            let keys: Vec<_> = (0..5).map(|i| format!("t{prefix:02}/{i}")).collect();
+            let rows: Vec<_> = keys
+                .iter()
+                .map(|k| RowEntry::new_value(k.as_bytes(), b"base", 1))
+                .collect();
+            let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
+            let projected = SsTableView::identity(handle)
+                .try_with_visible_range(
+                    BytesRange::from_slice(keys[1].as_bytes()..keys[4].as_bytes()),
+                    &rand,
+                )
+                .unwrap();
+            for row in rows.into_iter().skip(1).take(3) {
+                expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
+            }
+            base.push(projected);
+        }
+        let cold = base[1..4].to_vec();
+        let mut rows = vec![
+            RowEntry::new_value(b"a-hidden", b"x", 2),
+            RowEntry::new_value(b"z-hidden", b"x", 2),
+            RowEntry::new_value(b"t01_between", b"insert", 3),
+            RowEntry::new_tombstone(b"t19/2", 4),
+        ];
+        let value = vec![7; value_len];
+        for seq in 5..12 {
+            rows.push(RowEntry::new_value(b"t00/1", &value, seq));
+        }
+        for (i, (prefix, key, delete)) in writes.iter().enumerate() {
+            let k = match prefix {
+                0 => format!("t00/{key}"),
+                1 => format!("t19/{key}"),
+                2 => format!("t01_between{key}"),
+                _ => format!("t02_between{key}"),
+            };
+            let seq = 20 + i as u64;
+            rows.push(if *delete {
+                RowEntry::new_tombstone(k.as_bytes(), seq)
+            } else {
+                RowEntry::new_value(k.as_bytes(), &value, seq)
+            });
+        }
+        rows.sort_by_key(|r| (r.key.clone(), std::cmp::Reverse(r.seq)));
+        let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
+        let index = store
+            .read_index(&handle, false, None, &ReadTrace::none(), None)
+            .await
+            .unwrap();
+        assert_eq!(index.borrow().block_meta().len() == 1, value_len == 1);
+        let delta = SsTableView::identity(handle)
+            .try_with_visible_range(
+                BytesRange::from_slice(b"t00/".as_slice()..b"u".as_slice()),
+                &rand,
+            )
+            .unwrap();
+        for row in rows
+            .into_iter()
+            .filter(|r| delta.compacted_effective_range().contains(&r.key))
+        {
+            expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
+        }
+        let mut args = job_with_subcompactions(vec![delta], vec![SortedRun::new(0, base)], vec![]);
+        args.ctx = None;
+        let out = executor.execute_embedded(args).await.unwrap();
+        for v in cold {
+            assert!(out
+                .sst_views()
+                .iter()
+                .any(|w| w.sst == v.sst && w.visible_range == v.visible_range));
+        }
+        assert_eq!(
+            read_run_entries(&store, &out).await,
+            expected.into_values().collect::<Vec<_>>()
+        );
+    }
+
     proptest! {
         #![proptest_config(Config::with_cases(24))]
         #[test]
         fn sparse_projected_delta_preserves_gap_inserts_and_versions(
             writes in proptest::collection::vec((0u8..4, 0u8..9, proptest::bool::ANY), 2..22)
         ) {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                // Run both block layouts for every generated trace.
-                for value_len in [1, 2100] {
-                    let (executor, store, _) = subcompaction_env_with_blocks("gap-model", 4096,
-                        #[cfg(feature = "compaction_filters")] None).await;
-                    let rand = DbRand::new(123);
-                    let mut base = Vec::new();
-                    let mut expected = BTreeMap::new();
-                    for prefix in [0, 1, 2, 3, 19] {
-                        let keys: Vec<_> = (0..5).map(|i| format!("t{prefix:02}/{i}")).collect();
-                        let rows: Vec<_> = keys.iter().map(|k| RowEntry::new_value(k.as_bytes(), b"base", 1)).collect();
-                        let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
-                        let projected = SsTableView::identity(handle).try_with_visible_range(
-                            BytesRange::from_slice(keys[1].as_bytes()..keys[4].as_bytes()), &rand).unwrap();
-                        for row in rows.into_iter().skip(1).take(3) {
-                            expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
-                        }
-                        base.push(projected);
-                    }
-                    let cold = base[1..4].to_vec();
-                    let mut rows = vec![RowEntry::new_value(b"a-hidden", b"x", 2),
-                        RowEntry::new_value(b"z-hidden", b"x", 2),
-                        RowEntry::new_value(b"t01_between", b"insert", 3),
-                        RowEntry::new_tombstone(b"t19/2", 4)];
-                    let value = vec![7; value_len];
-                    for seq in 5..12 {
-                        rows.push(RowEntry::new_value(b"t00/1", &value, seq));
-                    }
-                    for (i, (prefix, key, delete)) in writes.iter().enumerate() {
-                        let k = match prefix {
-                            0 => format!("t00/{key}"), 1 => format!("t19/{key}"),
-                            2 => format!("t01_between{key}"), _ => format!("t02_between{key}"),
-                        };
-                        let seq = 20 + i as u64;
-                        rows.push(if *delete {RowEntry::new_tombstone(k.as_bytes(), seq)}
-                            else {RowEntry::new_value(k.as_bytes(), &value, seq)});
-                    }
-                    rows.sort_by_key(|r| (r.key.clone(), std::cmp::Reverse(r.seq)));
-                    let handle = write_sst(&store, &rows, usize::MAX).await.remove(0);
-                    let index = store.read_index(&handle, false, None, &ReadTrace::none(), None).await.unwrap();
-                    assert_eq!(index.borrow().block_meta().len() == 1, value_len == 1);
-                    let delta = SsTableView::identity(handle).try_with_visible_range(
-                        BytesRange::from_slice(b"t00/".as_slice()..b"u".as_slice()), &rand).unwrap();
-                    for row in rows.into_iter().filter(|r| delta.compacted_effective_range().contains(&r.key)) {
-                        expected.insert((row.key.clone(), std::cmp::Reverse(row.seq)), row);
-                    }
-                    let mut args = job_with_subcompactions(vec![delta], vec![SortedRun::new(0, base)], vec![]);
-                    args.ctx = None;
-                    let out = executor.execute_embedded(args).await.unwrap();
-                    for v in cold {
-                        assert!(out.sst_views().iter().any(|w| w.sst == v.sst && w.visible_range == v.visible_range));
-                    }
-                    assert_eq!(read_run_entries(&store, &out).await, expected.into_values().collect::<Vec<_>>());
-                }
-            });
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // Run both block layouts for every generated trace.
+            for value_len in [1, 2100] {
+                runtime.block_on(check_projected_delta(&writes, value_len));
+            }
         }
     }
 
