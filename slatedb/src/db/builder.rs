@@ -1838,6 +1838,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         &self,
         store: Arc<TableStore>,
         coordinator: async_channel::Sender<CompactorMessage>,
+        stats: Arc<CompactionStats>,
         recorder: &MetricsRecorderHelper,
     ) -> Option<Arc<crate::compactor::QuietExecutor>> {
         use crate::compactor::stats::WorkerStats;
@@ -1853,7 +1854,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             worker_tx: tx,
             table_store: store,
             rand: self.rand.clone(),
-            stats: Arc::new(CompactionStats::new(recorder)),
+            stats,
             worker_stats: WorkerStats::new(recorder, "embedded"),
             clock: self.system_clock.clone(),
             merge_operator: self.merge_operator.clone(),
@@ -1886,13 +1887,13 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.options.metric_level.unwrap_or_default(),
         );
         let (tx, rx) = async_channel::unbounded();
-        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), &recorder);
+        let stats = Arc::new(CompactionStats::new(&recorder));
+        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), stats.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
             .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
-        let stats = Arc::new(CompactionStats::new(&recorder));
         let mut handler = CompactorEventHandler::new(
             manifest_store.clone(),
             compactions_store.clone(),
@@ -1958,13 +1959,13 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.options.metric_level.unwrap_or_default(),
         );
         let (tx, rx) = async_channel::unbounded();
-        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), &recorder);
+        let stats = Arc::new(CompactionStats::new(&recorder));
+        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), stats.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
             .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
-        let stats = Arc::new(CompactionStats::new(&recorder));
         let (ready_tx, ready_rx) = if options.worker.is_some() {
             let (tx, rx) = tokio::sync::watch::channel(false);
             (Some(tx), Some(rx))
