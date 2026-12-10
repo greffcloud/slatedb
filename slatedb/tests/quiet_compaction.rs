@@ -1,0 +1,307 @@
+//! Check quiet compaction through the writer, snapshot, transaction, GC, and reopen paths.
+
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::ObjectStoreExt;
+use slatedb::admin::Admin;
+use slatedb::compactor::{
+    CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView, SourceId,
+};
+use slatedb::config::*;
+use slatedb::{CompactorBuilder, Db, IsolationLevel, IterationOrder, WriteBatch};
+
+const ROOT: &str = "quiet-model";
+
+struct MergeAll;
+
+impl CompactionSchedulerSupplier for MergeAll {
+    fn compaction_scheduler(
+        &self,
+        _: &CompactorOptions,
+    ) -> Box<dyn CompactionScheduler + Send + Sync> {
+        Box::new(MergeAll)
+    }
+}
+
+impl CompactionScheduler for MergeAll {
+    fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
+        let m = state.manifest();
+        if m.l0().is_empty() {
+            return Vec::new();
+        }
+        let sources = m
+            .l0()
+            .iter()
+            .map(|v| SourceId::SstView(v.id))
+            .chain(m.compacted().iter().map(|sr| SourceId::SortedRun(sr.id)))
+            .collect();
+        vec![CompactionSpec::new(sources, 0)]
+    }
+}
+
+async fn open(store: &Arc<InMemory>) -> Db {
+    let options = CompactorOptions {
+        quiet_embedded: true,
+        poll_interval: Duration::from_secs(3600),
+        checkpoint_lifetime: Duration::from_millis(100),
+        worker: Some(CompactionWorkerOptions {
+            min_spliced_sst_size: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Db::builder(ROOT, store.clone())
+        .with_settings(Settings {
+            flush_interval: None,
+            l0_max_ssts: 32,
+            default_ttl_millis: Some(86_400_000),
+            garbage_collector_options: None,
+            compactor_options: None,
+            ..Default::default()
+        })
+        .with_compactor_builder(
+            CompactorBuilder::new(ROOT, store.clone())
+                .with_options(options)
+                .with_scheduler_supplier(Arc::new(MergeAll)),
+        )
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn flush(db: &Db) {
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+}
+
+async fn compact(db: &Db) {
+    assert!(db.wake_compactor());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            db.refresh_manifest().await.unwrap();
+            if db.manifest().l0().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn check(db: &Db, model: &BTreeMap<u8, Bytes>) {
+    for order in [IterationOrder::Ascending, IterationOrder::Descending] {
+        let mut keys: Vec<_> = model.keys().copied().collect();
+        if matches!(order, IterationOrder::Descending) {
+            keys.reverse();
+        }
+        let mut scan = db
+            .scan_with_options(.., &ScanOptions::default().with_order(order))
+            .await
+            .unwrap();
+        for key in keys {
+            let row = scan.next().await.unwrap().unwrap();
+            assert_eq!(row.key.as_ref(), &[key]);
+            assert_eq!(row.value, model[&key]);
+        }
+        assert!(scan.next().await.unwrap().is_none());
+    }
+}
+
+#[rstest::rstest]
+#[case(12345)]
+#[case(91713)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u32) {
+    let store = Arc::new(InMemory::new());
+    let db = open(&store).await;
+    let mut model = BTreeMap::new();
+    for tenant in 0..8 {
+        let mut batch = WriteBatch::new();
+        for i in 0..16 {
+            let key = tenant * 16 + i;
+            let value = Bytes::copy_from_slice(&[key]);
+            batch.put([key], &value);
+            model.insert(key, value);
+        }
+        db.write(batch).await.unwrap();
+        flush(&db).await;
+    }
+    db.put_with_options(
+        [150],
+        b"expires",
+        &PutOptions {
+            ttl: Ttl::ExpireAtMillis(1),
+        },
+        &WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    flush(&db).await;
+    let cold = db
+        .manifest()
+        .l0()
+        .iter()
+        .find(|v| v.sst.info.first_entry.as_deref() == Some(&[96]))
+        .unwrap()
+        .sst
+        .id;
+    compact(&db).await;
+    let snapshot = db.snapshot().unwrap();
+    let initial = model.clone();
+    for wave in 0..6 {
+        let tx = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        for _ in 0..40 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let key = (seed % 32) as u8;
+            if seed.is_multiple_of(3) {
+                tx.delete([key]).unwrap();
+                model.remove(&key);
+            } else {
+                let v = Bytes::copy_from_slice(&[wave, key]);
+                tx.put([key], &v).unwrap();
+                model.insert(key, v);
+            }
+        }
+        tx.commit().await.unwrap();
+        flush(&db).await;
+        compact(&db).await;
+        check(&db, &model).await;
+        for (&key, value) in &initial {
+            assert_eq!(snapshot.get([key]).await.unwrap().as_ref(), Some(value));
+        }
+    }
+    drop(snapshot);
+    let admin = Admin::builder(ROOT, store.clone()).build();
+    let mut gc = GarbageCollectorOptions::default();
+    gc.compacted_options.as_mut().unwrap().min_age = Duration::ZERO;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    admin.run_gc_once(gc.clone()).await.unwrap();
+    let path = Path::from(format!("{ROOT}/compacted/{}.sst", cold.value()));
+    store.head(&path).await.unwrap();
+    assert!(db.manifest().compacted()[0]
+        .sst_views()
+        .iter()
+        .any(|v| v.sst.id == cold));
+    db.put([96], b"new").await.unwrap();
+    model.insert(96, Bytes::from_static(b"new"));
+    db.prepare_handoff().await.unwrap();
+    assert!(db.wake_compactor());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!db.manifest().l0().is_empty());
+    db.resume_after_aborted_handoff().await.unwrap();
+    compact(&db).await;
+    db.close().await.unwrap();
+    let db = open(&store).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    admin.run_gc_once(gc).await.unwrap();
+    assert!(matches!(
+        store.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    db.close().await.unwrap();
+    let db = open(&store).await;
+    check(&db, &model).await;
+    let m = db.manifest();
+    let views = m.compacted()[0].sst_views();
+    assert_eq!(
+        views.len(),
+        views.iter().map(|v| v.id).collect::<HashSet<_>>().len()
+    );
+    db.close().await.unwrap();
+}
+
+#[cfg(feature = "compaction_filters")]
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn tenant_filter_runs_on_disjoint_inputs_with_trivial_moves_enabled(#[case] skip_kept: bool) {
+    use slatedb::{
+        CompactionFilter, CompactionFilterDecision, CompactionFilterError,
+        CompactionFilterSupplier, CompactionJobContext, RowEntry,
+    };
+
+    struct TenantFilter(bool);
+
+    #[async_trait::async_trait]
+    impl CompactionFilterSupplier for TenantFilter {
+        fn can_skip_range(&self, first_key: &[u8], _: std::ops::Bound<&[u8]>) -> bool {
+            self.0 && first_key >= b"keep/".as_slice()
+        }
+
+        async fn create_compaction_filter(
+            &self,
+            _: &CompactionJobContext,
+        ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
+            Ok(Box::new(TenantFilter(self.0)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CompactionFilter for TenantFilter {
+        async fn filter(
+            &mut self,
+            entry: &RowEntry,
+        ) -> Result<CompactionFilterDecision, CompactionFilterError> {
+            Ok(if entry.key.starts_with(b"drop/") {
+                CompactionFilterDecision::Drop
+            } else {
+                CompactionFilterDecision::Keep
+            })
+        }
+        async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(InMemory::new());
+    let options = CompactorOptions {
+        quiet_embedded: true,
+        enable_trivial_move: true,
+        poll_interval: Duration::from_secs(3600),
+        worker: Some(CompactionWorkerOptions {
+            min_spliced_sst_size: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let db = Db::builder(ROOT, store.clone())
+        .with_compactor_builder(
+            CompactorBuilder::new(ROOT, store)
+                .with_options(options)
+                .with_scheduler_supplier(Arc::new(MergeAll))
+                .with_compaction_filter_supplier(Arc::new(TenantFilter(skip_kept))),
+        )
+        .build()
+        .await
+        .unwrap();
+    for key in [b"drop/a".as_slice(), b"keep/b"] {
+        db.put(key, b"value").await.unwrap();
+        flush(&db).await;
+    }
+    let kept_sst = db.manifest().l0().front().unwrap().sst.id;
+    compact(&db).await;
+    assert_eq!(
+        db.manifest().compacted()[0].sst_views()[0].sst.id == kept_sst,
+        skip_kept
+    );
+    assert!(db.get(b"drop/a").await.unwrap().is_none());
+    assert_eq!(
+        db.get(b"keep/b").await.unwrap(),
+        Some(Bytes::from_static(b"value"))
+    );
+    db.close().await.unwrap();
+}
