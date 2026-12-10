@@ -1855,7 +1855,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             table_store: store,
             rand: self.rand.clone(),
             stats,
-            worker_stats: WorkerStats::new(recorder, "embedded"),
+            worker_stats: WorkerStats::new(recorder, crate::compactor_state::EMBEDDED_WORKER_ID),
             clock: self.system_clock.clone(),
             merge_operator: self.merge_operator.clone(),
             #[cfg(feature = "compaction_filters")]

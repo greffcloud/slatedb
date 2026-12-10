@@ -2045,16 +2045,9 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// Wakes this database's embedded compactor to poll now rather than at its next
-    /// `poll_interval` tick: it reads the manifest and the compactions, commits finished ones,
-    /// schedules new ones, and validates the ones submitted through
-    /// [`Admin::submit_compaction`](crate::admin::Admin::submit_compaction), applying segment
-    /// drains among them.
-    ///
-    /// Returns once the poll is queued, not done: watch the manifest or the compactions for its
-    /// effects. A poll already queued and not yet started covers this call. Returns `false`, doing
-    /// nothing, when this database runs no embedded compactor (none configured, or one runs
-    /// elsewhere) or it has stopped.
+    /// Queue an immediate poll for the embedded compactor, including admin submissions and drains.
+    /// Watch the manifest or compaction status for the result.
+    /// Returns false if the database has no embedded compactor or the channel has closed.
     pub fn wake_compactor(&self) -> bool {
         let Some(tx) = &self.compactor_tx else {
             return false;
@@ -2062,8 +2055,7 @@ impl Db {
         if tx.is_closed() {
             return false;
         }
-        // Only wakes travel on this channel: one still queued polls after this call.
-        !tx.is_empty() || tx.try_send(CompactorMessage::Wake).is_ok()
+        tx.try_send(CompactorMessage::Wake).is_ok()
     }
 
     /// Begin a new transaction with the specified isolation level.
@@ -2620,6 +2612,32 @@ mod tests {
     use std::time::Duration;
     use tokio::runtime::Runtime;
     use tracing::info;
+
+    #[tokio::test]
+    async fn wake_compactor_queues_a_poll_behind_a_quiet_completion() {
+        let mut db = Db::builder("wake", Arc::new(InMemory::new()))
+            .with_settings(Settings {
+                compactor_options: None,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let finished =
+            CompactorMessage::QuietFinished(ulid::Ulid::new(), Err(SlateDBError::Closed));
+        tx.try_send(finished).unwrap();
+        db.compactor_tx = Some(tx);
+        assert!(db.wake_compactor());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CompactorMessage::QuietFinished(..))
+        ));
+        assert!(matches!(rx.try_recv(), Ok(CompactorMessage::Wake)));
+        rx.close();
+        assert!(!db.wake_compactor());
+        db.close().await.unwrap();
+    }
 
     fn object_store_labels(
         component: &'static str,

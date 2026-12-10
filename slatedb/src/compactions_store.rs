@@ -31,7 +31,7 @@ pub(crate) struct StoredCompactions {
 impl StoredCompactions {
     fn new(inner: SimpleTransactionalObject<Compactions>) -> Self {
         Self {
-            inner: inner.with_invariants(compactions_invariants()),
+            inner: inner.with_invariants(compactions_invariants(false)),
         }
     }
 
@@ -143,7 +143,9 @@ impl FenceableCompactions {
         compactor_epoch: u64,
     ) -> Result<Self, SlateDBError> {
         let fr = FenceableTransactionalObject::init_with_epoch(
-            stored_compactions.inner,
+            stored_compactions
+                .inner
+                .with_invariants(compactions_invariants(true)),
             compactions_update_timeout,
             system_clock,
             compactor_epoch,

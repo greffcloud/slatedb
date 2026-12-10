@@ -11,11 +11,14 @@
 //! compactor fencing logic elsewhere in the codebase.
 use std::sync::Arc;
 use std::time::Duration;
+use ulid::Ulid;
 
 use log::{debug, info};
 
 use crate::compactions_store::{CompactionsStore, FenceableCompactions, StoredCompactions};
-use crate::compactor_state::{CompactionStatus, CompactorState, VersionedCompactions};
+use crate::compactor_state::{
+    CompactionStatus, CompactorState, VersionedCompactions, EMBEDDED_WORKER_ID,
+};
 use crate::config::{CheckpointOptions, CompactorOptions};
 use crate::error::SlateDBError;
 use crate::manifest::store::{FenceableManifest, ManifestStore, StoredManifest};
@@ -23,6 +26,7 @@ use crate::manifest::VersionedManifest;
 use crate::utils::IdGenerator;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::DbRand;
+use slatedb_txn_obj::TransactionalObject;
 
 /// A read-only view of compactor state suitable for consumers like GC.
 ///
@@ -149,20 +153,25 @@ impl CompactorStateWriter {
         let dirty_compactions = loop {
             let mut dirty_compactions = compactions.prepare_dirty()?;
             let mut changed = false;
-            // Reset unclaimed scheduled compactions back to submitted on restart.
-            // Scheduled compactions have no worker yet, so they always reset.
-            // Stale Running compactions are left alone here: reclaim_stale_workers
-            // reclaims them on the first tick (and before scheduling), so handling
-            // them at startup too would just duplicate that logic.
+            // External workers can resume their claims across coordinator restarts.
             dirty_compactions.value.iter_mut().for_each(|c| {
-                if matches!(c.status(), CompactionStatus::Scheduled) {
+                if c.running()
+                    && c.worker()
+                        .is_some_and(|w| w.worker_id == EMBEDDED_WORKER_ID)
+                {
+                    // This coordinator fenced the process that owned this in-memory output.
+                    c.set_status(CompactionStatus::Failed);
+                    changed = true;
+                } else if matches!(c.status(), CompactionStatus::Scheduled) {
                     c.set_status(CompactionStatus::Submitted);
                     c.set_worker(None);
                     changed = true;
                 }
             });
             let before_retain = dirty_compactions.value.iter().count();
-            dirty_compactions.value.retain_active_and_last_finished();
+            dirty_compactions
+                .value
+                .retain_active_and_last_finished(None);
             if dirty_compactions.value.iter().count() != before_retain {
                 changed = true;
             }
@@ -274,37 +283,19 @@ impl CompactorStateWriter {
         self.manifest.manifest().0
     }
 
-    /// The first concurrent admin submission can advance the legacy GC cutoff.
-    /// Before a terminal job pins that cutoff, commit against the exact input manifest.
-    /// A competing writer forces a retry through the durable job protocol.
-    pub(crate) async fn try_finish_unanchored(
-        &mut self,
-        job: &crate::compactor_state::Compaction,
-        output: crate::db_state::SortedRun,
-        version: u64,
-        floor: u64,
-    ) -> Result<bool, SlateDBError> {
-        if self.manifest_version() != version {
-            return Ok(false);
-        }
-        let checkpoint = self.checkpoint_inputs().await?;
-        if checkpoint.manifest_id != version + 1 {
-            return Ok(false);
-        }
-        let mut next = CompactorState::new(
-            self.manifest.prepare_dirty()?,
-            self.state.compactions().clone(),
-        );
-        next.add_compaction(job.clone())?;
-        next.finish_quiet_compaction(job.id(), output, floor);
-        match self.manifest.update(next.manifest().clone()).await {
-            Ok(()) => {
-                self.state = next;
-                Ok(true)
-            }
-            Err(err) if err.is_sequenced_write_conflict() => Ok(false),
-            Err(err) => Err(err),
-        }
+    /// Update the floor without creating an input checkpoint. This change retires no SSTs.
+    pub(crate) async fn write_quiet_floor(&mut self, floor: u64) -> Result<(), SlateDBError> {
+        self.manifest
+            .maybe_apply_update(|manifest| {
+                let mut dirty = manifest.prepare_dirty()?;
+                dirty.value.quiet_compaction_floor_ms = floor;
+                Ok(Some(dirty))
+            })
+            .await?;
+        self.state.set_quiet_floor(floor);
+        self.state
+            .merge_remote_manifest(self.manifest.prepare_dirty()?);
+        Ok(())
     }
 
     async fn checkpoint_inputs(&mut self) -> Result<crate::Checkpoint, SlateDBError> {
@@ -363,8 +354,16 @@ impl CompactorStateWriter {
     /// - `Ok(())` when compactions are successfully written.
     /// - `SlateDBError` if an unrecoverable error occurs.
     pub(crate) async fn write_compactions_safely(&mut self) -> Result<(), SlateDBError> {
+        self.write_compactions_retaining(None).await
+    }
+
+    /// Keep the local outcome visible even when a more recent drain finished first.
+    pub(crate) async fn write_compactions_retaining(
+        &mut self,
+        just_finished: Option<Ulid>,
+    ) -> Result<(), SlateDBError> {
         let mut desired_value = self.state.compactions().value.clone();
-        desired_value.retain_active_and_last_finished();
+        desired_value.retain_active_and_last_finished(just_finished);
         loop {
             let mut dirty_compactions = self.compactions.prepare_dirty()?;
             dirty_compactions.value = desired_value.clone();
@@ -382,7 +381,7 @@ impl CompactorStateWriter {
                     // for the same ids from being resurrected.
                     self.load_compactions().await?;
                     desired_value = self.state.compactions().value.clone();
-                    desired_value.retain_active_and_last_finished();
+                    desired_value.retain_active_and_last_finished(just_finished);
                 }
                 Err(err) => return Err(err),
             }
@@ -750,14 +749,8 @@ mod tests {
         assert_eq!(compaction.ctx(), job_ctx.as_ref());
     }
 
-    /// `CompactorStateWriter::new` no longer reclaims stale `Running`
-    /// compactions on restart — that moved to `reclaim_stale_workers`, which
-    /// runs on the first tick (covered by `test_reclaim_stale_running_compaction`
-    /// and `test_does_not_reclaim_fresh_running_compaction` in compactor.rs). So
-    /// `new` must leave every `Running` compaction untouched, stale or fresh, and
-    /// only reset `Scheduled` entries.
     #[tokio::test]
-    async fn test_new_preserves_running_compactions() {
+    async fn restart_preserves_remote_claims_and_fails_abandoned_local_claims() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let manifest_store = Arc::new(ManifestStore::new(
             &Path::from(ROOT),
@@ -788,6 +781,7 @@ mod tests {
         // fresh: heartbeat at "now" (age 0). stale: heartbeat well past timeout.
         let fresh_id = Ulid::from_parts(1, 0);
         let stale_id = Ulid::from_parts(2, 0);
+        let local_id = Ulid::from_parts(3, 0);
         let stale_hb_ms = now_ms - (timeout_ms * 2);
 
         let mut stored_compactions = StoredCompactions::create(compactions_store.clone(), 0)
@@ -807,6 +801,11 @@ mod tests {
                     stale_hb_ms,
                 ))),
         );
+        dirty.value.insert(
+            Compaction::new(local_id, CompactionSpec::new(vec![], 0))
+                .with_status(CompactionStatus::Running)
+                .with_worker(Some(WorkerSpec::new(EMBEDDED_WORKER_ID.to_owned(), now_ms))),
+        );
         stored_compactions.update(dirty).await.unwrap();
 
         let rand = Arc::new(DbRand::new(7));
@@ -823,7 +822,10 @@ mod tests {
 
         let compactions = &writer.state.compactions().value;
 
-        // new() leaves the live worker undisturbed.
+        assert_eq!(
+            compactions.get(&local_id).unwrap().status(),
+            CompactionStatus::Failed
+        );
         let fresh = compactions
             .get(&fresh_id)
             .expect("missing fresh compaction");
@@ -1224,12 +1226,11 @@ mod tests {
         let wait_for = gated.put_opts_gate.arrivals() + 2;
         gated.put_opts_gate.close();
         gated.put_opts_gate.admit(1);
-        let version = writer.manifest_version();
-        let task = tokio::spawn(async move {
-            writer
-                .try_finish_unanchored(&job, output, version, job.id().timestamp_ms())
-                .await
-        });
+        writer.state.add_compaction(job.clone()).unwrap();
+        writer
+            .state
+            .finish_quiet_compaction(job.id(), output, job.id().timestamp_ms());
+        let task = tokio::spawn(async move { writer.write_manifest_safely().await });
         gated.put_opts_gate.wait_for_arrivals(wait_for).await;
         if abort {
             task.abort();
@@ -1242,15 +1243,24 @@ mod tests {
                 .await
                 .unwrap();
             gated.put_opts_gate.release();
-            assert!(!task.await.unwrap().unwrap());
+            task.await.unwrap().unwrap();
         }
         let reopened = CompactorStateWriter::new(manifests, jobs, clock, &opts, rand, None)
             .await
             .unwrap();
         let state = reopened.state.db_state();
-        assert_eq!(state.tree.l0.front(), Some(&view));
-        assert!(state.tree.compacted.is_empty());
-        assert_eq!(reopened.state.manifest().value.quiet_compaction_floor_ms, 0);
+        if abort {
+            assert_eq!(state.tree.l0.front(), Some(&view));
+            assert!(state.tree.compacted.is_empty());
+            assert_eq!(reopened.state.manifest().value.quiet_compaction_floor_ms, 0);
+        } else {
+            assert!(state.tree.l0.is_empty());
+            assert_eq!(state.tree.compacted[0].sst_views(), &[view]);
+            assert_eq!(
+                reopened.state.manifest().value.quiet_compaction_floor_ms,
+                job.id().timestamp_ms()
+            );
+        }
     }
 
     #[tokio::test]

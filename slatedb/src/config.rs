@@ -1446,7 +1446,8 @@ pub struct CompactorOptions {
 
     /// Run scheduler jobs in the embedded worker. Both concurrency limits apply.
     /// External submissions and experimental incremental compaction use the distributed protocol.
-    /// The coordinator checks for external submissions every 30 seconds on its regular poll.
+    /// The coordinator checks for submissions at the poll interval, limited to 1 through 30 seconds.
+    /// Use the same or a newer GC version when running a separate collector with this mode.
     /// Call [`Db::wake_compactor`](crate::Db::wake_compactor) for immediate discovery.
     /// Handoff waits for active local jobs. A restart plans local work from the manifest.
     #[serde(default)]

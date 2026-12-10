@@ -16,6 +16,8 @@ use crate::subcompaction::{Subcompaction, SubcompactionStatus};
 use slatedb_common::DbRand;
 use slatedb_txn_obj::DirtyObject;
 
+pub(crate) const EMBEDDED_WORKER_ID: &str = "embedded";
+
 /// Identifier for a compaction input source.
 ///
 /// A `SourceId` distinguishes between two kinds of inputs a compaction can read:
@@ -462,7 +464,7 @@ pub struct Compaction {
     ///
     /// This is tracked only in memory at the moment.
     status: CompactionStatus,
-    /// The output of compaction. Only valid in Compacted state
+    /// Final output handles. A failed embedded job records only its new physical SSTs for GC.
     output_ssts: Vec<SsTableHandle>,
     /// The worker that has claimed this compaction. `None` means the
     /// compaction is unclaimed (only valid when `status == Submitted`).
@@ -501,6 +503,11 @@ impl Compaction {
     pub(crate) fn with_output_ssts(mut self, output_ssts: Vec<SsTableHandle>) -> Self {
         self.output_ssts = output_ssts;
         self
+    }
+
+    pub(crate) fn fail_with_output(&mut self, new_ssts: Vec<SsTableHandle>) {
+        self.set_status(CompactionStatus::Failed);
+        self.output_ssts = new_ssts;
     }
 
     /// Returns all sorted run sources for this compaction. Sources are looked
@@ -869,7 +876,7 @@ impl Compactions {
     }
 
     /// Keeps the most recently finished compaction and any active compactions, and removes others.
-    pub(crate) fn retain_active_and_last_finished(&mut self) {
+    pub(crate) fn retain_active_and_last_finished(&mut self, just_finished: Option<Ulid>) {
         let latest_finished = self
             .core
             .recent_compactions
@@ -883,9 +890,9 @@ impl Compactions {
             })
             .max();
 
-        self.core
-            .recent_compactions
-            .retain(|id, compaction| compaction.active() || Some(id) == latest_finished.as_ref());
+        self.core.recent_compactions.retain(|id, compaction| {
+            compaction.active() || Some(*id) == latest_finished || Some(*id) == just_finished
+        });
     }
 }
 
@@ -1166,6 +1173,15 @@ impl CompactorState {
         {
             f(compaction);
         }
+    }
+
+    /// Publish a claim that the coordinator already admitted before it discovered remote work.
+    pub(crate) fn track_local_job(&mut self, job: Compaction) {
+        self.compactions.value.insert(job);
+    }
+
+    pub(crate) fn set_quiet_floor(&mut self, floor: u64) {
+        self.manifest.value.quiet_compaction_floor_ms = floor;
     }
 
     pub(crate) fn finish_quiet_compaction(&mut self, id: Ulid, output: SortedRun, floor: u64) {
@@ -1609,7 +1625,7 @@ mod tests {
         ));
         compactions.insert(compaction_with_status(active, CompactionStatus::Submitted));
 
-        compactions.retain_active_and_last_finished();
+        compactions.retain_active_and_last_finished(None);
 
         assert!(compactions.contains(&active));
         assert!(compactions.contains(&latest_finished));
@@ -1651,7 +1667,7 @@ mod tests {
         compactions.insert(compaction_with_status(middle, CompactionStatus::Failed));
         compactions.insert(compaction_with_status(newest, CompactionStatus::Completed));
 
-        compactions.retain_active_and_last_finished();
+        compactions.retain_active_and_last_finished(None);
 
         assert!(!compactions.contains(&older));
         assert!(!compactions.contains(&middle));
@@ -1670,7 +1686,7 @@ mod tests {
         ));
         compactions.insert(compaction_with_status(running, CompactionStatus::Running));
 
-        compactions.retain_active_and_last_finished();
+        compactions.retain_active_and_last_finished(None);
 
         assert!(compactions.contains(&submitted));
         assert!(compactions.contains(&running));

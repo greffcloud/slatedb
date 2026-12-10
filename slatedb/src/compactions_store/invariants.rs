@@ -6,19 +6,32 @@ use std::sync::Arc;
 use slatedb_txn_obj::Invariant;
 use ulid::Ulid;
 
-use crate::compactor_state::{Compaction, Compactions};
+use crate::compactor_state::{Compaction, Compactions, EMBEDDED_WORKER_ID};
 use crate::error::SlateDBError;
 
 /// Rejects a new job with a timestamp below the current job watermark.
-pub(crate) fn compaction_job_id_cutoff(
+fn compaction_job_id_cutoff(
     dirty: &Compactions,
     current: &Compactions,
+    coordinator: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let Some(watermark) = current.iter().map(|job| job.id().timestamp_ms()).max() else {
         return Ok(());
     };
 
     for job in dirty.iter() {
+        // Only the fenced coordinator imports jobs already protected by the manifest floor.
+        // Their original start IDs can precede the submission that made them durable.
+        if coordinator
+            && job.running()
+            && job
+                .worker()
+                .is_some_and(|w| w.worker_id == EMBEDDED_WORKER_ID)
+            && job.ctx().is_none()
+            && job.output_ssts().is_empty()
+        {
+            continue;
+        }
         let job_id = job.id();
         if current.get(&job_id).is_none() && job_id.timestamp_ms() < watermark {
             return Err(Box::new(SlateDBError::InvalidClockTick {
@@ -67,9 +80,9 @@ fn output_sst_ids(job: &Compaction) -> Vec<Ulid> {
 }
 
 /// The RFC-0029 invariants that run before each `.compactions` update.
-pub(crate) fn compactions_invariants() -> Vec<Invariant<Compactions>> {
+pub(crate) fn compactions_invariants(coordinator: bool) -> Vec<Invariant<Compactions>> {
     vec![
-        Arc::new(compaction_job_id_cutoff),
+        Arc::new(move |dirty, current| compaction_job_id_cutoff(dirty, current, coordinator)),
         Arc::new(sorted_run_ulid_cutoff),
     ]
 }
@@ -89,7 +102,7 @@ mod tests {
         let current = compactions([current_job.clone()]);
         let dirty = compactions([current_job, compaction(50, 0)]);
 
-        assert_invalid_clock_tick(compaction_job_id_cutoff(&dirty, &current), 100, 50);
+        assert_invalid_clock_tick(compaction_job_id_cutoff(&dirty, &current, false), 100, 50);
     }
 
     #[test]
@@ -98,7 +111,7 @@ mod tests {
         let current = compactions([current_job.clone()]);
         let dirty = compactions([current_job, compaction(100, 0)]);
 
-        compaction_job_id_cutoff(&dirty, &current).unwrap();
+        compaction_job_id_cutoff(&dirty, &current, false).unwrap();
     }
 
     #[test]
@@ -108,7 +121,21 @@ mod tests {
         let current = compactions([older_job.clone(), newest_job.clone()]);
         let dirty = compactions([older_job, newest_job, compaction(101, 0)]);
 
-        compaction_job_id_cutoff(&dirty, &current).unwrap();
+        compaction_job_id_cutoff(&dirty, &current, false).unwrap();
+    }
+
+    #[test]
+    fn only_the_coordinator_can_materialize_an_older_local_claim() {
+        use crate::compactor_state::{CompactionStatus, WorkerSpec};
+        let current = compactions([compaction(100, 0)]);
+        let local = compaction(50, 0)
+            .with_status(CompactionStatus::Running)
+            .with_worker(Some(WorkerSpec::new(EMBEDDED_WORKER_ID.to_owned(), 100)));
+        let dirty = compactions([local.clone()]);
+        compaction_job_id_cutoff(&dirty, &current, true).unwrap();
+        assert_invalid_clock_tick(compaction_job_id_cutoff(&dirty, &current, false), 100, 50);
+        let dirty = compactions([local.with_output_ssts(vec![output_sst(80, 0)])]);
+        assert_invalid_clock_tick(compaction_job_id_cutoff(&dirty, &current, true), 100, 50);
     }
 
     #[test]

@@ -283,6 +283,7 @@ pub(crate) enum CompactorMessage {
     /// Ticker-triggered message to refresh the manifest and schedule compactions.
     PollManifest,
     Wake,
+    CheckExternalState,
     QuietFinished(Ulid, Result<SortedRun, SlateDBError>),
     /// Fast ticker to commit any `Compacted` entries written by workers without
     /// waiting for the full `poll_interval` cycle.
@@ -588,8 +589,10 @@ pub(crate) struct CompactorEventHandler {
     pub(crate) quiet: Option<Arc<QuietExecutor>>,
     compactions_store: Arc<CompactionsStore>,
     local_jobs: HashMap<Ulid, LocalJob>,
+    paused_results: Vec<(Ulid, Result<SortedRun, SlateDBError>)>,
     latest_finished_ms: u64,
     last_admin_poll: Option<chrono::DateTime<chrono::Utc>>,
+    last_external_manifest_poll: chrono::DateTime<chrono::Utc>,
     state_writer: CompactorStateWriter,
     options: Arc<CompactorOptions>,
     scheduler: Arc<dyn CompactionScheduler + Send + Sync>,
@@ -621,13 +624,9 @@ pub(crate) struct CompactorEventHandler {
 #[async_trait]
 impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
-        vec![
+        let mut tickers = vec![
             MessageTickerDef::new(
-                if self.quiet.is_some() {
-                    self.options.poll_interval.min(EXTERNAL_POLL_INTERVAL)
-                } else {
-                    self.options.poll_interval
-                },
+                self.options.poll_interval,
                 Box::new(|| CompactorMessage::PollManifest),
             ),
             MessageTickerDef::new(
@@ -638,14 +637,14 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                 self.options.commit_compacted_interval,
                 Box::new(|| CompactorMessage::CommitCompacted),
             ),
-        ]
-    }
-
-    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CompactorMessage>>> {
-        self.quiet
-            .iter()
-            .map(|q| q.updates.notifier(|_| CompactorMessage::PollManifest))
-            .collect()
+        ];
+        if self.quiet.is_some() && self.options.poll_interval != EXTERNAL_POLL_INTERVAL {
+            tickers.push(MessageTickerDef::new(
+                EXTERNAL_POLL_INTERVAL,
+                Box::new(|| CompactorMessage::CheckExternalState),
+            ));
+        }
+        tickers
     }
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
@@ -654,8 +653,8 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
             match gate.try_enter().await {
                 Some(guard) => Some(guard),
                 None => {
-                    if let CompactorMessage::QuietFinished(id, _) = message {
-                        self.local_jobs.remove(&id);
+                    if let CompactorMessage::QuietFinished(id, result) = message {
+                        self.paused_results.push((id, result));
                     }
                     return Ok(());
                 }
@@ -663,6 +662,9 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
         } else {
             None
         };
+        for (id, result) in std::mem::take(&mut self.paused_results) {
+            self.finish_local(id, result).await?;
+        }
         match message {
             CompactorMessage::QuietFinished(id, result) => self.finish_local(id, result).await?,
             CompactorMessage::LogStats => self.handle_log_ticker(),
@@ -670,7 +672,22 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                 self.last_admin_poll = None;
                 self.handle_ticker().await?;
             }
-            CompactorMessage::PollManifest => self.handle_ticker().await?,
+            CompactorMessage::CheckExternalState => {
+                let quiet = self
+                    .quiet
+                    .clone()
+                    .expect("only quiet coordinators check external state");
+                self.refresh_quiet_state(&quiet).await?;
+            }
+            CompactorMessage::PollManifest => {
+                // An explicit wake between ticks must not delay the next regular admin poll.
+                if (Duration::from_secs(1)..=EXTERNAL_POLL_INTERVAL)
+                    .contains(&self.options.poll_interval)
+                {
+                    self.last_admin_poll = None;
+                }
+                self.handle_ticker().await?;
+            }
             CompactorMessage::CommitCompacted => {
                 // A remote worker can only produce a new Compacted result for a
                 // job the coordinator already tracks as active. When there are no
@@ -684,6 +701,13 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
             }
         }
         if let Some(quiet) = &self.quiet {
+            let scheduled = self
+                .state()
+                .compactions_with_status(&[CompactionStatus::Scheduled])
+                .any(|job| !self.local_jobs.contains_key(&job.id()));
+            quiet
+                .poll_worker
+                .store(scheduled, std::sync::atomic::Ordering::Release);
             quiet.updates.publish(self.state_writer.manifest_version());
         }
         Ok(())
@@ -779,15 +803,6 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
         }
     }
 
-    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CompactorMessage>>> {
-        match self {
-            Self::Ready(handler) => handler.notifiers(),
-            Self::Uninitialized(_) => {
-                unreachable!("MessageDispatcher calls init before notifiers")
-            }
-        }
-    }
-
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
         match self {
             Self::Ready(handler) => handler.handle(message).await,
@@ -836,8 +851,10 @@ impl CompactorEventHandler {
             quiet: None,
             compactions_store,
             local_jobs: HashMap::new(),
+            paused_results: Vec::new(),
             latest_finished_ms: 0,
             last_admin_poll: None,
+            last_external_manifest_poll: system_clock.now(),
             state_writer,
             options,
             scheduler,
@@ -883,7 +900,7 @@ impl CompactorEventHandler {
         for compaction in self
             .state()
             .active_compactions()
-            .chain(self.local_jobs.values().map(|local| &local.job))
+            .chain(self.unmaterialized_jobs())
             .filter(|c| c.status() != CompactionStatus::Compacted)
         {
             let Some(estimated_source_bytes) =
@@ -979,7 +996,11 @@ impl CompactorEventHandler {
     /// Handles a polling tick by refreshing compactions and the manifest, then possibly scheduling compactions.
     async fn handle_ticker(&mut self) -> Result<(), SlateDBError> {
         if let Some(quiet) = self.quiet.clone() {
-            return self.handle_quiet_tick(&quiet).await;
+            self.refresh_quiet_state(&quiet).await?;
+            if self.state().active_compactions().next().is_none() {
+                self.schedule_local(&quiet).await?;
+            }
+            return Ok(());
         }
         self.state_writer.refresh().await?;
         self.reclaim_stale_workers().await?;
@@ -990,13 +1011,22 @@ impl CompactorEventHandler {
         Ok(())
     }
 
-    async fn handle_quiet_tick(&mut self, quiet: &Arc<QuietExecutor>) -> Result<(), SlateDBError> {
-        use std::sync::atomic::Ordering;
+    async fn refresh_quiet_state(
+        &mut self,
+        quiet: &Arc<QuietExecutor>,
+    ) -> Result<(), SlateDBError> {
         let active = self.state().active_compactions().next().is_some();
         let now = self.system_clock.now();
+        let elapsed = |last: chrono::DateTime<chrono::Utc>, interval| {
+            (now - last).to_std().ok().is_none_or(|age| age >= interval)
+        };
+        let admin_interval = self
+            .options
+            .poll_interval
+            .clamp(Duration::from_secs(1), EXTERNAL_POLL_INTERVAL);
         let check_admin = self
             .last_admin_poll
-            .is_none_or(|t| now - t >= chrono::TimeDelta::seconds(30));
+            .is_none_or(|t| elapsed(t, admin_interval));
         let mut refresh = active;
         if check_admin {
             let current: u64 = self.state().compactions().id.into();
@@ -1011,20 +1041,24 @@ impl CompactorEventHandler {
             self.state_writer.load_compactions().await?;
         }
         let version: u64 = self.state().manifest().id.into();
-        if refresh || check_admin || quiet.updates.version() > version {
+        if refresh
+            || quiet.updates.version() > version
+            || elapsed(self.last_external_manifest_poll, EXTERNAL_POLL_INTERVAL)
+        {
             self.state_writer.load_manifest().await?;
+            self.last_external_manifest_poll = now;
         }
         if self.state().active_compactions().next().is_some() {
-            // A durable completion can replace the terminal watermark used by older collectors.
-            self.cancel_local_jobs().await;
-            quiet.poll_worker.store(true, Ordering::Release);
-            self.reclaim_stale_workers().await?;
-            self.commit_compacted_entries().await?;
-            self.maybe_validate_submitted_compactions().await?;
-            return Ok(());
+            self.service_durable_jobs().await?;
         }
-        quiet.poll_worker.store(false, Ordering::Release);
-        self.schedule_local(quiet).await
+        Ok(())
+    }
+
+    async fn service_durable_jobs(&mut self) -> Result<(), SlateDBError> {
+        self.materialize_local_jobs().await?;
+        self.reclaim_stale_workers().await?;
+        self.commit_compacted_entries().await?;
+        self.maybe_validate_submitted_compactions().await
     }
 
     /// Reclaims `Running` compactions whose workers have not emitted a heartbeat
@@ -1047,6 +1081,7 @@ impl CompactorEventHandler {
         let stale: Vec<(Ulid, Option<String>)> = self
             .state()
             .compactions_with_status(&[CompactionStatus::Running])
+            .filter(|c| !self.local_jobs.contains_key(&c.id()))
             .filter(|c| match c.worker() {
                 Some(w) => now_ms.saturating_sub(w.last_heartbeat_ms) > timeout_ms,
                 None => true,
@@ -1414,6 +1449,16 @@ impl CompactorEventHandler {
     /// - Scheduler-specific policy via [`CompactionScheduler::validate_compaction`]
     fn validate_compaction(&self, compaction: &Compaction) -> Result<(), SlateDBError> {
         let spec = compaction.spec();
+        // An admin may submit a tiered job before its competing local claim becomes durable.
+        if compaction.status() == CompactionStatus::Submitted
+            && !spec.is_drain()
+            && self
+                .local_jobs
+                .values()
+                .any(|local| quiet::conflicts(spec, local.job.spec()))
+        {
+            return Err(SlateDBError::InvalidCompaction);
+        }
         // Validate compaction sources exist
         if spec.sources().is_empty() {
             warn!("submitted compaction is empty: {:?}", spec.sources());
@@ -1511,7 +1556,11 @@ impl CompactorEventHandler {
             let active_l0_in_same_segment = self
                 .state()
                 .compactions_with_status(&[CompactionStatus::Scheduled, CompactionStatus::Running])
-                .any(|c| c.spec().has_l0_sources() && c.spec().segment() == target_segment);
+                .any(|c| {
+                    c.id() != compaction.id()
+                        && c.spec().has_l0_sources()
+                        && c.spec().segment() == target_segment
+                });
             if active_l0_in_same_segment {
                 warn!(
                     "rejected compaction: parallel L0 compaction already active in segment {:?}",
@@ -1789,7 +1838,7 @@ impl CompactorEventHandler {
         let compactions = self
             .state()
             .active_compactions()
-            .chain(self.local_jobs.values().map(|local| &local.job));
+            .chain(self.unmaterialized_jobs());
         for compaction in compactions {
             if log::log_enabled!(log::Level::Debug) {
                 debug!("in-flight compaction [compaction={:?}]", compaction);

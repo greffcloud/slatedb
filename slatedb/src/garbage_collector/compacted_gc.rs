@@ -1,6 +1,6 @@
 use crate::{
     compactions_store::CompactionsStore,
-    compactor_state::VersionedCompactions,
+    compactor_state::{CompactionStatus, VersionedCompactions, EMBEDDED_WORKER_ID},
     compactor_state_protocols::CompactorStateReader,
     config::GarbageCollectorDirectoryOptions,
     db_state::SsTableId,
@@ -219,15 +219,30 @@ impl GcTask for CompactedGcTask {
             manifest,
         } = view.manifest;
         let mut compaction_low_watermark_dt = Self::compaction_low_watermark_dt(&compactions);
-        if compactions.as_ref().is_some_and(|state| {
-            state.compactor_epoch() == manifest.compactor_epoch
-                && state.recent_compactions().all(|job| !job.active())
+        let mut rejected_outputs = HashSet::new();
+        if let Some(state) = compactions.as_ref().filter(|s| {
+            s.compactor_epoch() == manifest.compactor_epoch
+                && manifest.quiet_compaction_floor_ms > 0
         }) {
             if let Some(floor) = i64::try_from(manifest.quiet_compaction_floor_ms)
                 .ok()
                 .and_then(DateTime::from_timestamp_millis)
             {
-                compaction_low_watermark_dt = compaction_low_watermark_dt.max(floor);
+                // An admin can submit work before the coordinator records its local jobs.
+                compaction_low_watermark_dt = if state.recent_compactions().any(|job| job.active())
+                {
+                    compaction_low_watermark_dt.min(floor)
+                } else {
+                    compaction_low_watermark_dt.max(floor)
+                };
+                for job in state.recent_compactions().filter(|job| {
+                    job.status() == CompactionStatus::Failed
+                        && job
+                            .worker()
+                            .is_some_and(|w| w.worker_id == EMBEDDED_WORKER_ID)
+                }) {
+                    rejected_outputs.extend(job.output_ssts().into_iter().map(|sst| sst.id));
+                }
             }
         }
         let active_ssts = self
@@ -241,9 +256,8 @@ impl GcTask for CompactedGcTask {
         let newest_l0_dt = newest_l0_dt(&manifest);
         // Take the minimum of the configured min age, the compaction low watermark, and the most
         // recent SST in the manifest. This is the true upper-limit for SSTs that may be deleted.
-        let cutoff_dt = configured_min_age_dt
-            .min(compaction_low_watermark_dt)
-            .min(newest_l0_dt);
+        let compaction_cutoff = configured_min_age_dt.min(compaction_low_watermark_dt);
+        let cutoff_dt = compaction_cutoff.min(newest_l0_dt);
         log::debug!(
             "calculated compacted SST GC cutoff [cutoff_dt={:?}, configured_min_age_dt={:?}, compaction_low_watermark_dt={:?}, most_recent_sst_dt={:?}]",
             cutoff_dt,
@@ -253,8 +267,12 @@ impl GcTask for CompactedGcTask {
         );
         let ssts_to_delete = inventory
             .into_iter()
-            // Filter out SSTs that were more recently created than the cutoff_dt
-            .filter(|sst| DateTime::<Utc>::from(sst.id.value().datetime()) < cutoff_dt)
+            .filter(|sst| {
+                let timestamp = DateTime::<Utc>::from(sst.id.value().datetime());
+                // The coordinator identified these outputs. They cannot be unpublished writer L0s.
+                timestamp < cutoff_dt
+                    || (timestamp < compaction_cutoff && rejected_outputs.contains(&sst.id))
+            })
             // Filter out SSTs that are active in the manifest (including actively checkpointed SSTs)
             .filter(|sst| !active_ssts.contains(&sst.id))
             .collect::<Vec<_>>();
@@ -506,8 +524,14 @@ mod tests {
         assert_eq!(remaining, vec![id_manifest, id_newer]);
     }
 
+    #[rstest::rstest]
+    #[case(4_000, 2_000)]
+    #[case(2_000, 2_500)]
     #[tokio::test]
-    async fn test_compacted_gc_respects_compaction_barrier() {
+    async fn test_compacted_gc_respects_compaction_barrier(
+        #[case] quiet_floor: u64,
+        #[case] durable_start: u64,
+    ) {
         // Object stores and table store
         let main_store = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
@@ -560,20 +584,20 @@ mod tests {
         // low watermark (2_000ms) becomes the effective cutoff (see below).
         let mut dirty = stored_manifest.prepare_dirty().unwrap();
         // A resumed distributed job still protects its files after a quiet commit.
-        dirty.value.quiet_compaction_floor_ms = 4_000;
+        dirty.value.quiet_compaction_floor_ms = quiet_floor;
         Arc::make_mut(&mut dirty.value.core.tree)
             .l0
             .push_back(SsTableView::identity(active_handle));
         stored_manifest.update(dirty).await.unwrap();
 
-        // Persist a running compaction with a start time at 2_000ms to act as the GC barrier.
+        // A newer submission can appear before GC sees the original local job.
         let mut stored_compactions =
             StoredCompactions::create(compactions_store.clone(), compactor_epoch)
                 .await
                 .unwrap();
         let mut compactions_dirty = stored_compactions.prepare_dirty().unwrap();
         compactions_dirty.value.insert(Compaction::new(
-            ulid::Ulid::from_parts(2_000, 0),
+            ulid::Ulid::from_parts(durable_start, 0),
             CompactionSpec::new(vec![SourceId::SortedRun(0)], 0),
         ));
         stored_compactions.update(compactions_dirty).await.unwrap();

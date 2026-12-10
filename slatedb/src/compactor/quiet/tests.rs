@@ -1,13 +1,17 @@
 use super::*;
 use crate::admin::Admin;
+#[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::*;
-use crate::config::{
-    CompactionWorkerOptions, FlushOptions, FlushType, GarbageCollectorOptions, Settings,
-};
-use crate::{Db, PrefixExtractor, PrefixTarget, RowEntry};
+#[cfg(feature = "compaction_filters")]
+use crate::config::CompactionWorkerOptions;
+use crate::config::{FlushOptions, FlushType, GarbageCollectorOptions, Settings};
+#[cfg(feature = "compaction_filters")]
+use crate::RowEntry;
+use crate::{Db, PrefixExtractor, PrefixTarget};
 use object_store::memory::InMemory;
 use object_store::ObjectStoreExt;
 use parking_lot::Mutex;
+#[cfg(feature = "compaction_filters")]
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Default)]
@@ -38,12 +42,15 @@ impl PrefixExtractor for Prefix {
     }
 }
 
+#[cfg(feature = "compaction_filters")]
 struct PauseFirst {
     entered: Semaphore,
     release: Semaphore,
 }
 
+#[cfg(feature = "compaction_filters")]
 struct Keep;
+#[cfg(feature = "compaction_filters")]
 #[async_trait]
 impl CompactionFilter for Keep {
     async fn filter(
@@ -57,6 +64,7 @@ impl CompactionFilter for Keep {
     }
 }
 
+#[cfg(feature = "compaction_filters")]
 #[async_trait]
 impl CompactionFilterSupplier for PauseFirst {
     async fn create_compaction_filter(
@@ -96,6 +104,7 @@ fn spec(db: &Db, prefix: &'static [u8], dest: Option<u32>) -> CompactionSpec {
     }
 }
 
+#[cfg(feature = "compaction_filters")]
 async fn drain(db: &Db, admin: &Admin, prefix: &'static [u8]) {
     let job = admin
         .submit_compaction(spec(db, prefix, None))
@@ -115,6 +124,7 @@ async fn drain(db: &Db, admin: &Admin, prefix: &'static [u8]) {
     }
 }
 
+#[cfg(feature = "compaction_filters")]
 #[rstest::rstest]
 #[case("gc")]
 #[case("unanchored")]
@@ -341,4 +351,381 @@ async fn idle_ticks_skip_gets_and_discover_an_external_checkpoint() {
     .expect("the periodic check must observe the writer fence");
     let _ = db.close().await;
     successor.close().await.unwrap();
+}
+
+struct UploadRace {
+    db: Db,
+    admin: Admin,
+    store: Arc<InMemory>,
+    uploads: Arc<crate::test_utils::GatedObjectStore>,
+    scheduler: Scheduler,
+}
+
+impl UploadRace {
+    async fn new() -> Self {
+        let root = "quiet-upload";
+        let store = Arc::new(InMemory::new());
+        // Only the compactor's table store uses this gate. Manifest commits and L0 flushes can run.
+        let uploads = Arc::new(crate::test_utils::GatedObjectStore::new(store.clone()));
+        let scheduler = Scheduler::default();
+        let db = Db::builder(root, store.clone())
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                flush_interval: None,
+                ..Default::default()
+            })
+            .with_segment_extractor(Arc::new(Prefix))
+            .with_compactor_builder(
+                CompactorBuilder::new(root, uploads.clone())
+                    .with_options(CompactorOptions {
+                        quiet_embedded: true,
+                        poll_interval: Duration::from_secs(3600),
+                        worker_heartbeat_timeout: Duration::from_millis(1),
+                        ..Default::default()
+                    })
+                    .with_scheduler_supplier(Arc::new(scheduler.clone())),
+            )
+            .build()
+            .await
+            .unwrap();
+        let admin = Admin::builder(root, store.clone()).build();
+        Self {
+            db,
+            admin,
+            store,
+            uploads,
+            scheduler,
+        }
+    }
+
+    async fn compact_to(&self, destination: u32) {
+        self.scheduler
+            .0
+            .lock()
+            .push(spec(&self.db, b"a", Some(destination)));
+        assert!(self.db.wake_compactor());
+        loop {
+            if self
+                .db
+                .manifest()
+                .segment(b"a")
+                .unwrap()
+                .compacted()
+                .iter()
+                .any(|r| r.id == destination)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn block_job(&self, spec: CompactionSpec) {
+        let gate = &self.uploads.put_opts_gate;
+        let next = gate.arrivals() + 1;
+        gate.close();
+        self.scheduler.0.lock().push(spec);
+        assert!(self.db.wake_compactor());
+        gate.wait_for_arrivals(next).await;
+    }
+
+    async fn submit_drain(&self) -> Ulid {
+        let manifest = self.db.manifest();
+        let segment = manifest.segment(b"a").unwrap();
+        let sources = segment
+            .l0()
+            .iter()
+            .map(|v| SourceId::SstView(v.id))
+            .chain(
+                segment
+                    .compacted()
+                    .iter()
+                    .map(|sr| SourceId::SortedRun(sr.id)),
+            )
+            .collect();
+        self.admin
+            .submit_compaction(CompactionSpec::drain_segment(
+                Bytes::from_static(b"a"),
+                sources,
+            ))
+            .await
+            .unwrap()
+            .id()
+    }
+
+    async fn expect_outcome(&self, id: Ulid, status: CompactionStatus) {
+        loop {
+            if let Some(job) = self.admin.read_compaction(id, None).await.unwrap() {
+                if !job.active() {
+                    assert_eq!(job.status(), status);
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn running_job(&self) -> Ulid {
+        let state = self.admin.read_compactor_state_view().await.unwrap();
+        let jobs: Vec<_> = state
+            .compactions()
+            .unwrap()
+            .recent_compactions()
+            .filter(|job| job.running())
+            .collect();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].worker().unwrap().worker_id, "embedded");
+        jobs[0].id()
+    }
+
+    async fn ssts(&self) -> HashSet<Path> {
+        use futures::TryStreamExt;
+        self.store
+            .list(Some(&Path::from("quiet-upload/compacted")))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .unwrap()
+    }
+}
+
+#[rstest::rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn l0_claim_rejects_a_drain_while_uploading(#[case] wake_before_finish: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let r = UploadRace::new().await;
+        flush_key(&r.db, b"a0").await;
+        r.block_job(spec(&r.db, b"a", Some(0))).await;
+        let drain = r.submit_drain().await;
+        if wake_before_finish {
+            assert!(r.db.wake_compactor());
+            r.expect_outcome(drain, CompactionStatus::Failed).await;
+            let running = r.running_job().await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            assert!(r.db.wake_compactor());
+            r.uploads.put_opts_gate.release();
+            r.expect_outcome(running, CompactionStatus::Completed).await;
+        } else {
+            // Finish must discover the first admin submission even before a tick or wake.
+            r.uploads.put_opts_gate.release();
+            r.expect_outcome(drain, CompactionStatus::Failed).await;
+        }
+        loop {
+            if !r
+                .db
+                .manifest()
+                .segment(b"a")
+                .unwrap()
+                .compacted()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(r.uploads.put_opts_gate.arrivals(), 1);
+        let retry = r.submit_drain().await;
+        assert!(r.db.wake_compactor());
+        r.expect_outcome(retry, CompactionStatus::Completed).await;
+        r.db.close().await.unwrap();
+    })
+    .await
+    .expect("the L0 upload and drains must finish");
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn sr_drain_completes_during_upload_and_gc_collects_the_rejected_output(
+    #[case] competing_merge: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let r = UploadRace::new().await;
+        flush_key(&r.db, b"a0").await;
+        r.compact_to(0).await;
+        flush_key(&r.db, b"a1").await;
+        r.compact_to(1).await;
+        let sources = vec![SourceId::SortedRun(1), SourceId::SortedRun(0)];
+        let merge = CompactionSpec::for_segment(Bytes::from_static(b"a"), sources, 0);
+        r.block_job(merge.clone()).await;
+        if competing_merge {
+            let submitted = r.admin.submit_compaction(merge).await.unwrap();
+            assert!(r.db.wake_compactor());
+            r.expect_outcome(submitted.id(), CompactionStatus::Failed)
+                .await;
+        }
+        let drain = r.submit_drain().await;
+        assert!(r.db.wake_compactor());
+        r.expect_outcome(drain, CompactionStatus::Completed).await;
+        let running = r.running_job().await;
+        let before = r.ssts().await;
+        r.uploads.put_opts_gate.release();
+        r.expect_outcome(running, CompactionStatus::Failed).await;
+        let orphans: Vec<_> = r.ssts().await.difference(&before).cloned().collect();
+        assert!(!orphans.is_empty());
+        let manifest = r.admin.read_manifest(None).await.unwrap().unwrap();
+        for path in &orphans {
+            let id: Ulid = path
+                .filename()
+                .unwrap()
+                .trim_end_matches(".sst")
+                .parse()
+                .unwrap();
+            assert!(id.timestamp_ms() < manifest.manifest.quiet_compaction_floor_ms);
+        }
+        assert!(manifest
+            .segment(b"a")
+            .is_none_or(|s| s.compacted().is_empty()));
+        // Simulate an unpublished L0 beside the rejected outputs at the same timestamp.
+        let orphan = &orphans[0];
+        let id: Ulid = orphan
+            .filename()
+            .unwrap()
+            .trim_end_matches(".sst")
+            .parse()
+            .unwrap();
+        let other_id = Ulid::from(u128::from(id) ^ 1);
+        let l0 = orphan.parent().unwrap().join(format!("{other_id}.sst"));
+        r.store.copy(orphan, &l0).await.unwrap();
+        let mut gc = GarbageCollectorOptions::default();
+        gc.compacted_options.as_mut().unwrap().min_age = Duration::ZERO;
+        r.admin.run_gc_once(gc).await.unwrap();
+        let live = r.ssts().await;
+        assert!(live.contains(&l0));
+        assert!(orphans.iter().all(|path| !live.contains(path)));
+        r.db.close().await.unwrap();
+    })
+    .await
+    .expect("the SR drain, rejected upload, and GC must finish");
+}
+
+#[tokio::test]
+async fn concurrent_flush_keeps_the_first_quiet_result() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let r = UploadRace::new().await;
+        flush_key(&r.db, b"a0").await;
+        let initial = r
+            .admin
+            .read_compactor_state_view()
+            .await
+            .unwrap()
+            .compactions()
+            .unwrap()
+            .id();
+        r.block_job(spec(&r.db, b"a", Some(0))).await;
+        flush_key(&r.db, b"a1").await;
+        assert!(r.db.wake_compactor());
+        r.uploads.put_opts_gate.release();
+        loop {
+            let m = r.db.manifest();
+            let t = m.segment(b"a").unwrap();
+            if !t.compacted().is_empty() {
+                assert_eq!(t.l0().len(), 1);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(r.uploads.put_opts_gate.arrivals(), 1);
+        let state = r.admin.read_compactor_state_view().await.unwrap();
+        assert_eq!(state.compactions().unwrap().id(), initial);
+        assert_eq!(state.compactions().unwrap().recent_compactions().count(), 0);
+        assert_eq!(r.db.get(b"a0").await.unwrap().unwrap().as_ref(), b"value");
+        assert_eq!(r.db.get(b"a1").await.unwrap().unwrap().as_ref(), b"value");
+        r.db.close().await.unwrap();
+    })
+    .await
+    .expect("the first quiet job must commit after a writer flush");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_admin_polls_only_list_and_find_an_unwoken_drain_in_two_seconds() {
+    use crate::test_utils::GatedObjectStore;
+    let root = "idle-admin";
+    let backing = Arc::new(InMemory::new());
+    let counted = Arc::new(GatedObjectStore::new(backing.clone()));
+    let db = Db::builder(root, counted.clone())
+        .with_segment_extractor(Arc::new(Prefix))
+        .with_settings(Settings {
+            flush_interval: None,
+            garbage_collector_options: None,
+            compactor_options: Some(CompactorOptions {
+                quiet_embedded: true,
+                poll_interval: Duration::from_secs(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let admin = Admin::builder(root, backing).build();
+    flush_key(&db, b"a0").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let before = counted.get_opts_gate.arrivals();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(counted.get_opts_gate.arrivals(), before);
+    let job = admin
+        .submit_compaction(spec(&db, b"a", None))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1900)).await;
+    assert_eq!(
+        admin
+            .read_compaction(job.id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        CompactionStatus::Submitted
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        admin
+            .read_compaction(job.id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        CompactionStatus::Completed
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_flush_and_local_completion_leave_proposals_for_the_next_tick() {
+    let r = UploadRace::new().await;
+    flush_key(&r.db, b"a0").await;
+    let first = spec(&r.db, b"a", Some(0));
+    r.scheduler.0.lock().push(first.clone());
+    flush_key(&r.db, b"a1").await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(r.scheduler.0.lock().pop(), Some(first.clone()));
+    r.block_job(first).await;
+    let next = r.db.manifest().segment(b"a").unwrap().l0()[0].id;
+    r.scheduler.0.lock().push(CompactionSpec::for_segment(
+        Bytes::from_static(b"a"),
+        vec![SourceId::SstView(next)],
+        1,
+    ));
+    r.uploads.put_opts_gate.release();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(r.db.manifest().segment(b"a").unwrap().compacted().len(), 1);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(r.scheduler.0.lock().len(), 1);
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while r.db.manifest().segment(b"a").unwrap().compacted().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    r.db.close().await.unwrap();
 }

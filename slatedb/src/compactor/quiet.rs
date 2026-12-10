@@ -1,6 +1,7 @@
 //! In-process scheduling and manifest version notifications.
 
 use super::*;
+use crate::compactor_state::{WorkerSpec, EMBEDDED_WORKER_ID};
 use futures::FutureExt;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
@@ -46,12 +47,12 @@ impl<T: Send> Notifier<T> for RevisionNotifier<T> {
 pub(super) struct LocalJob {
     pub(super) job: Compaction,
     inputs: HashSet<SsTableId>,
-    // Without a durable terminal job, an external manifest update invalidates this attempt.
-    expected_version: Option<u64>,
+    // Check for submissions that raced the first quiet job.
+    initial_compactions_version: Option<u64>,
     task: AbortOnDropHandle<()>,
 }
 
-fn conflicts(a: &CompactionSpec, b: &CompactionSpec) -> bool {
+pub(super) fn conflicts(a: &CompactionSpec, b: &CompactionSpec) -> bool {
     if a.segment() == b.segment()
         && (a.is_drain() || b.is_drain() || a.has_l0_sources() && b.has_l0_sources())
     {
@@ -85,11 +86,48 @@ impl CompactorEventHandler {
             .unwrap_or(completed)
     }
 
+    pub(super) fn unmaterialized_jobs(&self) -> impl Iterator<Item = &Compaction> {
+        self.local_jobs
+            .values()
+            .map(|local| &local.job)
+            .filter(|job| self.state().compactions().value.get(&job.id()).is_none())
+    }
+
+    pub(super) async fn materialize_local_jobs(&mut self) -> Result<(), SlateDBError> {
+        let now = self.system_clock.now().timestamp_millis() as u64;
+        let heartbeat = self
+            .options
+            .worker
+            .as_ref()
+            .expect("embedded worker")
+            .heartbeat_interval;
+        let mut changed = false;
+        for local in self.local_jobs.values() {
+            let previous = self
+                .state_writer
+                .state
+                .compactions()
+                .value
+                .get(&local.job.id())
+                .and_then(Compaction::worker);
+            changed |= previous.is_none_or(|worker| {
+                Duration::from_millis(now.saturating_sub(worker.last_heartbeat_ms)) >= heartbeat
+            });
+            let mut job = local.job.clone();
+            job.set_worker(Some(WorkerSpec::new(EMBEDDED_WORKER_ID.to_owned(), now)));
+            self.state_writer.state.track_local_job(job);
+        }
+        if changed {
+            self.state_writer.write_compactions_safely().await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn scheduling_view(&self) -> CompactorStateView {
         let mut view = CompactorStateView::from(self.state());
         if let Some(state) = &mut view.compactions {
-            for local in self.local_jobs.values() {
-                state.compactions.insert(local.job.clone());
+            for job in self.unmaterialized_jobs() {
+                state.compactions.insert(job.clone());
             }
         }
         view
@@ -160,8 +198,20 @@ impl CompactorEventHandler {
             self.state_mut().record_quiet_commit(id, floor);
             return self.state_writer.write_manifest_safely().await;
         }
-        let args =
-            CompactionWorkerHandler::build_job_args(&job, self.state().db_state(), "embedded")?;
+        let first_quiet_job = self.state().manifest().value.quiet_compaction_floor_ms == 0;
+        let initial_compactions_version =
+            (first_quiet_job && anchor.is_none()).then(|| self.state().compactions().id.into());
+        if first_quiet_job {
+            // Protect unpublished output even if admin submits before the first job finishes.
+            self.state_writer
+                .write_quiet_floor(id.timestamp_ms())
+                .await?;
+        }
+        let args = CompactionWorkerHandler::build_job_args(
+            &job,
+            self.state().db_state(),
+            EMBEDDED_WORKER_ID,
+        )?;
         let inputs = args
             .l0_sst_views
             .iter()
@@ -206,9 +256,7 @@ impl CompactorEventHandler {
             LocalJob {
                 job,
                 inputs,
-                expected_version: anchor
-                    .is_none()
-                    .then_some(self.state_writer.manifest_version()),
+                initial_compactions_version,
                 task: AbortOnDropHandle::new(task),
             },
         );
@@ -220,79 +268,102 @@ impl CompactorEventHandler {
         id: Ulid,
         result: Result<SortedRun, SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let Some(local) = self.local_jobs.remove(&id) else {
+        let Some(local) = self.local_jobs.get(&id) else {
             return Ok(());
         };
-        let output = match result {
-            Ok(sr) => sr,
-            Err(error) => {
-                warn!("local compaction failed [id={id}, error={error}]");
-                return Ok(());
+        if let Some(version) = local.initial_compactions_version {
+            if self.state().compactions().value.get(&id).is_none()
+                && !self
+                    .compactions_store
+                    .list_compactions(version + 1..)
+                    .await?
+                    .is_empty()
+            {
+                self.state_writer.refresh().await?;
+                self.service_durable_jobs().await?;
             }
-        };
-        if output.sst_views().iter().any(|v| {
-            !local.inputs.contains(&v.sst.id) && v.sst.id.value().timestamp_ms() < id.timestamp_ms()
-        }) {
-            warn!("discarding embedded output after a clock rollback [id={id}]");
-            return Ok(());
         }
-        let completed = self
-            .latest_finished_ms
-            .max(id.timestamp_ms())
-            .max(self.state().manifest().value.quiet_compaction_floor_ms);
-        let floor = self.local_floor(completed);
+        let local = self
+            .local_jobs
+            .remove(&id)
+            .expect("local job still present");
+        let materialized = self.state().compactions().value.get(&id).is_some();
+        if materialized {
+            self.state_writer.load_manifest().await?;
+        }
         let mut job = local.job;
         job.set_status(CompactionStatus::Compacted);
-        if self.validate_compaction(&job).is_err() {
-            return Ok(());
-        }
-        if let Some(version) = local.expected_version {
-            if !self
-                .state_writer
-                .try_finish_unanchored(&job, output, version, floor)
-                .await?
-            {
-                self.cancel_local_jobs().await;
-                self.state_writer.refresh().await?;
-                job.set_status(CompactionStatus::Submitted);
-                if self.validate_compaction(&job).is_ok()
-                    && self.state_mut().add_compaction(job).is_ok()
-                {
-                    self.state_writer.write_compactions_safely().await?;
-                    self.maybe_validate_submitted_compactions().await?;
-                    self.quiet
-                        .as_ref()
-                        .expect("quiet job")
-                        .poll_worker
-                        .store(true, std::sync::atomic::Ordering::Release);
+        let mut now_ms = self.system_clock.now().timestamp_millis() as u64;
+        let mut rejected_ssts = Vec::new();
+        let output = match result {
+            Ok(output) => {
+                let new_ssts = output
+                    .sst_views()
+                    .iter()
+                    .filter(|v| !local.inputs.contains(&v.sst.id))
+                    .map(|v| &v.sst);
+                let timestamps = new_ssts.clone().map(|sst| sst.id.value().timestamp_ms());
+                let rollback = timestamps.clone().any(|ts| ts < id.timestamp_ms());
+                if let Some(newest) = timestamps.max() {
+                    // GC uses a strict cutoff. Sample the clock again after it passes the output.
+                    while now_ms <= newest {
+                        self.system_clock
+                            .sleep(Duration::from_millis(newest - now_ms + 1))
+                            .await;
+                        now_ms = self.system_clock.now().timestamp_millis() as u64;
+                    }
                 }
-                return Ok(());
-            }
-            // Only our checkpoint and its exact CAS advanced this version.
-            let l0_floor = self
-                .state()
-                .db_state()
-                .max_l0_ulid_timestamp_across_trees()
-                .map_or(0, |id| id.timestamp_ms());
-            for remaining in self.local_jobs.values_mut() {
-                if remaining.expected_version == Some(version)
-                    && l0_floor <= remaining.job.id().timestamp_ms()
-                {
-                    remaining.expected_version = Some(self.state_writer.manifest_version());
+                if rollback {
+                    warn!("discarding embedded output after a clock rollback [id={id}]");
+                    None
+                } else if let Err(error) = self.validate_compaction(&job) {
+                    warn!("discarding obsolete embedded output [id={id}, error={error}]");
+                    if materialized {
+                        rejected_ssts.extend(new_ssts.cloned());
+                    }
+                    None
+                } else {
+                    Some(output)
                 }
             }
-        } else {
-            self.state_mut().add_compaction(job)?;
-            self.state_mut().finish_quiet_compaction(id, output, floor);
+            Err(error) => {
+                warn!("local compaction failed [id={id}, error={error}]");
+                None
+            }
+        };
+
+        self.latest_finished_ms = self
+            .latest_finished_ms
+            .max(now_ms)
+            .max(self.state().manifest().value.quiet_compaction_floor_ms);
+        let floor = self.local_floor(self.latest_finished_ms);
+        if let Some(output) = output {
+            if materialized {
+                self.state_mut().set_quiet_floor(floor);
+                self.state_mut().finish_compaction(id, output);
+            } else {
+                self.state_mut().add_compaction(job)?;
+                self.state_mut().finish_quiet_compaction(id, output, floor);
+            }
+            self.stats
+                .last_compaction_ts
+                .set(self.system_clock.now().timestamp());
             self.state_writer.write_manifest_safely().await?;
+        } else {
+            if materialized {
+                self.state_mut()
+                    .update_compaction(&id, |job| job.fail_with_output(rejected_ssts));
+            }
+            self.state_writer.write_quiet_floor(floor).await?;
         }
-        self.latest_finished_ms = completed;
-        self.stats
-            .last_compaction_ts
-            .set(self.system_clock.now().timestamp());
+        if materialized {
+            self.state_writer
+                .write_compactions_retaining(Some(id))
+                .await?;
+        }
         Ok(())
     }
 }
 
-#[cfg(all(test, feature = "compaction_filters"))]
+#[cfg(test)]
 mod tests;
