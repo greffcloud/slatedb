@@ -290,18 +290,15 @@ pub(crate) struct TokioCompactionExecutor {
 }
 
 impl TokioCompactionExecutor {
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.inner.handle
+    }
+
     pub(crate) async fn execute_embedded(
         &self,
         args: StartCompactionJobArgs,
     ) -> Result<SortedRun, SlateDBError> {
-        let inner = self.inner.clone();
-        let task = self
-            .inner
-            .handle
-            .spawn(async move { inner.execute_embedded(args).await });
-        AbortOnDropHandle::new(task)
-            .await
-            .map_err(|_| SlateDBError::CompactorExecutorFailed)?
+        self.inner.execute_embedded(args).await
     }
 
     pub(crate) fn new(opts: TokioCompactionExecutorOptions) -> Self {

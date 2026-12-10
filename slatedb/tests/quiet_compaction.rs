@@ -19,21 +19,22 @@ use slatedb::{CompactorBuilder, Db, IsolationLevel, IterationOrder, WriteBatch};
 
 const ROOT: &str = "quiet-model";
 
-struct MergeAll;
+#[derive(Clone, Default)]
+struct MergeAll(Arc<std::sync::atomic::AtomicBool>);
 
 impl CompactionSchedulerSupplier for MergeAll {
     fn compaction_scheduler(
         &self,
         _: &CompactorOptions,
     ) -> Box<dyn CompactionScheduler + Send + Sync> {
-        Box::new(MergeAll)
+        Box::new(self.clone())
     }
 }
 
 impl CompactionScheduler for MergeAll {
     fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
         let m = state.manifest();
-        if m.l0().is_empty() {
+        if m.l0().is_empty() || !self.0.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return Vec::new();
         }
         let sources = m
@@ -46,7 +47,7 @@ impl CompactionScheduler for MergeAll {
     }
 }
 
-async fn open(store: &Arc<InMemory>) -> Db {
+async fn open(store: &Arc<InMemory>, scheduler: &MergeAll) -> Db {
     let options = CompactorOptions {
         quiet_embedded: true,
         poll_interval: Duration::from_secs(3600),
@@ -69,7 +70,7 @@ async fn open(store: &Arc<InMemory>) -> Db {
         .with_compactor_builder(
             CompactorBuilder::new(ROOT, store.clone())
                 .with_options(options)
-                .with_scheduler_supplier(Arc::new(MergeAll)),
+                .with_scheduler_supplier(Arc::new(scheduler.clone())),
         )
         .build()
         .await
@@ -84,7 +85,10 @@ async fn flush(db: &Db) {
     .unwrap();
 }
 
-async fn compact(db: &Db) {
+async fn compact(db: &Db, scheduler: &MergeAll) {
+    scheduler
+        .0
+        .store(true, std::sync::atomic::Ordering::Release);
     assert!(db.wake_compactor());
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -123,8 +127,9 @@ async fn check(db: &Db, model: &BTreeMap<u8, Bytes>) {
 #[case(91713)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u32) {
+    let scheduler = MergeAll::default();
     let store = Arc::new(InMemory::new());
-    let db = open(&store).await;
+    let db = open(&store, &scheduler).await;
     let mut model = BTreeMap::new();
     for tenant in 0..8 {
         let mut batch = WriteBatch::new();
@@ -156,7 +161,7 @@ async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u3
         .unwrap()
         .sst
         .id;
-    compact(&db).await;
+    compact(&db, &scheduler).await;
     let snapshot = db.snapshot().unwrap();
     let initial = model.clone();
     for wave in 0..6 {
@@ -177,7 +182,7 @@ async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u3
         }
         tx.commit().await.unwrap();
         flush(&db).await;
-        compact(&db).await;
+        compact(&db, &scheduler).await;
         check(&db, &model).await;
         for (&key, value) in &initial {
             assert_eq!(snapshot.get([key]).await.unwrap().as_ref(), Some(value));
@@ -202,9 +207,9 @@ async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u3
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!db.manifest().l0().is_empty());
     db.resume_after_aborted_handoff().await.unwrap();
-    compact(&db).await;
+    compact(&db, &scheduler).await;
     db.close().await.unwrap();
-    let db = open(&store).await;
+    let db = open(&store, &scheduler).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     admin.run_gc_once(gc).await.unwrap();
     assert!(matches!(
@@ -212,7 +217,7 @@ async fn quiet_compaction_matches_model_after_gc_and_reopen(#[case] mut seed: u3
         Err(object_store::Error::NotFound { .. })
     ));
     db.close().await.unwrap();
-    let db = open(&store).await;
+    let db = open(&store, &scheduler).await;
     check(&db, &model).await;
     let m = db.manifest();
     let views = m.compacted()[0].sst_views();
@@ -267,6 +272,7 @@ async fn tenant_filter_runs_on_disjoint_inputs_with_trivial_moves_enabled(#[case
         }
     }
 
+    let scheduler = MergeAll::default();
     let store = Arc::new(InMemory::new());
     let options = CompactorOptions {
         quiet_embedded: true,
@@ -282,7 +288,7 @@ async fn tenant_filter_runs_on_disjoint_inputs_with_trivial_moves_enabled(#[case
         .with_compactor_builder(
             CompactorBuilder::new(ROOT, store)
                 .with_options(options)
-                .with_scheduler_supplier(Arc::new(MergeAll))
+                .with_scheduler_supplier(Arc::new(scheduler.clone()))
                 .with_compaction_filter_supplier(Arc::new(TenantFilter(skip_kept))),
         )
         .build()
@@ -293,7 +299,7 @@ async fn tenant_filter_runs_on_disjoint_inputs_with_trivial_moves_enabled(#[case
         flush(&db).await;
     }
     let kept_sst = db.manifest().l0().front().unwrap().sst.id;
-    compact(&db).await;
+    compact(&db, &scheduler).await;
     assert_eq!(
         db.manifest().compacted()[0].sst_views()[0].sst.id == kept_sst,
         skip_kept
@@ -303,5 +309,76 @@ async fn tenant_filter_runs_on_disjoint_inputs_with_trivial_moves_enabled(#[case
         db.get(b"keep/b").await.unwrap(),
         Some(Bytes::from_static(b"value"))
     );
+    db.close().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case(13579)]
+#[case(93741)]
+#[tokio::test]
+async fn bridging_flushes_retain_cold_files_and_match_the_scan_model(#[case] mut seed: u32) {
+    let store = Arc::new(InMemory::new());
+    let scheduler = MergeAll::default();
+    let db = open(&store, &scheduler).await;
+    let mut model = BTreeMap::new();
+    for prefix in 0..20 {
+        let mut batch = WriteBatch::new();
+        for k in 0..8 {
+            let key = Bytes::from(format!("t{prefix:02}/{k}"));
+            let value = Bytes::from_static(b"base");
+            batch.put(&key, &value);
+            model.insert(key, value);
+        }
+        db.write(batch).await.unwrap();
+        flush(&db).await;
+    }
+    compact(&db, &scheduler).await;
+    let cold: HashSet<_> = db.manifest().compacted()[0]
+        .sst_views()
+        .iter()
+        .filter(|v| {
+            (b"t01/".as_slice()..b"t19/".as_slice())
+                .contains(&v.sst.info.first_entry.as_ref().unwrap().as_ref())
+        })
+        .map(|v| v.sst.id)
+        .collect();
+    assert_eq!(cold.len(), 18);
+    for wave in 0..6 {
+        let mut batch = WriteBatch::new();
+        for i in 0..32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let key = Bytes::from(match i % 4 {
+                0 => format!("t01_between{}", seed % 8),
+                1 => format!("t02_between{}", seed % 8),
+                2 => format!("t00/{}", seed % 8),
+                _ => format!("t19/{}", seed % 8),
+            });
+            if seed.is_multiple_of(5) {
+                batch.delete(&key);
+                model.remove(&key);
+            } else {
+                let val = Bytes::from(vec![wave; if wave % 2 == 0 { 8 } else { 2048 }]);
+                batch.put(&key, &val);
+                model.insert(key, val);
+            }
+        }
+        db.write(batch).await.unwrap();
+        flush(&db).await;
+        compact(&db, &scheduler).await;
+        let mut scan = db.scan(..).await.unwrap();
+        for (key, val) in &model {
+            let entry = scan.next().await.unwrap().unwrap();
+            assert_eq!((&entry.key, &entry.value), (key, val));
+        }
+        assert!(scan.next().await.unwrap().is_none());
+        let ids = db.manifest().compacted()[0]
+            .sst_views()
+            .iter()
+            .map(|v| v.sst.id)
+            .collect();
+        assert!(cold.is_subset(&ids));
+    }
     db.close().await.unwrap();
 }

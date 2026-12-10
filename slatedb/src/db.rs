@@ -185,6 +185,7 @@ pub(crate) struct DbInner {
     pub(crate) segment_extractor: Option<Arc<dyn PrefixExtractor>>,
     /// Gate pausing embedded compactor/GC ticks during `Db::prepare_handoff`.
     pub(crate) handoff_gate: Arc<HandoffGate>,
+    pub(crate) quiet_manifest: std::sync::OnceLock<crate::compactor::ManifestUpdates>,
     /// When true, `ManifestWriterHandler::try_graceful_cleanup` skips the final
     /// manifest write on close (set by `CloseOptions::with_skip_manifest_write`).
     pub(crate) skip_manifest_write_on_close: AtomicBool,
@@ -275,6 +276,7 @@ impl DbInner {
             status_manager,
             segment_extractor,
             handoff_gate: Arc::new(HandoffGate::new()),
+            quiet_manifest: Default::default(),
             skip_manifest_write_on_close: AtomicBool::new(false),
             skip_post_replay_manifest_refresh: AtomicBool::new(false),
         };

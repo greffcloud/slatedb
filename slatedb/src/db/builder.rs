@@ -1105,6 +1105,12 @@ impl<P: Into<Path>> DbBuilder<P> {
                 compactor_handlers.rx,
                 &tokio_handle,
             )?;
+            if let Some(updates) = compactor_handlers.updates {
+                inner
+                    .quiet_manifest
+                    .set(updates)
+                    .expect("initialize quiet manifest once");
+            }
             compactor_tx = Some(compactor_handlers.tx);
             if let Some((worker_handler, worker_rx)) = compactor_handlers.worker {
                 task_executor.add_handler(
@@ -1560,6 +1566,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
 pub(crate) struct CompactorHandlers {
     /// The coordinator event handler.
     pub(crate) handler: Box<dyn MessageHandler<CompactorMessage>>,
+    updates: Option<crate::compactor::ManifestUpdates>,
     /// Receiver for the coordinator's messages.
     pub(crate) rx: async_channel::Receiver<CompactorMessage>,
     /// Sender of the coordinator's messages, to wake it before its next tick.
@@ -1830,6 +1837,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     fn quiet_executor(
         &self,
         store: Arc<TableStore>,
+        coordinator: async_channel::Sender<CompactorMessage>,
         recorder: &MetricsRecorderHelper,
     ) -> Option<Arc<crate::compactor::QuietExecutor>> {
         use crate::compactor::stats::WorkerStats;
@@ -1855,6 +1863,8 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         Some(Arc::new(crate::compactor::QuietExecutor {
             executor,
             poll_worker: Arc::new(false.into()),
+            tx: coordinator,
+            updates: Default::default(),
         }))
     }
 
@@ -1875,12 +1885,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.metrics_recorder.clone(),
             self.options.metric_level.unwrap_or_default(),
         );
-        let quiet = self.quiet_executor(table_store.clone(), &recorder);
+        let (tx, rx) = async_channel::unbounded();
+        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
             .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
-        let (tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
         let mut handler = CompactorEventHandler::new(
@@ -1922,6 +1932,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             (worker_handler, worker_rx)
         });
         Ok(CompactorHandlers {
+            updates: quiet.as_ref().map(|q| q.updates.clone()),
             handler: Box::new(handler),
             rx,
             tx,
@@ -1946,12 +1957,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.metrics_recorder.clone(),
             self.options.metric_level.unwrap_or_default(),
         );
-        let quiet = self.quiet_executor(table_store.clone(), &recorder);
+        let (tx, rx) = async_channel::unbounded();
+        let quiet = self.quiet_executor(table_store.clone(), tx.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
             .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
-        let (tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
         let (ready_tx, ready_rx) = if options.worker.is_some() {
@@ -2000,6 +2011,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             (worker_handler, worker_rx)
         });
         CompactorHandlers {
+            updates: quiet.as_ref().map(|q| q.updates.clone()),
             handler: Box::new(handler),
             rx,
             tx,

@@ -283,6 +283,7 @@ pub(crate) enum CompactorMessage {
     /// Ticker-triggered message to refresh the manifest and schedule compactions.
     PollManifest,
     Wake,
+    QuietFinished(Ulid, Result<SortedRun, SlateDBError>),
     /// Fast ticker to commit any `Compacted` entries written by workers without
     /// waiting for the full `poll_interval` cycle.
     CommitCompacted,
@@ -566,8 +567,14 @@ impl Compactor {
     }
 }
 
+mod quiet;
+use quiet::LocalJob;
+pub(crate) use quiet::{ManifestUpdates, EXTERNAL_POLL_INTERVAL};
+
 /// Execute local jobs and enable worker polling for durable submissions.
 pub(crate) struct QuietExecutor {
+    pub(crate) tx: async_channel::Sender<CompactorMessage>,
+    pub(crate) updates: ManifestUpdates,
     pub(crate) executor: crate::compactor_executor::TokioCompactionExecutor,
     pub(crate) poll_worker: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -580,6 +587,8 @@ pub(crate) struct QuietExecutor {
 pub(crate) struct CompactorEventHandler {
     pub(crate) quiet: Option<Arc<QuietExecutor>>,
     compactions_store: Arc<CompactionsStore>,
+    local_jobs: HashMap<Ulid, LocalJob>,
+    latest_finished_ms: u64,
     last_admin_poll: Option<chrono::DateTime<chrono::Utc>>,
     state_writer: CompactorStateWriter,
     options: Arc<CompactorOptions>,
@@ -614,7 +623,11 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
         vec![
             MessageTickerDef::new(
-                self.options.poll_interval,
+                if self.quiet.is_some() {
+                    self.options.poll_interval.min(EXTERNAL_POLL_INTERVAL)
+                } else {
+                    self.options.poll_interval
+                },
                 Box::new(|| CompactorMessage::PollManifest),
             ),
             MessageTickerDef::new(
@@ -628,17 +641,30 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
         ]
     }
 
+    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CompactorMessage>>> {
+        self.quiet
+            .iter()
+            .map(|q| q.updates.notifier(|_| CompactorMessage::PollManifest))
+            .collect()
+    }
+
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
         let gate = self.handoff_gate.clone();
         let _handoff_guard = if let Some(gate) = gate.as_ref() {
             match gate.try_enter().await {
                 Some(guard) => Some(guard),
-                None => return Ok(()),
+                None => {
+                    if let CompactorMessage::QuietFinished(id, _) = message {
+                        self.local_jobs.remove(&id);
+                    }
+                    return Ok(());
+                }
             }
         } else {
             None
         };
         match message {
+            CompactorMessage::QuietFinished(id, result) => self.finish_local(id, result).await?,
             CompactorMessage::LogStats => self.handle_log_ticker(),
             CompactorMessage::Wake => {
                 self.last_admin_poll = None;
@@ -657,6 +683,9 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                 }
             }
         }
+        if let Some(quiet) = &self.quiet {
+            quiet.updates.publish(self.state_writer.manifest_version());
+        }
         Ok(())
     }
 
@@ -665,6 +694,7 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
         mut _messages: BoxStream<'async_trait, CompactorMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
+        self.cancel_local_jobs().await;
         Ok(())
     }
 }
@@ -805,6 +835,8 @@ impl CompactorEventHandler {
         Ok(Self {
             quiet: None,
             compactions_store,
+            local_jobs: HashMap::new(),
+            latest_finished_ms: 0,
             last_admin_poll: None,
             state_writer,
             options,
@@ -851,6 +883,7 @@ impl CompactorEventHandler {
         for compaction in self
             .state()
             .active_compactions()
+            .chain(self.local_jobs.values().map(|local| &local.job))
             .filter(|c| c.status() != CompactionStatus::Compacted)
         {
             let Some(estimated_source_bytes) =
@@ -957,7 +990,7 @@ impl CompactorEventHandler {
         Ok(())
     }
 
-    async fn handle_quiet_tick(&mut self, quiet: &QuietExecutor) -> Result<(), SlateDBError> {
+    async fn handle_quiet_tick(&mut self, quiet: &Arc<QuietExecutor>) -> Result<(), SlateDBError> {
         use std::sync::atomic::Ordering;
         let active = self.state().active_compactions().next().is_some();
         let now = self.system_clock.now();
@@ -977,132 +1010,21 @@ impl CompactorEventHandler {
         if refresh {
             self.state_writer.load_compactions().await?;
         }
-        self.state_writer.load_manifest().await?;
+        let version: u64 = self.state().manifest().id.into();
+        if refresh || check_admin || quiet.updates.version() > version {
+            self.state_writer.load_manifest().await?;
+        }
         if self.state().active_compactions().next().is_some() {
+            // A durable completion can replace the terminal watermark used by older collectors.
+            self.cancel_local_jobs().await;
             quiet.poll_worker.store(true, Ordering::Release);
             self.reclaim_stale_workers().await?;
             self.commit_compacted_entries().await?;
             self.maybe_validate_submitted_compactions().await?;
             return Ok(());
         }
-
         quiet.poll_worker.store(false, Ordering::Release);
-        if self.options.max_concurrent_compactions == 0
-            || self
-                .options
-                .worker
-                .as_ref()
-                .is_none_or(|worker| worker.max_concurrent_compactions == 0)
-        {
-            return Ok(());
-        }
-        let Some(spec) = self
-            .scheduler
-            .propose(&self.state().into())
-            .into_iter()
-            .next()
-        else {
-            return Ok(());
-        };
-        self.execute_quiet_job(quiet, spec).await
-    }
-
-    async fn execute_quiet_job(
-        &mut self,
-        quiet: &QuietExecutor,
-        spec: CompactionSpec,
-    ) -> Result<(), SlateDBError> {
-        // A retained terminal job pins the cutoff used by earlier collectors.
-        let anchor = self
-            .state()
-            .compactions()
-            .value
-            .iter()
-            .map(Compaction::id)
-            .max();
-        let legacy_floor =
-            anchor.or_else(|| self.state().db_state().max_l0_ulid_timestamp_across_trees());
-        let floor = self
-            .state()
-            .manifest()
-            .value
-            .quiet_compaction_floor_ms
-            .max(legacy_floor.map_or(0, |id| id.timestamp_ms()));
-        let id = self.rand.rng().gen_ulid(self.system_clock.as_ref());
-        if id.timestamp_ms() < floor {
-            warn!("waiting for the embedded job clock [floor={floor}, id={id}]");
-            return Ok(());
-        }
-        let job = Compaction::new(id, spec);
-        if self.validate_compaction(&job).is_err() {
-            return Ok(());
-        }
-        if job.spec().is_drain() {
-            self.state_mut().add_compaction(job)?;
-            self.state_mut().finish_drain_compaction(id);
-            self.state_mut().record_quiet_commit(id);
-            return self.state_writer.write_manifest_safely().await;
-        }
-        let args =
-            CompactionWorkerHandler::build_job_args(&job, self.state().db_state(), "embedded")?;
-        let inputs: HashSet<_> = args
-            .l0_sst_views
-            .iter()
-            .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
-            .map(|v| v.sst.id)
-            .collect();
-        let use_trivial_move = self.options.enable_trivial_move
-            && self
-                .options
-                .worker
-                .as_ref()
-                .is_some_and(|w| w.min_spliced_sst_size == 0);
-        let trivial = use_trivial_move
-            .then(|| job.trivial_move_output(self.state().db_state()))
-            .flatten();
-        let result = match trivial {
-            Some(output) => Ok(output),
-            None => quiet.executor.execute_embedded(args).await,
-        };
-        let output = match result {
-            Ok(output) => output,
-            Err(err) => {
-                warn!("embedded compaction failed [id={id}, error={err}]");
-                return Ok(());
-            }
-        };
-        // Reused inputs have manifest protection. Fresh files must satisfy the job watermark.
-        if output.sst_views().iter().any(|v| {
-            !inputs.contains(&v.sst.id) && v.sst.id.value().timestamp_ms() < id.timestamp_ms()
-        }) {
-            warn!("discarding embedded output after a clock rollback [id={id}]");
-            return Ok(());
-        }
-        if anchor.is_some() {
-            self.state_mut().add_compaction(job)?;
-            self.state_mut().finish_quiet_compaction(id, output);
-            self.state_writer.write_manifest_safely().await?;
-        } else if !self
-            .state_writer
-            .try_finish_unanchored(&job, output)
-            .await?
-        {
-            self.state_writer.refresh().await?;
-            if self.validate_compaction(&job).is_ok()
-                && self.state_mut().add_compaction(job).is_ok()
-            {
-                self.state_writer.write_compactions_safely().await?;
-                self.maybe_validate_submitted_compactions().await?;
-                quiet
-                    .poll_worker
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            return Ok(());
-        }
-        self.stats
-            .last_compaction_ts
-            .set(self.system_clock.now().timestamp());
-        Ok(())
+        self.schedule_local(quiet).await
     }
 
     /// Reclaims `Running` compactions whose workers have not emitted a heartbeat
@@ -1600,7 +1522,7 @@ impl CompactorEventHandler {
         }
 
         self.scheduler
-            .validate(&self.state().into(), spec)
+            .validate(&self.scheduling_view(), spec)
             .map_err(|_e| SlateDBError::InvalidCompaction)
     }
 
@@ -1864,7 +1786,10 @@ impl CompactorEventHandler {
     /// Logs the current DB runs and in-flight compactions.
     fn log_compaction_state(&self) {
         self.state().db_state().log_db_runs();
-        let compactions = self.state().active_compactions();
+        let compactions = self
+            .state()
+            .active_compactions()
+            .chain(self.local_jobs.values().map(|local| &local.job));
         for compaction in compactions {
             if log::log_enabled!(log::Level::Debug) {
                 debug!("in-flight compaction [compaction={:?}]", compaction);

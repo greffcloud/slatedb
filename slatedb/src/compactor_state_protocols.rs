@@ -270,6 +270,10 @@ impl CompactorStateWriter {
         Ok(())
     }
 
+    pub(crate) fn manifest_version(&self) -> u64 {
+        self.manifest.manifest().0
+    }
+
     /// The first concurrent admin submission can advance the legacy GC cutoff.
     /// Before a terminal job pins that cutoff, commit against the exact input manifest.
     /// A competing writer forces a retry through the durable job protocol.
@@ -277,8 +281,12 @@ impl CompactorStateWriter {
         &mut self,
         job: &crate::compactor_state::Compaction,
         output: crate::db_state::SortedRun,
+        version: u64,
+        floor: u64,
     ) -> Result<bool, SlateDBError> {
-        let version: u64 = self.state.manifest().id.into();
+        if self.manifest_version() != version {
+            return Ok(false);
+        }
         let checkpoint = self.checkpoint_inputs().await?;
         if checkpoint.manifest_id != version + 1 {
             return Ok(false);
@@ -288,7 +296,7 @@ impl CompactorStateWriter {
             self.state.compactions().clone(),
         );
         next.add_compaction(job.clone())?;
-        next.finish_quiet_compaction(job.id(), output);
+        next.finish_quiet_compaction(job.id(), output, floor);
         match self.manifest.update(next.manifest().clone()).await {
             Ok(()) => {
                 self.state = next;
@@ -1216,7 +1224,12 @@ mod tests {
         let wait_for = gated.put_opts_gate.arrivals() + 2;
         gated.put_opts_gate.close();
         gated.put_opts_gate.admit(1);
-        let task = tokio::spawn(async move { writer.try_finish_unanchored(&job, output).await });
+        let version = writer.manifest_version();
+        let task = tokio::spawn(async move {
+            writer
+                .try_finish_unanchored(&job, output, version, job.id().timestamp_ms())
+                .await
+        });
         gated.put_opts_gate.wait_for_arrivals(wait_for).await;
         if abort {
             task.abort();

@@ -55,6 +55,7 @@ pub(crate) struct FlushResult {
 
 /// Command submitted to the manifest_writer.
 enum ManifestWriterCommand {
+    LocalManifestAdvanced(u64),
     /// One uploaded table is ready for ordered retirement.
     Uploaded(Box<UploadedMemtable>),
     /// Wait for a sequence to become durable, then respond with FlushResult.
@@ -102,6 +103,7 @@ impl std::fmt::Debug for ManifestWriterCommand {
             Self::CreateCheckpoint { request, .. } => {
                 write!(f, "CreateCheckpoint({})", request.id)
             }
+            Self::LocalManifestAdvanced(_) => write!(f, "LocalManifestAdvanced"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
             Self::AdvanceReplayAfter { replay_point, .. } => {
                 write!(f, "AdvanceReplayAfter({replay_point:?})")
@@ -316,13 +318,17 @@ struct ManifestWriterHandler {
 impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
     fn tickers(&mut self) -> Vec<crate::dispatcher::MessageTickerDef<ManifestWriterCommand>> {
         vec![crate::dispatcher::MessageTickerDef::new(
-            self.manifest_poll_interval,
+            if self.db.quiet_manifest.get().is_some() {
+                crate::compactor::EXTERNAL_POLL_INTERVAL
+            } else {
+                self.manifest_poll_interval
+            },
             Box::new(|| ManifestWriterCommand::PollManifest { done: None }),
         )]
     }
 
     fn notifiers(&mut self) -> Vec<Box<dyn crate::dispatcher::Notifier<ManifestWriterCommand>>> {
-        vec![
+        let mut notifiers: Vec<Box<dyn crate::dispatcher::Notifier<ManifestWriterCommand>>> = vec![
             Box::new(DurableSeqNotifier {
                 rx: self.db_status_rx.clone(),
             }),
@@ -331,7 +337,11 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                 Arc::clone(&self.db.system_clock),
                 self.manifest_poll_interval,
             )),
-        ]
+        ];
+        if let Some(updates) = self.db.quiet_manifest.get() {
+            notifiers.push(updates.notifier(ManifestWriterCommand::LocalManifestAdvanced));
+        }
+        notifiers
     }
 
     async fn handle(&mut self, command: ManifestWriterCommand) -> Result<(), SlateDBError> {
@@ -353,6 +363,11 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                     return Ok(());
                 }
                 self.refresh_manifest_progress(done).await?;
+            }
+            ManifestWriterCommand::LocalManifestAdvanced(version) => {
+                if !self.handoff_paused && version > self.manifest.manifest().0 {
+                    self.refresh_manifest_progress(None).await?;
+                }
             }
             ManifestWriterCommand::DurableSeqAdvanced => {}
             ManifestWriterCommand::AdvanceReplayAfter {
@@ -1067,6 +1082,9 @@ impl ManifestWriterHandler {
             wguard_state.merge_remote_manifest(remote_dirty);
             wguard_state.state().manifest.clone()
         };
+        if let Some(updates) = self.db.quiet_manifest.get() {
+            updates.publish(manifest.id.into());
+        }
         self.update_stats_for_manifest(&manifest);
         self.db.status_manager.report_manifest(manifest.into());
     }

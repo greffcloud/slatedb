@@ -1444,11 +1444,11 @@ pub struct CompactorOptions {
     #[serde(default)]
     pub enable_trivial_move: bool,
 
-    /// Run scheduler jobs serially inside the database coordinator. Set `worker` to `Some`.
+    /// Run scheduler jobs in the embedded worker. Both concurrency limits apply.
     /// External submissions and experimental incremental compaction use the distributed protocol.
     /// The coordinator checks for external submissions every 30 seconds on its regular poll.
     /// Call [`Db::wake_compactor`](crate::Db::wake_compactor) for immediate discovery.
-    /// Handoff waits for the current local job. A restart plans local work from the manifest.
+    /// Handoff waits for active local jobs. A restart plans local work from the manifest.
     #[serde(default)]
     pub quiet_embedded: bool,
 

@@ -1168,13 +1168,13 @@ impl CompactorState {
         }
     }
 
-    pub(crate) fn finish_quiet_compaction(&mut self, id: Ulid, output: SortedRun) {
+    pub(crate) fn finish_quiet_compaction(&mut self, id: Ulid, output: SortedRun, floor: u64) {
         self.finish_compaction(id, output);
-        self.record_quiet_commit(id);
+        self.record_quiet_commit(id, floor);
     }
 
-    pub(crate) fn record_quiet_commit(&mut self, id: Ulid) {
-        self.manifest.value.quiet_compaction_floor_ms = id.timestamp_ms();
+    pub(crate) fn record_quiet_commit(&mut self, id: Ulid, floor: u64) {
+        self.manifest.value.quiet_compaction_floor_ms = floor;
         self.compactions.value.core.recent_compactions.remove(&id);
     }
 
