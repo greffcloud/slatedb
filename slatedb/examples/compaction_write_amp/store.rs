@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
+use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::*;
@@ -83,10 +85,22 @@ impl MultipartUpload for Upload {
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(format!("{}_multipart_completes", self.group))
+            .or_default() += 1;
         self.inner.complete().await
     }
 
     async fn abort(&mut self) -> Result<()> {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(format!("{}_multipart_aborts", self.group))
+            .or_default() += 1;
         self.inner.abort().await
     }
 }
@@ -127,6 +141,16 @@ impl ObjectStore for Store {
             self.add(group, "get_bytes", result.range.end - result.range.start);
         }
         Ok(result)
+    }
+
+    async fn get_ranges(&self, path: &Path, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
+        self.add(category(path, None), "get_ranges_calls", 1);
+        coalesce_ranges(
+            ranges,
+            |range| self.get_range(path, range),
+            OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await
     }
 
     fn delete_stream(
@@ -170,5 +194,3 @@ impl ObjectStore for Store {
         self.inner.copy_opts(from, to, opts).await
     }
 }
-
-use futures::TryStreamExt;

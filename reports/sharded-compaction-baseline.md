@@ -8,12 +8,14 @@ cargo run --locked -p slatedb --features wal_disable,compaction_filters \
   --example compaction_write_amp_bench > baseline.csv
 ```
 
+Use separate Cargo target directories when comparing worktrees.
 The store holds objects in memory. SST requests carry the SlateDB caller tag.
 Counts include failed requests. Byte counts use the payload size for writes and the returned range
 for successful reads. Counters for boundary objects use separate rows.
 
-Each workload starts with a new database. The large workloads load 81,920 keys in 40 flushes.
-Each flush spans the base key range. The churn workload loads 4,096 keys.
+Each workload starts with a new database. The large workloads load up to 81,920 keys in 40 flushes.
+Each flush spans the base key range. The hot-prefix load leaves 64 gaps for later inserts.
+The churn workload loads 4,096 keys.
 The scheduler waits for each requested manifest state. Each workload runs five jobs.
 Waves one and three merge L0 into the base. Wave two builds a second run and merges both runs.
 Values contain 1,024 bytes. Compression and object-store WAL writes are disabled.
@@ -33,7 +35,7 @@ The harness runs GC after checkpoint expiry and before the probes.
 
 | Workload | Total write amp | Compaction write amp | SST PUTs by worker |
 |---|---:|---:|---:|
-| skewed_hot_prefix | 4.638198 | 3.557505 | 335 |
+| skewed_hot_prefix | 4.639598 | 3.558933 | 335 |
 | monotonic_append_with_tail_updates | 4.910697 | 3.753439 | 357 |
 | sparse_interior_overlap | 4.621659 | 3.635665 | 335 |
 | embedded_control_plane_churn | 4.996682 | 3.826615 | 21 |
