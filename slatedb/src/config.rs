@@ -1444,6 +1444,14 @@ pub struct CompactorOptions {
     #[serde(default)]
     pub enable_trivial_move: bool,
 
+    /// Run scheduler jobs serially inside the database coordinator. Set `worker` to `Some`.
+    /// External submissions and experimental incremental compaction use the distributed protocol.
+    /// The coordinator checks for external submissions every 30 seconds on its regular poll.
+    /// Call [`Db::wake_compactor`](crate::Db::wake_compactor) for immediate discovery.
+    /// Handoff waits for the current local job. A restart plans local work from the manifest.
+    #[serde(default)]
+    pub quiet_embedded: bool,
+
     /// Scheduler-specific options expressed as string key/value pairs.
     #[serde(default)]
     pub scheduler_options: HashMap<String, String>,
@@ -1535,6 +1543,7 @@ impl Default for CompactorOptions {
             manifest_update_timeout: Duration::from_secs(300),
             max_concurrent_compactions: 4,
             enable_trivial_move: false,
+            quiet_embedded: false,
             scheduler_options: HashMap::new(),
             worker: Some(CompactionWorkerOptions::default()),
             metric_level: None,
@@ -1558,6 +1567,7 @@ impl std::fmt::Debug for CompactorOptions {
                 &self.max_concurrent_compactions,
             )
             .field("enable_trivial_move", &self.enable_trivial_move)
+            .field("quiet_embedded", &self.quiet_embedded)
             .field("scheduler_options", &self.scheduler_options)
             .field("worker", &self.worker)
             .field("metric_level", &self.metric_level)
@@ -1592,6 +1602,12 @@ pub struct CompactionWorkerOptions {
 
     /// Maximum size of an output SST before a new one is rolled.
     pub max_sst_size: usize,
+
+    /// Minimum visible bytes for a disjoint SST to move during quiet embedded compaction.
+    /// Zero disables splicing. A positive minimum takes precedence over trivial moves.
+    /// A merge operator requires a full merge. A filter supplier must approve each moved range.
+    #[serde(default)]
+    pub min_spliced_sst_size: usize,
 
     /// Maximum number of concurrent tasks for fetching SST blocks during
     /// compaction. Higher values can improve throughput but use more resources.
@@ -1664,6 +1680,7 @@ impl Default for CompactionWorkerOptions {
             max_concurrent_compactions: 4,
             compactions_poll_interval: Duration::from_secs(5),
             heartbeat_interval: Duration::from_secs(10),
+            min_spliced_sst_size: 0,
             max_sst_size: 256 * 1024 * 1024,
             max_fetch_tasks: 4,
             bytes_to_fetch: 2 * 1024 * 1024,

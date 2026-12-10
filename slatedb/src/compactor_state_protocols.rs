@@ -270,24 +270,55 @@ impl CompactorStateWriter {
         Ok(())
     }
 
+    /// The first concurrent admin submission can advance the legacy GC cutoff.
+    /// Before a terminal job pins that cutoff, commit against the exact input manifest.
+    /// A competing writer forces a retry through the durable job protocol.
+    pub(crate) async fn try_finish_unanchored(
+        &mut self,
+        job: &crate::compactor_state::Compaction,
+        output: crate::db_state::SortedRun,
+    ) -> Result<bool, SlateDBError> {
+        let version: u64 = self.state.manifest().id.into();
+        let checkpoint = self.checkpoint_inputs().await?;
+        if checkpoint.manifest_id != version + 1 {
+            return Ok(false);
+        }
+        let mut next = CompactorState::new(
+            self.manifest.prepare_dirty()?,
+            self.state.compactions().clone(),
+        );
+        next.add_compaction(job.clone())?;
+        next.finish_quiet_compaction(job.id(), output);
+        match self.manifest.update(next.manifest().clone()).await {
+            Ok(()) => {
+                self.state = next;
+                Ok(true)
+            }
+            Err(err) if err.is_sequenced_write_conflict() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn checkpoint_inputs(&mut self) -> Result<crate::Checkpoint, SlateDBError> {
+        let id = self.rand.rng().gen_uuid();
+        self.manifest
+            .write_checkpoint(
+                id,
+                &CheckpointOptions {
+                    lifetime: Some(self.checkpoint_lifetime),
+                    ..CheckpointOptions::default()
+                },
+            )
+            .await
+    }
+
     /// Persists the updated manifest after a compaction finishes.
     ///
     /// A checkpoint is written first to prevent GC from deleting SSTs that are about
     /// to be removed. Its configured lifetime keeps them available to in-flight
     /// operations such as iterator scans.
     async fn write_manifest(&mut self) -> Result<(), SlateDBError> {
-        // write the checkpoint first so that it points to the manifest with the ssts
-        // being removed
-        let checkpoint_id = self.rand.rng().gen_uuid();
-        self.manifest
-            .write_checkpoint(
-                checkpoint_id,
-                &CheckpointOptions {
-                    lifetime: Some(self.checkpoint_lifetime),
-                    ..CheckpointOptions::default()
-                },
-            )
-            .await?;
+        self.checkpoint_inputs().await?;
         self.state
             .merge_remote_manifest(self.manifest.prepare_dirty()?);
         let dirty = self.state.manifest().clone();
@@ -1143,6 +1174,70 @@ mod tests {
             Some(system_clock.now() + checkpoint_lifetime),
             checkpoint.expire_time
         );
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn quiet_commit_keeps_inputs_when_interrupted(#[case] abort: bool) {
+        use crate::compactor_state::SourceId;
+        use crate::db_state::SortedRun;
+        use crate::test_utils::bounded_sst_view;
+        let backing = Arc::new(InMemory::new());
+        let gated = Arc::new(GatedObjectStore::new(backing.clone()));
+        let path = Path::from(ROOT);
+        let manifests = Arc::new(ManifestStore::new(&path, gated.clone()));
+        let jobs = Arc::new(CompactionsStore::new(&path, gated.clone()));
+        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let rand = Arc::new(DbRand::new(17));
+        let view = bounded_sst_view(10, b"a", b"b");
+        let mut core = ManifestCore::new();
+        Arc::make_mut(&mut core.tree).l0.push_front(view.clone());
+        StoredManifest::create_new_db(manifests.clone(), core, clock.clone())
+            .await
+            .unwrap();
+        let opts = CompactorOptions::default();
+        let mut writer = CompactorStateWriter::new(
+            manifests.clone(),
+            jobs.clone(),
+            clock.clone(),
+            &opts,
+            rand.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let job = Compaction::new(
+            Ulid::new(),
+            CompactionSpec::new(vec![SourceId::SstView(view.id)], 0),
+        );
+        let output = SortedRun::new(0, [view.clone()]);
+        let wait_for = gated.put_opts_gate.arrivals() + 2;
+        gated.put_opts_gate.close();
+        gated.put_opts_gate.admit(1);
+        let task = tokio::spawn(async move { writer.try_finish_unanchored(&job, output).await });
+        gated.put_opts_gate.wait_for_arrivals(wait_for).await;
+        if abort {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            gated.put_opts_gate.release();
+        } else {
+            AdminBuilder::new(ROOT, backing)
+                .build()
+                .create_detached_checkpoint(&CheckpointOptions::default())
+                .await
+                .unwrap();
+            gated.put_opts_gate.release();
+            assert!(!task.await.unwrap().unwrap());
+        }
+        let reopened = CompactorStateWriter::new(manifests, jobs, clock, &opts, rand, None)
+            .await
+            .unwrap();
+        let state = reopened.state.db_state();
+        assert_eq!(state.tree.l0.front(), Some(&view));
+        assert!(state.tree.compacted.is_empty());
+        assert_eq!(reopened.state.manifest().value.quiet_compaction_floor_ms, 0);
     }
 
     #[tokio::test]

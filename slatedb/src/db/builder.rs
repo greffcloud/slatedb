@@ -1050,6 +1050,10 @@ impl<P: Into<Path>> DbBuilder<P> {
 
         let mut compactor_tx = None;
         if let Some(mut compactor_builder) = compactor_builder {
+            #[cfg(feature = "compaction_filters")]
+            if compactor_builder.compaction_filter_supplier.is_some() {
+                compactor_builder.options.enable_trivial_move = false;
+            }
             compactor_builder.options.metric_level = compactor_builder
                 .options
                 .metric_level
@@ -1823,6 +1827,37 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         )
     }
 
+    fn quiet_executor(
+        &self,
+        store: Arc<TableStore>,
+        recorder: &MetricsRecorderHelper,
+    ) -> Option<Arc<crate::compactor::QuietExecutor>> {
+        use crate::compactor::stats::WorkerStats;
+        use crate::compactor_executor::{TokioCompactionExecutor, TokioCompactionExecutorOptions};
+        let options = self.options.worker.as_ref()?;
+        if !self.options.quiet_embedded || self.options.enable_experimental_incremental_compaction {
+            return None;
+        }
+        let (tx, _) = async_channel::unbounded();
+        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
+            handle: self.compaction_runtime.clone(),
+            options: Arc::new(options.clone()),
+            worker_tx: tx,
+            table_store: store,
+            rand: self.rand.clone(),
+            stats: Arc::new(CompactionStats::new(recorder)),
+            worker_stats: WorkerStats::new(recorder, "embedded"),
+            clock: self.system_clock.clone(),
+            merge_operator: self.merge_operator.clone(),
+            #[cfg(feature = "compaction_filters")]
+            compaction_filter_supplier: self.compaction_filter_supplier.clone(),
+        });
+        Some(Arc::new(crate::compactor::QuietExecutor {
+            executor,
+            poll_worker: Arc::new(false.into()),
+        }))
+    }
+
     /// Build a CompactorEventHandler and optionally an embedded worker from this builder's
     /// configuration.
     ///
@@ -1837,9 +1872,10 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         handoff_gate: Option<Arc<HandoffGate>>,
     ) -> Result<CompactorHandlers, SlateDBError> {
         let recorder = MetricsRecorderHelper::new(
-            self.metrics_recorder,
+            self.metrics_recorder.clone(),
             self.options.metric_level.unwrap_or_default(),
         );
+        let quiet = self.quiet_executor(table_store.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
@@ -1859,6 +1895,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
+        handler.quiet = quiet.clone();
         if let Some(gate) = handoff_gate.as_ref() {
             handler = handler.with_handoff_gate(Arc::clone(gate));
         }
@@ -1878,6 +1915,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
             );
+            worker_handler.poll_enabled = quiet.as_ref().map(|q| q.poll_worker.clone());
             if let Some(gate) = handoff_gate {
                 worker_handler = worker_handler.with_handoff_gate(gate);
             }
@@ -1905,9 +1943,10 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         handoff_gate: Option<Arc<HandoffGate>>,
     ) -> CompactorHandlers {
         let recorder = MetricsRecorderHelper::new(
-            self.metrics_recorder,
+            self.metrics_recorder.clone(),
             self.options.metric_level.unwrap_or_default(),
         );
+        let quiet = self.quiet_executor(table_store.clone(), &recorder);
         let options = Arc::new(self.options);
         let scheduler_supplier = self
             .scheduler_supplier
@@ -1922,6 +1961,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             (None, None)
         };
         let handler = DeferredCompactorEventHandler::new(DeferredCompactorInit {
+            quiet: quiet.clone(),
             manifest_store: manifest_store.clone(),
             compactions_store: compactions_store.clone(),
             options: options.clone(),
@@ -1953,6 +1993,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             if let Some(ready_rx) = ready_rx {
                 worker_handler = worker_handler.with_coordinator_ready(ready_rx);
             }
+            worker_handler.poll_enabled = quiet.as_ref().map(|q| q.poll_worker.clone());
             if let Some(gate) = handoff_gate {
                 worker_handler = worker_handler.with_handoff_gate(gate);
             }

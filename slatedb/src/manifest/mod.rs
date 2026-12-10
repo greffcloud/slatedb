@@ -828,6 +828,8 @@ pub(crate) struct Manifest {
     // todo: try to make this writable only from module
     pub(crate) writer_epoch: u64,
     pub(crate) compactor_epoch: u64,
+    /// Lower bound for new local job timestamps. GC also checks the durable job state.
+    pub(crate) quiet_compaction_floor_ms: u64,
 }
 
 /// A manifest snapshot paired with its version ID for monotonic ordering.
@@ -987,6 +989,7 @@ impl Manifest {
             core,
             writer_epoch: 0,
             compactor_epoch: 0,
+            quiet_compaction_floor_ms: 0,
         }
     }
 
@@ -1035,6 +1038,7 @@ impl Manifest {
             core: parent_manifest.core.init_clone_db(),
             writer_epoch: parent_manifest.writer_epoch,
             compactor_epoch: parent_manifest.compactor_epoch,
+            quiet_compaction_floor_ms: 0,
         }
     }
 
@@ -1599,6 +1603,7 @@ impl Manifest {
             core,
             writer_epoch: 0,
             compactor_epoch: 0,
+            quiet_compaction_floor_ms: 0,
         })
     }
 

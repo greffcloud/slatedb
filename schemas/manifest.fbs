@@ -148,6 +148,9 @@ table ManifestV2 {
     // (RFC-0024). Persisted so the writer can detect accidental reconfiguration
     // on startup. Absent when no extractor is configured.
     segment_extractor_name: string;
+
+    // Start time of the last committed quiet embedded job.
+    quiet_compaction_floor_ms: ulong;
 }
 
 // Per-segment LSM state. Structurally mirrors the top-level `l0` / `compacted` /

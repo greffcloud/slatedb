@@ -2061,7 +2061,7 @@ impl Db {
             return false;
         }
         // Only wakes travel on this channel: one still queued polls after this call.
-        !tx.is_empty() || tx.try_send(CompactorMessage::PollManifest).is_ok()
+        !tx.is_empty() || tx.try_send(CompactorMessage::Wake).is_ok()
     }
 
     /// Begin a new transaction with the specified isolation level.

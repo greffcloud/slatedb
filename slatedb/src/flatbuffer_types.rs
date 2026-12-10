@@ -349,6 +349,7 @@ impl FlatBufferManifestCodec {
             core,
             writer_epoch: manifest.writer_epoch(),
             compactor_epoch: manifest.compactor_epoch(),
+            quiet_compaction_floor_ms: 0,
         })
     }
 
@@ -466,6 +467,7 @@ impl FlatBufferManifestCodec {
             core,
             writer_epoch: manifest.writer_epoch(),
             compactor_epoch: manifest.compactor_epoch(),
+            quiet_compaction_floor_ms: manifest.quiet_compaction_floor_ms(),
         })
     }
 
@@ -1361,6 +1363,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 sequence_tracker: Some(sequence_tracker),
                 segments: Some(segments),
                 segment_extractor_name,
+                quiet_compaction_floor_ms: manifest.quiet_compaction_floor_ms,
             },
         );
         self.builder.finish(manifest, None);

@@ -282,6 +282,7 @@ pub(crate) enum CompactorMessage {
     LogStats,
     /// Ticker-triggered message to refresh the manifest and schedule compactions.
     PollManifest,
+    Wake,
     /// Fast ticker to commit any `Compacted` entries written by workers without
     /// waiting for the full `poll_interval` cycle.
     CommitCompacted,
@@ -358,6 +359,12 @@ impl Compactor {
             Arc<dyn CompactionFilterSupplier>,
         >,
     ) -> Self {
+        #[cfg(feature = "compaction_filters")]
+        let options = CompactorOptions {
+            enable_trivial_move: options.enable_trivial_move
+                && compaction_filter_supplier.is_none(),
+            ..options
+        };
         let stats = Arc::new(CompactionStats::new(recorder));
         let task_executor = Arc::new(MessageHandlerExecutor::new(
             closed_result,
@@ -559,12 +566,21 @@ impl Compactor {
     }
 }
 
+/// Execute local jobs and enable worker polling for durable submissions.
+pub(crate) struct QuietExecutor {
+    pub(crate) executor: crate::compactor_executor::TokioCompactionExecutor,
+    pub(crate) poll_worker: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Event-driven controller for compaction orchestration.
 ///
 /// The [`CompactorEventHandler`] implements [`MessageHandler<CompactorMessage>`] and
 /// runs inside the compactor task's message loop. It reacts to periodic tickers and
 /// executor callbacks, and coordinates scheduling and execution of compactions.
 pub(crate) struct CompactorEventHandler {
+    pub(crate) quiet: Option<Arc<QuietExecutor>>,
+    compactions_store: Arc<CompactionsStore>,
+    last_admin_poll: Option<chrono::DateTime<chrono::Utc>>,
     state_writer: CompactorStateWriter,
     options: Arc<CompactorOptions>,
     scheduler: Arc<dyn CompactionScheduler + Send + Sync>,
@@ -624,6 +640,10 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
         };
         match message {
             CompactorMessage::LogStats => self.handle_log_ticker(),
+            CompactorMessage::Wake => {
+                self.last_admin_poll = None;
+                self.handle_ticker().await?;
+            }
             CompactorMessage::PollManifest => self.handle_ticker().await?,
             CompactorMessage::CommitCompacted => {
                 // A remote worker can only produce a new Compacted result for a
@@ -651,6 +671,7 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
 
 /// Parameters needed to construct [`CompactorEventHandler`] inside its background task.
 pub(crate) struct DeferredCompactorInit {
+    pub(crate) quiet: Option<Arc<QuietExecutor>>,
     pub(crate) manifest_store: Arc<ManifestStore>,
     pub(crate) compactions_store: Arc<CompactionsStore>,
     pub(crate) options: Arc<CompactorOptions>,
@@ -708,6 +729,7 @@ impl MessageHandler<CompactorMessage> for DeferredCompactorEventHandler {
             cfg.expected_epoch,
         )
         .await?;
+        handler.quiet = cfg.quiet.clone();
         if let Some(gate) = gate.clone() {
             handler = handler.with_handoff_gate(gate);
         }
@@ -771,7 +793,7 @@ impl CompactorEventHandler {
     ) -> Result<Self, SlateDBError> {
         let state_writer = CompactorStateWriter::new(
             manifest_store,
-            compactions_store,
+            compactions_store.clone(),
             system_clock.clone(),
             options.as_ref(),
             rand.clone(),
@@ -781,6 +803,9 @@ impl CompactorEventHandler {
         let compactor_epoch = state_writer.state.manifest().value.compactor_epoch;
         stats.compactor_epoch.set(compactor_epoch as i64);
         Ok(Self {
+            quiet: None,
+            compactions_store,
+            last_admin_poll: None,
             state_writer,
             options,
             scheduler,
@@ -920,12 +945,163 @@ impl CompactorEventHandler {
 
     /// Handles a polling tick by refreshing compactions and the manifest, then possibly scheduling compactions.
     async fn handle_ticker(&mut self) -> Result<(), SlateDBError> {
+        if let Some(quiet) = self.quiet.clone() {
+            return self.handle_quiet_tick(&quiet).await;
+        }
         self.state_writer.refresh().await?;
         self.reclaim_stale_workers().await?;
         self.update_distributed_compaction_metrics();
         self.commit_compacted_entries().await?;
         self.maybe_schedule_compactions().await?;
         self.maybe_validate_submitted_compactions().await?;
+        Ok(())
+    }
+
+    async fn handle_quiet_tick(&mut self, quiet: &QuietExecutor) -> Result<(), SlateDBError> {
+        use std::sync::atomic::Ordering;
+        let active = self.state().active_compactions().next().is_some();
+        let now = self.system_clock.now();
+        let check_admin = self
+            .last_admin_poll
+            .is_none_or(|t| now - t >= chrono::TimeDelta::seconds(30));
+        let mut refresh = active;
+        if check_admin {
+            let current: u64 = self.state().compactions().id.into();
+            refresh |= !self
+                .compactions_store
+                .list_compactions(current + 1..)
+                .await?
+                .is_empty();
+            self.last_admin_poll = Some(now);
+        }
+        if refresh {
+            self.state_writer.load_compactions().await?;
+        }
+        self.state_writer.load_manifest().await?;
+        if self.state().active_compactions().next().is_some() {
+            quiet.poll_worker.store(true, Ordering::Release);
+            self.reclaim_stale_workers().await?;
+            self.commit_compacted_entries().await?;
+            self.maybe_validate_submitted_compactions().await?;
+            return Ok(());
+        }
+
+        quiet.poll_worker.store(false, Ordering::Release);
+        if self.options.max_concurrent_compactions == 0
+            || self
+                .options
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.max_concurrent_compactions == 0)
+        {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .scheduler
+            .propose(&self.state().into())
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        self.execute_quiet_job(quiet, spec).await
+    }
+
+    async fn execute_quiet_job(
+        &mut self,
+        quiet: &QuietExecutor,
+        spec: CompactionSpec,
+    ) -> Result<(), SlateDBError> {
+        // A retained terminal job pins the cutoff used by earlier collectors.
+        let anchor = self
+            .state()
+            .compactions()
+            .value
+            .iter()
+            .map(Compaction::id)
+            .max();
+        let legacy_floor =
+            anchor.or_else(|| self.state().db_state().max_l0_ulid_timestamp_across_trees());
+        let floor = self
+            .state()
+            .manifest()
+            .value
+            .quiet_compaction_floor_ms
+            .max(legacy_floor.map_or(0, |id| id.timestamp_ms()));
+        let id = self.rand.rng().gen_ulid(self.system_clock.as_ref());
+        if id.timestamp_ms() < floor {
+            warn!("waiting for the embedded job clock [floor={floor}, id={id}]");
+            return Ok(());
+        }
+        let job = Compaction::new(id, spec);
+        if self.validate_compaction(&job).is_err() {
+            return Ok(());
+        }
+        if job.spec().is_drain() {
+            self.state_mut().add_compaction(job)?;
+            self.state_mut().finish_drain_compaction(id);
+            self.state_mut().record_quiet_commit(id);
+            return self.state_writer.write_manifest_safely().await;
+        }
+        let args =
+            CompactionWorkerHandler::build_job_args(&job, self.state().db_state(), "embedded")?;
+        let inputs: HashSet<_> = args
+            .l0_sst_views
+            .iter()
+            .chain(args.sorted_runs.iter().flat_map(SortedRun::sst_views))
+            .map(|v| v.sst.id)
+            .collect();
+        let use_trivial_move = self.options.enable_trivial_move
+            && self
+                .options
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.min_spliced_sst_size == 0);
+        let trivial = use_trivial_move
+            .then(|| job.trivial_move_output(self.state().db_state()))
+            .flatten();
+        let result = match trivial {
+            Some(output) => Ok(output),
+            None => quiet.executor.execute_embedded(args).await,
+        };
+        let output = match result {
+            Ok(output) => output,
+            Err(err) => {
+                warn!("embedded compaction failed [id={id}, error={err}]");
+                return Ok(());
+            }
+        };
+        // Reused inputs have manifest protection. Fresh files must satisfy the job watermark.
+        if output.sst_views().iter().any(|v| {
+            !inputs.contains(&v.sst.id) && v.sst.id.value().timestamp_ms() < id.timestamp_ms()
+        }) {
+            warn!("discarding embedded output after a clock rollback [id={id}]");
+            return Ok(());
+        }
+        if anchor.is_some() {
+            self.state_mut().add_compaction(job)?;
+            self.state_mut().finish_quiet_compaction(id, output);
+            self.state_writer.write_manifest_safely().await?;
+        } else if !self
+            .state_writer
+            .try_finish_unanchored(&job, output)
+            .await?
+        {
+            self.state_writer.refresh().await?;
+            if self.validate_compaction(&job).is_ok()
+                && self.state_mut().add_compaction(job).is_ok()
+            {
+                self.state_writer.write_compactions_safely().await?;
+                self.maybe_validate_submitted_compactions().await?;
+                quiet
+                    .poll_worker
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
+        self.stats
+            .last_compaction_ts
+            .set(self.system_clock.now().timestamp());
         Ok(())
     }
 
@@ -2622,11 +2798,15 @@ mod tests {
     /// A drain submitted through `Admin` waits for the embedded compactor's next poll, an hour
     /// away here; `Db::wake_compactor` runs that poll at once. A database without an embedded
     /// compactor has none to wake.
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_wake_compactor_applies_a_submitted_drain() {
+    async fn test_wake_compactor_applies_a_submitted_drain(#[case] quiet: bool) {
         let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_wake_compactor_applies_a_submitted_drain";
         let mut compactor = compactor_options();
+        compactor.quiet_embedded = quiet;
         compactor.poll_interval = Duration::from_secs(3600);
         let mut options = db_options(Some(compactor));
         options.flush_interval = None;

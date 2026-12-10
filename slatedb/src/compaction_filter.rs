@@ -196,6 +196,14 @@ pub trait CompactionFilter: Send + Sync {
 /// It creates a new filter instance for each compaction job, providing isolated state per job.
 #[async_trait]
 pub trait CompactionFilterSupplier: Send + Sync {
+    /// Return true if every entry in this range can bypass the filter during this compaction.
+    /// The range includes `first_key`. The upper bound can be inclusive, exclusive, or unbounded.
+    /// A skipped range produces no filter callbacks. Each remaining merge span uses its own filter.
+    /// Suppliers that require all entries or job callbacks must keep the default.
+    fn can_skip_range(&self, _first_key: &[u8], _end: std::ops::Bound<&[u8]>) -> bool {
+        false
+    }
+
     /// Creates a filter for a compaction job. Return Err to abort compaction.
     ///
     /// This method is called each time a compaction job starts or resumes. If a compaction

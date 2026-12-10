@@ -1067,6 +1067,8 @@ impl CompactorState {
             recent_snapshot_min_seq: remote_manifest.value.core.recent_snapshot_min_seq,
             sequence_tracker: remote_manifest.value.core.sequence_tracker,
         };
+        remote_manifest.value.quiet_compaction_floor_ms =
+            self.manifest.value.quiet_compaction_floor_ms;
         remote_manifest.value.core = merged;
         remote_manifest.value.prune_external_sst_ids();
         self.manifest = remote_manifest;
@@ -1164,6 +1166,16 @@ impl CompactorState {
         {
             f(compaction);
         }
+    }
+
+    pub(crate) fn finish_quiet_compaction(&mut self, id: Ulid, output: SortedRun) {
+        self.finish_compaction(id, output);
+        self.record_quiet_commit(id);
+    }
+
+    pub(crate) fn record_quiet_commit(&mut self, id: Ulid) {
+        self.manifest.value.quiet_compaction_floor_ms = id.timestamp_ms();
+        self.compactions.value.core.recent_compactions.remove(&id);
     }
 
     /// Applies the effects of a finished compaction to the in-memory manifest.

@@ -208,6 +208,9 @@ impl GcTask for CompactedGcTask {
         // manifest) and the compaction low watermark _after_ the SSTs are added to the manifest.
         // This would allow the GC to delete the latest compaction job output SST since they would
         // not be active, and would be older than the low watermark.
+        // Take the inventory before reading either watermark. A later coordinator can start
+        // work in a new epoch while this collector still holds the previous manifest.
+        let inventory = self.table_store.list_compacted_ssts(..).await?;
         let state_reader = CompactorStateReader::new(&self.manifest_store, &self.compactions_store);
         let view = state_reader.read_view().await?;
         let compactions = view.compactions;
@@ -215,7 +218,18 @@ impl GcTask for CompactedGcTask {
             id: manifest_id,
             manifest,
         } = view.manifest;
-        let compaction_low_watermark_dt = Self::compaction_low_watermark_dt(&compactions);
+        let mut compaction_low_watermark_dt = Self::compaction_low_watermark_dt(&compactions);
+        if compactions.as_ref().is_some_and(|state| {
+            state.compactor_epoch() == manifest.compactor_epoch
+                && state.recent_compactions().all(|job| !job.active())
+        }) {
+            if let Some(floor) = i64::try_from(manifest.quiet_compaction_floor_ms)
+                .ok()
+                .and_then(DateTime::from_timestamp_millis)
+            {
+                compaction_low_watermark_dt = compaction_low_watermark_dt.max(floor);
+            }
+        }
         let active_ssts = self
             .list_active_l0_and_compacted_ssts(manifest_id, &manifest)
             .await?;
@@ -237,11 +251,7 @@ impl GcTask for CompactedGcTask {
             compaction_low_watermark_dt,
             newest_l0_dt,
         );
-        let ssts_to_delete = self
-            .table_store
-            // List all SSTs in the table store
-            .list_compacted_ssts(..)
-            .await?
+        let ssts_to_delete = inventory
             .into_iter()
             // Filter out SSTs that were more recently created than the cutoff_dt
             .filter(|sst| DateTime::<Utc>::from(sst.id.value().datetime()) < cutoff_dt)
@@ -549,6 +559,8 @@ mod tests {
         // most_recent_sst_dt boundary is 3_000ms and the compaction
         // low watermark (2_000ms) becomes the effective cutoff (see below).
         let mut dirty = stored_manifest.prepare_dirty().unwrap();
+        // A resumed distributed job still protects its files after a quiet commit.
+        dirty.value.quiet_compaction_floor_ms = 4_000;
         Arc::make_mut(&mut dirty.value.core.tree)
             .l0
             .push_back(SsTableView::identity(active_handle));

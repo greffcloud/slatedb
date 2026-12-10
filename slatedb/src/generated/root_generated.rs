@@ -4356,6 +4356,7 @@ impl<'a> ManifestV2<'a> {
   pub const VT_SEQUENCE_TRACKER: flatbuffers::VOffsetT = 34;
   pub const VT_SEGMENTS: flatbuffers::VOffsetT = 36;
   pub const VT_SEGMENT_EXTRACTOR_NAME: flatbuffers::VOffsetT = 38;
+  pub const VT_QUIET_COMPACTION_FLOOR_MS: flatbuffers::VOffsetT = 40;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -4367,6 +4368,7 @@ impl<'a> ManifestV2<'a> {
     args: &'args ManifestV2Args<'args>
   ) -> flatbuffers::WIPOffset<ManifestV2<'bldr>> {
     let mut builder = ManifestV2Builder::new(_fbb);
+    builder.add_quiet_compaction_floor_ms(args.quiet_compaction_floor_ms);
     builder.add_recent_snapshot_min_seq(args.recent_snapshot_min_seq);
     builder.add_last_l0_seq(args.last_l0_seq);
     builder.add_last_l0_clock_tick(args.last_l0_clock_tick);
@@ -4515,6 +4517,13 @@ impl<'a> ManifestV2<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ManifestV2::VT_SEGMENT_EXTRACTOR_NAME, None)}
   }
+  #[inline]
+  pub fn quiet_compaction_floor_ms(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(ManifestV2::VT_QUIET_COMPACTION_FLOOR_MS, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for ManifestV2<'_> {
@@ -4542,6 +4551,7 @@ impl flatbuffers::Verifiable for ManifestV2<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u8>>>("sequence_tracker", Self::VT_SEQUENCE_TRACKER, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<Segment>>>>("segments", Self::VT_SEGMENTS, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("segment_extractor_name", Self::VT_SEGMENT_EXTRACTOR_NAME, false)?
+     .visit_field::<u64>("quiet_compaction_floor_ms", Self::VT_QUIET_COMPACTION_FLOOR_MS, false)?
      .finish();
     Ok(())
   }
@@ -4565,6 +4575,7 @@ pub struct ManifestV2Args<'a> {
     pub sequence_tracker: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u8>>>,
     pub segments: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<Segment<'a>>>>>,
     pub segment_extractor_name: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub quiet_compaction_floor_ms: u64,
 }
 impl<'a> Default for ManifestV2Args<'a> {
   #[inline]
@@ -4588,6 +4599,7 @@ impl<'a> Default for ManifestV2Args<'a> {
       sequence_tracker: None,
       segments: None,
       segment_extractor_name: None,
+      quiet_compaction_floor_ms: 0,
     }
   }
 }
@@ -4670,6 +4682,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> ManifestV2Builder<'a, 'b, A> {
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ManifestV2::VT_SEGMENT_EXTRACTOR_NAME, segment_extractor_name);
   }
   #[inline]
+  pub fn add_quiet_compaction_floor_ms(&mut self, quiet_compaction_floor_ms: u64) {
+    self.fbb_.push_slot::<u64>(ManifestV2::VT_QUIET_COMPACTION_FLOOR_MS, quiet_compaction_floor_ms, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> ManifestV2Builder<'a, 'b, A> {
     let start = _fbb.start_table();
     ManifestV2Builder {
@@ -4709,6 +4725,7 @@ impl core::fmt::Debug for ManifestV2<'_> {
       ds.field("sequence_tracker", &self.sequence_tracker());
       ds.field("segments", &self.segments());
       ds.field("segment_extractor_name", &self.segment_extractor_name());
+      ds.field("quiet_compaction_floor_ms", &self.quiet_compaction_floor_ms());
       ds.finish()
   }
 }

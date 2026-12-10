@@ -194,6 +194,8 @@ pub(crate) struct CompactionWorkerHandler {
     /// [`Self::heartbeat_owned_jobs`]); progress reports themselves never
     /// write.
     job_progress: BTreeMap<Ulid, Option<CompactionContext>>,
+    /// Quiet coordinators wake the worker for durable jobs.
+    pub(crate) poll_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Readiness signal from an embedded coordinator using deferred startup.
     /// When set, `init` waits for the coordinator before starting poll ticks.
     coordinator_ready: Option<tokio::sync::watch::Receiver<bool>>,
@@ -223,6 +225,7 @@ impl CompactionWorkerHandler {
             rand,
             fp_registry,
             job_progress: BTreeMap::new(),
+            poll_enabled: None,
             coordinator_ready: None,
             handoff_gate: None,
         }
@@ -456,7 +459,7 @@ impl CompactionWorkerHandler {
         }
     }
 
-    fn build_job_args(
+    pub(crate) fn build_job_args(
         compaction: &Compaction,
         db_state: &ManifestCore,
         _worker_id: &str,
@@ -767,6 +770,14 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
         } else {
             None
         };
+        if self.job_progress.is_empty()
+            && self
+                .poll_enabled
+                .as_ref()
+                .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Ok(());
+        }
         if !self.ensure_loaded().await? {
             warn!(
                 ".compactions does not exist yet; retrying on the next poll [worker_id={}]",
