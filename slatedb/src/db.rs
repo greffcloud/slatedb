@@ -192,6 +192,8 @@ pub(crate) struct DbInner {
     /// When true, `replay_wal` skips the trailing `refresh_manifest` round trip
     /// (used when a pre-claimed manifest + external quorum WAL already fenced).
     pub(crate) skip_post_replay_manifest_refresh: AtomicBool,
+    /// Recent checkpoint manifests, for readers that open a checkpoint in this process.
+    pub(crate) checkpoint_manifests: crate::checkpoint::CheckpointManifests,
 }
 
 impl DbInner {
@@ -279,6 +281,7 @@ impl DbInner {
             quiet_manifest: Default::default(),
             skip_manifest_write_on_close: AtomicBool::new(false),
             skip_post_replay_manifest_refresh: AtomicBool::new(false),
+            checkpoint_manifests: crate::checkpoint::CheckpointManifests::default(),
         };
         Ok(db_inner)
     }

@@ -143,7 +143,7 @@ use crate::db::DbInner;
 use crate::db::HandoffGate;
 use crate::db_cache::SplitCache;
 use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, UnownedDbCache};
-use crate::db_reader::{DbReader, DbReaderMode};
+use crate::db_reader::{DbReader, DbReaderMode, InitialManifest as ReaderManifest};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
 use crate::dispatcher::{MessageHandler, MessageHandlerExecutor};
 use crate::error::SlateDBError;
@@ -1027,6 +1027,9 @@ impl<P: Into<Path>> DbBuilder<P> {
         inner
             .skip_post_replay_manifest_refresh
             .store(self.skip_post_replay_manifest_refresh, Ordering::Release);
+        inner
+            .checkpoint_manifests
+            .set_store(path.clone(), Arc::clone(&manifest_store));
         let handoff_gate = Arc::clone(&inner.handoff_gate);
 
         // Setup background tasks
@@ -2297,7 +2300,9 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     wal_reader: Option<Arc<dyn wal::WalReader>>,
-    db_cache: Option<DbCacheAndScope>,
+    /// `None` selects the default cache. `build` creates it, so a caller that sets its own cache
+    /// does not pay to create the default one.
+    db_cache: Option<Option<DbCacheAndScope>>,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
@@ -2308,6 +2313,7 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     rand: Arc<DbRand>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     write_observer: Option<Box<dyn WriteObserver>>,
+    checkpoint_state: Option<crate::checkpoint::CheckpointState>,
 }
 
 impl<P: Into<Path>> DbReaderBuilder<P> {
@@ -2318,7 +2324,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             object_store,
             wal_object_store: None,
             wal_reader: None,
-            db_cache: default_db_cache(),
+            db_cache: None,
             mode: DbReaderMode::default(),
             merge_operator: None,
             block_transformer: None,
@@ -2329,12 +2335,27 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             rand: Arc::new(DbRand::default()),
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             write_observer: None,
+            checkpoint_state: None,
         }
     }
 
     /// Sets how the reader chooses and refreshes database state.
     pub fn with_reader_mode(mut self, mode: DbReaderMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Opens the reader on a checkpoint that a [`crate::Db`] in this process holds in memory.
+    ///
+    /// Get `state` from [`crate::Db::checkpoint_state`]. This call sets the reader mode to
+    /// [`DbReaderMode::Checkpoint`] for the checkpoint in `state`. [`Self::build`] then reads no
+    /// manifest from object storage. If a later [`Self::with_reader_mode`] call selects another
+    /// mode, `build` ignores `state`.
+    ///
+    /// `build` returns an error if `state` comes from a database at another path.
+    pub fn with_checkpoint_state(mut self, state: crate::checkpoint::CheckpointState) -> Self {
+        self.mode = DbReaderMode::Checkpoint(state.checkpoint.id);
+        self.checkpoint_state = Some(state);
         self
     }
 
@@ -2392,16 +2413,16 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
         // Wrap so Db::close()/DbReader::close() can't close a cache the
         // caller owns and may be sharing with other instances.
-        self.db_cache = Some(DbCacheAndScope::new(
+        self.db_cache = Some(Some(DbCacheAndScope::new(
             Arc::new(UnownedDbCache::new(db_cache)),
             db_cache_id,
-        ));
+        )));
         self
     }
 
     /// Disables the sst block/metadata cache
     pub fn with_db_cache_disabled(mut self) -> Self {
-        self.db_cache = None;
+        self.db_cache = Some(None);
         self
     }
 
@@ -2505,35 +2526,75 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
 
         // Validate WAL object store configuration.
         let manifest_store = Arc::new(ManifestStore::new(&path, retrying_object_store.clone()));
-        let latest_manifest =
-            StoredManifest::try_load(Arc::clone(&manifest_store), self.system_clock.clone())
-                .await?;
-        if let Some(latest_manifest) = &latest_manifest {
-            latest_manifest
-                .db_state()
-                .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
-        }
-
-        // Resolve external SSTs against the manifest the reader will actually
-        // read from: the pinned checkpoint's manifest when a checkpoint id is
-        // given (compaction may have pruned re-localized external SSTs from
-        // the latest manifest), and the latest manifest otherwise.
-        let external_ssts = match (&latest_manifest, self.mode) {
-            (Some(latest_stored_manifest), DbReaderMode::Checkpoint(checkpoint_id)) => {
-                let checkpoint = latest_stored_manifest
-                    .db_state()
-                    .find_checkpoint(checkpoint_id)
-                    .ok_or(SlateDBError::CheckpointMissing(checkpoint_id))?;
-                manifest_store
-                    .read_manifest(checkpoint.manifest_id)
-                    .await?
-                    .external_ssts()
+        let checkpoint_state = self
+            .checkpoint_state
+            .filter(|state| self.mode == DbReaderMode::Checkpoint(state.checkpoint.id));
+        let (initial, external_ssts) = match checkpoint_state {
+            // The writer in this process holds the manifest, so read none.
+            Some(state) => {
+                if state.path != path {
+                    return Err(SlateDBError::CheckpointStatePathMismatch {
+                        state_path: state.path,
+                        reader_path: path,
+                    }
+                    .into());
+                }
+                let manifest = &state.manifest.manifest;
+                manifest
+                    .core
+                    .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
+                let external_ssts = manifest.external_ssts();
+                (Some(ReaderManifest::Seeded(state)), external_ssts)
             }
-            (Some(latest_stored_manifest), _) => latest_stored_manifest.manifest().external_ssts(),
-            (None, _) => HashMap::new(),
+            None => {
+                let latest = StoredManifest::try_load(
+                    Arc::clone(&manifest_store),
+                    self.system_clock.clone(),
+                )
+                .await?;
+                match latest {
+                    Some(latest) => {
+                        latest
+                            .db_state()
+                            .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
+                        // Resolve external SSTs against the manifest the reader will actually
+                        // read from: the pinned checkpoint's manifest when a checkpoint id is
+                        // given (compaction may have pruned re-localized external SSTs from
+                        // the latest manifest), and the latest manifest otherwise.
+                        let checkpoint_manifest = match self.mode {
+                            DbReaderMode::Checkpoint(checkpoint_id) => {
+                                let checkpoint =
+                                    latest
+                                        .db_state()
+                                        .find_checkpoint(checkpoint_id)
+                                        .ok_or(SlateDBError::CheckpointMissing(checkpoint_id))?;
+                                if checkpoint.manifest_id == latest.id() {
+                                    None
+                                } else {
+                                    let id = checkpoint.manifest_id;
+                                    let manifest = manifest_store.read_manifest(id).await?;
+                                    Some(Box::new(VersionedManifest::from_manifest(id, manifest)))
+                                }
+                            }
+                            DbReaderMode::ManagedCheckpoint | DbReaderMode::FollowLatest => None,
+                        };
+                        let external_ssts = checkpoint_manifest
+                            .as_ref()
+                            .map_or(latest.manifest(), |m| &m.manifest)
+                            .external_ssts();
+                        let initial = ReaderManifest::Loaded {
+                            latest: Box::new(latest),
+                            checkpoint_manifest,
+                        };
+                        (Some(initial), external_ssts)
+                    }
+                    None => (None, HashMap::new()),
+                }
+            }
         };
 
-        let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
+        let db_cache = self.db_cache.unwrap_or_else(default_db_cache);
+        let wrapped_cache = db_cache.as_ref().map(|db_cache| {
             Arc::new(DbCacheWrapper::new(
                 db_cache.cache.clone(),
                 &recorder,
@@ -2566,7 +2627,26 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             TableStoreKind::Reader,
         ));
 
-        DbReader::open_internal(
+        let Some(initial) = initial else {
+            // No manifest exists. `open_internal` reports the error.
+            return DbReader::open_internal(
+                manifest_store,
+                table_store,
+                wal_store,
+                self.mode,
+                self.wal_reader,
+                self.merge_operator,
+                self.segment_extractor,
+                self.options,
+                self.system_clock,
+                self.rand,
+                recorder,
+                self.write_observer,
+            )
+            .await
+            .map_err(crate::Error::from);
+        };
+        DbReader::open_with_manifest(
             manifest_store,
             table_store,
             wal_store,
@@ -2579,6 +2659,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             self.rand,
             recorder,
             self.write_observer,
+            initial,
         )
         .await
         .map_err(crate::Error::from)

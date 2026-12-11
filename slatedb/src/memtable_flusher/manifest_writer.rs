@@ -889,6 +889,13 @@ impl ManifestWriterHandler {
             }));
         }
         self.manifest.update(dirty).await?;
+        let (manifest_id, written) = self.manifest.manifest();
+        if checkpoint_results
+            .iter()
+            .any(|result| matches!(result, Ok(created) if created.manifest_id == manifest_id))
+        {
+            self.db.checkpoint_manifests.record(manifest_id, written);
+        }
         let committed = self.manifest.prepare_dirty()?;
         self.merge_remote_manifest(committed);
         Ok(checkpoint_results)
@@ -1126,11 +1133,28 @@ impl ManifestWriterHandler {
             .set(manifest.value.external_dbs.len() as i64);
     }
 
+    /// Writes a manifest with `checkpoints` and no new L0 tables.
+    ///
+    /// The write does not read the latest manifest first. A stale local manifest causes a write
+    /// conflict, and `write_manifest_update_safely` then reloads and retries. A source checkpoint
+    /// that the local manifest does not hold is not a conflict, so that case reloads first.
     async fn write_checkpoints_safely(
         &mut self,
         checkpoints: &[&PendingCheckpoint],
     ) -> Result<Vec<CheckpointResult>, SlateDBError> {
-        self.load_manifest().await?;
+        let source_missing = {
+            let state = self.db.state.read().state();
+            let core = state.core();
+            checkpoints.iter().any(|checkpoint| {
+                checkpoint
+                    .options
+                    .source
+                    .is_some_and(|source| core.find_checkpoint(source).is_none())
+            })
+        };
+        if source_missing {
+            self.load_manifest().await?;
+        }
         self.write_manifest_update_safely(checkpoints).await
     }
 

@@ -201,6 +201,12 @@ pub(crate) enum SlateDBError {
     #[error("checkpoint missing. checkpoint_id=`{0}`")]
     CheckpointMissing(Uuid),
 
+    #[error(
+        "checkpoint state belongs to another database. state_path=`{state_path}`, \
+         reader_path=`{reader_path}`"
+    )]
+    CheckpointStatePathMismatch { state_path: Path, reader_path: Path },
+
     #[error("checkpoint outcome is unknown. checkpoint_id=`{0}`")]
     CheckpointOutcomeUnknown(Uuid),
 
@@ -831,6 +837,7 @@ impl From<SlateDBError> for Error {
             SlateDBError::BlockTransformError => Error::data(msg),
             SlateDBError::InvalidRowFlags { .. } => Error::data(msg),
             SlateDBError::CheckpointMissing(_) => Error::data(msg),
+            SlateDBError::CheckpointStatePathMismatch { .. } => Error::invalid(msg),
             SlateDBError::InvalidVersion { .. } => Error::data(msg),
             SlateDBError::ManifestMissing(_) => Error::data(msg),
             LatestTransactionalObjectVersionMissing => Error::data(msg),

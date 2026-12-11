@@ -31,7 +31,7 @@ use {
         wal::WalReader as WalReaderTrait,
         wal_replay::{WalReplayIterator, WalReplayOptions},
         write_observer::{feed_tables_to_write_observer, KeyRange, WriteObserver},
-        Checkpoint, DbCacheManagerOps, DbIterator, DbMetadataOps, DbReadOps,
+        Checkpoint, CheckpointState, DbCacheManagerOps, DbIterator, DbMetadataOps, DbReadOps,
     },
     async_trait::async_trait,
     bytes::Bytes,
@@ -207,7 +207,20 @@ impl From<&ReaderState> for VersionedManifest {
     }
 }
 
+/// The manifest that a reader opens with.
+pub(crate) enum InitialManifest {
+    /// The latest manifest. `checkpoint_manifest` is the manifest of the pinned checkpoint, if
+    /// the caller already read it.
+    Loaded {
+        latest: Box<StoredManifest>,
+        checkpoint_manifest: Option<Box<VersionedManifest>>,
+    },
+    /// A checkpoint and its manifest that a writer in this process holds in memory.
+    Seeded(CheckpointState),
+}
+
 impl DbReaderInner {
+    #[cfg(test)]
     async fn new(
         manifest_store: Arc<ManifestStore>,
         table_store: Arc<TableStore>,
@@ -220,18 +233,80 @@ impl DbReaderInner {
         system_clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
         recorder: slatedb_common::metrics::MetricsRecorderHelper,
-        mut manifest: StoredManifest,
+        manifest: StoredManifest,
     ) -> Result<Self, SlateDBError> {
-        let checkpoint =
-            Self::get_or_create_checkpoint(&mut manifest, mode, &options, rand.clone()).await?;
-        let (manifest_id, initial_manifest) = if let Some(checkpoint) = checkpoint.as_ref() {
-            (
-                checkpoint.manifest_id,
-                manifest_store.read_manifest(checkpoint.manifest_id).await?,
-            )
-        } else {
-            (manifest.id(), manifest.manifest().clone())
+        Self::new_with_initial(
+            manifest_store,
+            table_store,
+            wal_store,
+            wal_reader,
+            options,
+            mode,
+            merge_operator,
+            segment_extractor,
+            system_clock,
+            rand,
+            recorder,
+            InitialManifest::Loaded {
+                latest: Box::new(manifest),
+                checkpoint_manifest: None,
+            },
+        )
+        .await
+    }
+
+    /// Resolves the checkpoint and the manifest that the reader starts from. Reads a manifest
+    /// from object storage only if `initial` does not hold it.
+    async fn resolve_initial_manifest(
+        manifest_store: &ManifestStore,
+        mode: DbReaderMode,
+        options: &DbReaderOptions,
+        rand: Arc<DbRand>,
+        initial: InitialManifest,
+    ) -> Result<(Option<Checkpoint>, u64, Manifest), SlateDBError> {
+        let (mut latest, checkpoint_manifest) = match initial {
+            InitialManifest::Seeded(state) => {
+                let manifest = Arc::unwrap_or_clone(state.manifest);
+                return Ok((Some(state.checkpoint), manifest.id, manifest.manifest));
+            }
+            InitialManifest::Loaded {
+                latest,
+                checkpoint_manifest,
+            } => (*latest, checkpoint_manifest),
         };
+        let Some(checkpoint) =
+            Self::get_or_create_checkpoint(&mut latest, mode, options, rand).await?
+        else {
+            return Ok((None, latest.id(), latest.manifest().clone()));
+        };
+        let manifest_id = checkpoint.manifest_id;
+        let manifest = if manifest_id == latest.id() {
+            latest.manifest().clone()
+        } else if let Some(preloaded) = checkpoint_manifest.filter(|m| m.id == manifest_id) {
+            preloaded.manifest
+        } else {
+            manifest_store.read_manifest(manifest_id).await?
+        };
+        Ok((Some(checkpoint), manifest_id, manifest))
+    }
+
+    async fn new_with_initial(
+        manifest_store: Arc<ManifestStore>,
+        table_store: Arc<TableStore>,
+        wal_store: Arc<WalTableStore>,
+        wal_reader: Option<Arc<dyn WalReaderTrait>>,
+        options: DbReaderOptions,
+        mode: DbReaderMode,
+        merge_operator: Option<MergeOperatorType>,
+        segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+        system_clock: Arc<dyn SystemClock>,
+        rand: Arc<DbRand>,
+        recorder: slatedb_common::metrics::MetricsRecorderHelper,
+        initial: InitialManifest,
+    ) -> Result<Self, SlateDBError> {
+        let (checkpoint, manifest_id, initial_manifest) =
+            Self::resolve_initial_manifest(&manifest_store, mode, &options, rand.clone(), initial)
+                .await?;
         let status_manager = DbStatusManager::new_with_initial_values(
             initial_manifest.core.last_l0_seq,
             VersionedManifest::from_manifest(manifest_id, initial_manifest.clone()),
@@ -1383,22 +1458,66 @@ impl DbReader {
         system_clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
         recorder: slatedb_common::metrics::MetricsRecorderHelper,
+        write_observer: Option<Box<dyn WriteObserver>>,
+    ) -> Result<Self, SlateDBError> {
+        Self::validate_options(mode, &options)?;
+        let latest =
+            StoredManifest::load(Arc::clone(&manifest_store), system_clock.clone()).await?;
+        Self::open_with_manifest(
+            manifest_store,
+            table_store,
+            wal_store,
+            mode,
+            wal_reader,
+            merge_operator,
+            segment_extractor,
+            options,
+            system_clock,
+            rand,
+            recorder,
+            write_observer,
+            InitialManifest::Loaded {
+                latest: Box::new(latest),
+                checkpoint_manifest: None,
+            },
+        )
+        .await
+    }
+
+    /// Opens a reader on the manifest in `initial`. Reads no manifest that `initial` holds.
+    pub(crate) async fn open_with_manifest(
+        manifest_store: Arc<ManifestStore>,
+        table_store: Arc<TableStore>,
+        wal_store: Arc<WalTableStore>,
+        mode: DbReaderMode,
+        wal_reader: Option<Arc<dyn WalReaderTrait>>,
+        merge_operator: Option<MergeOperatorType>,
+        segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+        options: DbReaderOptions,
+        system_clock: Arc<dyn SystemClock>,
+        rand: Arc<DbRand>,
+        recorder: slatedb_common::metrics::MetricsRecorderHelper,
         mut write_observer: Option<Box<dyn WriteObserver>>,
+        initial: InitialManifest,
     ) -> Result<Self, SlateDBError> {
         Self::validate_options(mode, &options)?;
 
-        let manifest =
-            StoredManifest::load(Arc::clone(&manifest_store), system_clock.clone()).await?;
-        if !manifest.db_state().initialized {
+        let core = match &initial {
+            InitialManifest::Loaded { latest, .. } => latest.db_state(),
+            InitialManifest::Seeded(state) => {
+                if mode != DbReaderMode::Checkpoint(state.checkpoint.id) {
+                    return Err(SlateDBError::InvalidDBState);
+                }
+                &state.manifest.manifest.core
+            }
+        };
+        if !core.initialized {
             return Err(SlateDBError::InvalidDBState);
         }
-
-        manifest
-            .db_state()
-            .validate_extractor_configuration(segment_extractor.as_deref())?;
+        core.validate_extractor_configuration(segment_extractor.as_deref())?;
 
         let inner = Arc::new(
-            DbReaderInner::new(
+            DbReaderInner::new_with_initial(
                 manifest_store,
                 table_store,
                 wal_store,
@@ -1410,7 +1529,7 @@ impl DbReader {
                 system_clock.clone(),
                 rand,
                 recorder,
-                manifest,
+                initial,
             )
             .await?,
         );

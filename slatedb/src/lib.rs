@@ -35,7 +35,7 @@ pub use object_store;
 pub use batch::WriteBatch;
 pub use block_cache_policy::BlockCachePolicy;
 pub use bytes_range::ByteRangeBounds;
-pub use checkpoint::{Checkpoint, CheckpointCreateResult, CheckpointHandle};
+pub use checkpoint::{Checkpoint, CheckpointCreateResult, CheckpointHandle, CheckpointState};
 #[cfg(feature = "compaction_filters")]
 pub use compaction_filter::{
     CompactionFilter, CompactionFilterDecision, CompactionFilterError, CompactionFilterSupplier,

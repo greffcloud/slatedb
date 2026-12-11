@@ -1,10 +1,17 @@
 use crate::config::{CheckpointOptions, CheckpointScope};
 use crate::db::Db;
 use crate::error::SlateDBError;
+use crate::flatbuffer_types::FlatBufferManifestCodec;
+use crate::manifest::store::ManifestStore;
+use crate::manifest::{Manifest, VersionedManifest};
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
 use chrono::{DateTime, Utc};
+use object_store::path::Path;
 use serde::Serialize;
+use slatedb_txn_obj::ObjectCodec;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -28,6 +35,115 @@ pub struct CheckpointCreateResult {
 }
 
 pub(crate) type CheckpointResult = Result<CheckpointCreateResult, SlateDBError>;
+
+/// The manifest that a checkpoint pins, held in memory.
+///
+/// Get one from [`Db::checkpoint_state`] and pass it to
+/// [`crate::DbReaderBuilder::with_checkpoint_state`]. The reader then opens the checkpoint
+/// without object-store reads for the manifest.
+#[derive(Clone, Debug)]
+pub struct CheckpointState {
+    pub(crate) path: Path,
+    pub(crate) checkpoint: Checkpoint,
+    pub(crate) manifest: Arc<VersionedManifest>,
+}
+
+impl CheckpointState {
+    /// Returns the checkpoint.
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
+
+    /// Returns the manifest that the checkpoint pins.
+    pub fn manifest(&self) -> &VersionedManifest {
+        &self.manifest
+    }
+}
+
+/// Manifests that hold checkpoints this writer created, newest last.
+const RECENT_CHECKPOINT_MANIFESTS: usize = 4;
+
+/// Recent checkpoint manifests of one writer. The manifest writer adds each manifest that it
+/// writes with a new checkpoint. [`Db::checkpoint_state`] reads them.
+#[derive(Default)]
+pub(crate) struct CheckpointManifests {
+    store: std::sync::OnceLock<(Path, Arc<ManifestStore>)>,
+    recent: parking_lot::Mutex<VecDeque<Arc<VersionedManifest>>>,
+}
+
+impl CheckpointManifests {
+    pub(crate) fn set_store(&self, path: Path, store: Arc<ManifestStore>) {
+        let _ = self.store.set((path, store));
+    }
+
+    /// Records a manifest that was written with a new checkpoint.
+    ///
+    /// Stores the manifest as a reader decodes it from object storage. The codec drops some
+    /// precision (checkpoint times are whole seconds), so a seeded reader and a cold reader see
+    /// the same manifest.
+    pub(crate) fn record(&self, id: u64, manifest: &Manifest) {
+        if self.get(id).is_some() {
+            return;
+        }
+        let codec = FlatBufferManifestCodec {};
+        let Ok(stored) = codec.decode(&codec.encode(manifest)) else {
+            // `Db::checkpoint_state` reads the manifest from object storage instead.
+            return;
+        };
+        let mut recent = self.recent.lock();
+        if recent.len() == RECENT_CHECKPOINT_MANIFESTS {
+            recent.pop_front();
+        }
+        recent.push_back(Arc::new(VersionedManifest::from_manifest(id, stored)));
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<VersionedManifest>> {
+        self.recent.lock().iter().find(|m| m.id == id).cloned()
+    }
+}
+
+impl Db {
+    /// Returns the manifest that checkpoint `checkpoint_id` pins.
+    ///
+    /// The checkpoint must be in the writer's current manifest. If this writer created the
+    /// checkpoint recently, the call reads no objects. Otherwise it reads the checkpoint's
+    /// manifest from object storage.
+    ///
+    /// Pass the result to [`crate::DbReaderBuilder::with_checkpoint_state`] to open a reader on
+    /// the checkpoint without reading manifests from object storage.
+    ///
+    /// ## Errors
+    /// - [`crate::ErrorKind::Data`] if the writer's manifest has no checkpoint `checkpoint_id`.
+    pub async fn checkpoint_state(
+        &self,
+        checkpoint_id: Uuid,
+    ) -> Result<CheckpointState, crate::Error> {
+        self.inner.check_closed()?;
+        let checkpoint = self
+            .inner
+            .state
+            .read()
+            .state()
+            .core()
+            .find_checkpoint(checkpoint_id)
+            .cloned()
+            .ok_or(SlateDBError::CheckpointMissing(checkpoint_id))?;
+        let manifests = &self.inner.checkpoint_manifests;
+        let (path, store) = manifests.store.get().ok_or(SlateDBError::InvalidDBState)?;
+        let manifest = match manifests.get(checkpoint.manifest_id) {
+            Some(manifest) => manifest,
+            None => Arc::new(VersionedManifest::from_manifest(
+                checkpoint.manifest_id,
+                store.read_manifest(checkpoint.manifest_id).await?,
+            )),
+        };
+        Ok(CheckpointState {
+            path: path.clone(),
+            checkpoint,
+            manifest,
+        })
+    }
+}
 
 pub(crate) struct CheckpointRequest {
     pub(crate) id: Uuid,
@@ -1438,5 +1554,193 @@ mod tests {
         // List checkpoints filtered by non-existent name
         let filtered_checkpoints = admin.list_checkpoints(Some("non_existent")).await.unwrap();
         assert_eq!(filtered_checkpoints.len(), 0);
+    }
+
+    async fn open_checkpoint_test_db(path: &Path, object_store: &Arc<dyn ObjectStore>) -> Db {
+        Db::builder(path.clone(), Arc::clone(object_store))
+            .with_settings(Settings {
+                flush_interval: None,
+                compactor_options: None,
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap()
+    }
+
+    async fn scan_reader(reader: &DbReader) -> Vec<(Bytes, Bytes)> {
+        let mut iter = reader.scan(..).await.unwrap();
+        let mut rows = Vec::new();
+        while let Some(kv) = iter.next().await.unwrap() {
+            rows.push((kv.key, kv.value));
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_state_matches_stored_manifest() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_checkpoint_state_matches_stored_manifest");
+        let db = open_checkpoint_test_db(&path, &object_store).await;
+        db.put(b"flushed", b"1").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        let manifest_store = ManifestStore::new(&path, Arc::clone(&object_store));
+
+        // A clean memtable writes the checkpoint alone. A dirty one writes it with L0 tables.
+        for key in [None, Some(b"dirty")] {
+            if let Some(key) = key {
+                db.put(key, b"2").await.unwrap();
+            }
+            let created = db
+                .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+                .await
+                .unwrap();
+            let state = db.checkpoint_state(created.id).await.unwrap();
+            assert_eq!(state.checkpoint().id, created.id);
+            assert_eq!(state.checkpoint().manifest_id, created.manifest_id);
+            assert_eq!(state.manifest().id(), created.manifest_id);
+            let stored = manifest_store
+                .read_manifest(created.manifest_id)
+                .await
+                .unwrap();
+            assert_eq!(state.manifest().manifest, stored);
+
+            let seeded = DbReader::builder(path.clone(), Arc::clone(&object_store))
+                .with_checkpoint_state(state)
+                .build()
+                .await
+                .unwrap();
+            let cold = DbReader::builder(path.clone(), Arc::clone(&object_store))
+                .with_reader_mode(DbReaderMode::Checkpoint(created.id))
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(scan_reader(&seeded).await, scan_reader(&cold).await);
+            assert_eq!(seeded.manifest().id(), created.manifest_id);
+            seeded.close().await.unwrap();
+            cold.close().await.unwrap();
+        }
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_state_reads_evicted_manifest() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_checkpoint_state_reads_evicted_manifest");
+        let db = open_checkpoint_test_db(&path, &object_store).await;
+        db.put(b"key", b"old").await.unwrap();
+        let first = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        db.put(b"key", b"new").await.unwrap();
+        // Push the first checkpoint's manifest out of the in-memory cache.
+        for _ in 0..super::RECENT_CHECKPOINT_MANIFESTS {
+            db.create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+                .await
+                .unwrap();
+        }
+        assert!(db
+            .inner
+            .checkpoint_manifests
+            .get(first.manifest_id)
+            .is_none());
+
+        let state = db.checkpoint_state(first.id).await.unwrap();
+        assert_eq!(state.manifest().id(), first.manifest_id);
+        let reader = DbReader::builder(path.clone(), Arc::clone(&object_store))
+            .with_checkpoint_state(state)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"old"))
+        );
+        reader.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_state_rejects_missing_checkpoint_and_other_path() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_checkpoint_state_rejects");
+        let db = open_checkpoint_test_db(&path, &object_store).await;
+        let missing = uuid::Uuid::new_v4();
+        let error = db.checkpoint_state(missing).await.unwrap_err();
+        assert!(error.to_string().contains(&missing.to_string()));
+
+        let created = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        let state = db.checkpoint_state(created.id).await.unwrap();
+        let Err(error) = DbReader::builder("/tmp/another_db", Arc::clone(&object_store))
+            .with_checkpoint_state(state)
+            .build()
+            .await
+        else {
+            panic!("a reader at another path must reject the checkpoint state");
+        };
+        assert_eq!(error.kind(), crate::ErrorKind::Invalid);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_clean_checkpoint_retries_after_remote_manifest_write() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_clean_checkpoint_retries_after_remote_manifest_write");
+        let db = open_checkpoint_test_db(&path, &object_store).await;
+        db.put(b"key", b"value").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        // Another process writes a manifest that this writer has not read.
+        let admin = AdminBuilder::new(path.clone(), Arc::clone(&object_store)).build();
+        let detached = admin
+            .create_detached_checkpoint(&CheckpointOptions::default())
+            .await
+            .unwrap();
+
+        // The CAS write conflicts, reloads, and keeps the remote checkpoint.
+        let created = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        assert!(created.manifest_id > detached.manifest_id);
+        let manifest_store = ManifestStore::new(&path, Arc::clone(&object_store));
+        let latest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(latest.id, created.manifest_id);
+        let checkpoints = &latest.manifest.core.checkpoints;
+        assert!(checkpoints.iter().any(|c| c.id == detached.id));
+        assert!(checkpoints.iter().any(|c| c.id == created.id));
+
+        // A checkpoint whose source another process created also succeeds.
+        let remote_source = admin
+            .create_detached_checkpoint(&CheckpointOptions::default())
+            .await
+            .unwrap();
+        let derived = db
+            .create_checkpoint(
+                CheckpointScope::Durable,
+                &CheckpointOptions {
+                    source: Some(remote_source.id),
+                    ..CheckpointOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(derived.manifest_id, remote_source.manifest_id);
+        let state = db.checkpoint_state(derived.id).await.unwrap();
+        assert_eq!(state.manifest().id(), remote_source.manifest_id);
+        db.close().await.unwrap();
     }
 }
