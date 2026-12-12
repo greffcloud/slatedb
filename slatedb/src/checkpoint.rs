@@ -227,6 +227,110 @@ pub(crate) fn checkpoint_outcome_unknown(id: Uuid) -> SlateDBError {
 }
 
 impl Db {
+    /// Save the published contents of a single nonempty key prefix.
+    ///
+    /// This operation includes commits that completed before the call. It
+    /// can include concurrent writes through the selected L0 sequence.
+    /// If necessary, the writer publishes pending data for the whole DB.
+    /// The saved view contains no WAL interval. Readers and clones use
+    /// the returned checkpoint ID in the same way as any other checkpoint.
+    pub async fn create_prefix_checkpoint(
+        &self,
+        prefix: &[u8],
+        lifetime: Option<std::time::Duration>,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
+        use crate::bytes_range::BytesRange;
+        use crate::config::{FlushOptions, FlushType};
+        use crate::manifest::{store::StoredManifest, ProjectionConfig};
+
+        self.inner.check_closed()?;
+        if prefix.is_empty() {
+            return Err(SlateDBError::InvalidProjection {
+                prefix: bytes::Bytes::new(),
+                reason: "empty checkpoint prefix".to_owned(),
+            }
+            .into());
+        }
+
+        let floor = self.last_committed_seq();
+        let epoch = self.inner.state.read().state().manifest.value.writer_epoch;
+        let (_, store) = self
+            .inner
+            .checkpoint_manifests
+            .store
+            .get()
+            .ok_or(SlateDBError::InvalidDBState)?;
+        let mut writer =
+            StoredManifest::load(store.clone(), self.inner.system_clock.clone()).await?;
+        if writer.manifest().writer_epoch != epoch {
+            return Err(SlateDBError::Fenced.into());
+        }
+        if writer.db_state().last_l0_seq < floor {
+            self.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            writer.refresh().await?;
+        }
+        // Reserve a unique version and protect the files during publication.
+        // Expiration lets GC reclaim an incomplete attempt after a crash.
+        let reservation_id = self.inner.rand.rng().gen_uuid();
+        let reservation = writer
+            .write_checkpoint(
+                reservation_id,
+                &CheckpointOptions {
+                    lifetime: Some(std::time::Duration::from_secs(300)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let full = writer.manifest();
+        if full.writer_epoch != epoch {
+            return Err(SlateDBError::Fenced.into());
+        }
+        if full.core.last_l0_seq < floor || writer.id() != reservation.manifest_id {
+            return Err(SlateDBError::InvalidDBState.into());
+        }
+
+        let config = ProjectionConfig {
+            global_range: Some(BytesRange::from_prefix(prefix)),
+            ..Default::default()
+        };
+        let mut view = Manifest::projected(full, &config, &self.inner.rand)?;
+        view.core.checkpoints.clear();
+        // The cut is the L0 sequence. Every earlier commit is in the
+        // tables. A later WAL can mix keys from any number of prefixes.
+        view.core.next_wal_sst_id = view
+            .core
+            .replay_after_wal_id
+            .checked_add(1)
+            .ok_or(SlateDBError::InvalidDBState)?;
+        let manifest_id = store
+            .write_prefix_view(reservation.manifest_id, &view)
+            .await?;
+        let id = self.inner.rand.rng().gen_uuid();
+        let now = self.inner.system_clock.now();
+        writer
+            .publish_prefix_view(
+                epoch,
+                &reservation,
+                Checkpoint {
+                    id,
+                    manifest_id,
+                    create_time: now,
+                    expire_time: lifetime.map(|ttl| now + ttl),
+                    name: None,
+                },
+            )
+            .await?;
+        // Publication is final. A concurrent close can only prevent the
+        // local writer from observing its new checkpoint.
+        if let Err(error) = self.refresh_manifest().await {
+            log::warn!("published prefix checkpoint {id}, local refresh failed: {error}");
+        }
+        Ok(CheckpointCreateResult { id, manifest_id })
+    }
+
     /// Starts a checkpoint and returns a handle to it. With [`CheckpointScope::All`], the
     /// checkpoint includes writes that finish before the call starts. It excludes writes that
     /// start after the call returns. Call [`CheckpointHandle::wait`] to wait until the

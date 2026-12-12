@@ -195,3 +195,6 @@ mod wal_replay;
 fn init_test_infrastructure() {
     test_utils::init_test_infrastructure();
 }
+
+#[cfg(test)]
+mod prefix_checkpoint_tests;

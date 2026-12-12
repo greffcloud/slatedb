@@ -479,6 +479,38 @@ impl StoredManifest {
         Ok(new_checkpoint)
     }
 
+    /// Check the writer and temporary pin on each publication attempt.
+    pub(crate) async fn publish_prefix_view(
+        &mut self,
+        epoch: u64,
+        reservation: &Checkpoint,
+        view: Checkpoint,
+    ) -> Result<(), SlateDBError> {
+        self.inner
+            .maybe_apply_update(|sr| {
+                let mut dirty = sr.prepare_dirty()?;
+                if dirty.value.writer_epoch != epoch {
+                    return Err(SlateDBError::Fenced);
+                }
+                let core = &mut dirty.value.core;
+                let Some(current) = core.find_checkpoint(reservation.id) else {
+                    return Err(CheckpointMissing(reservation.id));
+                };
+                if current.manifest_id != reservation.manifest_id
+                    || current
+                        .expire_time
+                        .is_some_and(|end| end <= self.clock.now())
+                {
+                    return Err(CheckpointMissing(reservation.id));
+                }
+                core.checkpoints.retain(|cp| cp.id != reservation.id);
+                core.checkpoints.push(view.clone());
+                Ok(Some(dirty))
+            })
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn refresh_checkpoint(
         &mut self,
         checkpoint_id: Uuid,
@@ -570,7 +602,14 @@ impl StoredManifest {
     }
 }
 
+// Prefix views have their own namespace. Their IDs must never advance the
+// writer sequence or the manifest deletion boundary.
+pub(crate) const PREFIX_VIEW: u64 = 1 << 63;
+
 pub(crate) struct ManifestStore {
+    views: std::sync::OnceLock<Box<dyn SequencedStorageProtocol<Manifest>>>,
+    root: Path,
+    objects: Arc<dyn ObjectStore>,
     inner: Arc<dyn SequencedStorageProtocol<Manifest>>,
 }
 
@@ -587,14 +626,66 @@ impl ManifestStore {
         let inner: Arc<dyn SequencedStorageProtocol<Manifest>> = Arc::new(
             ObjectStoreSequencedStorageProtocol::<Manifest>::new(
                 root_path,
-                object_store,
+                object_store.clone(),
                 "manifest",
                 "manifest",
                 Box::new(FlatBufferManifestCodec {}),
             )
             .with_boundary_files_enabled(boundary_files_enabled),
         );
-        Self { inner }
+        Self {
+            inner,
+            root: root_path.clone(),
+            objects: object_store,
+            views: Default::default(),
+        }
+    }
+
+    fn views(&self) -> &dyn SequencedStorageProtocol<Manifest> {
+        self.views
+            .get_or_init(|| {
+                Box::new(
+                    ObjectStoreSequencedStorageProtocol::<Manifest>::new(
+                        &self.root,
+                        self.objects.clone(),
+                        "prefix-views",
+                        "manifest",
+                        Box::new(FlatBufferManifestCodec {}),
+                    )
+                    .with_boundary_files_enabled(false),
+                )
+            })
+            .as_ref()
+    }
+
+    /// The reservation uses a unique version in the ordinary manifest log.
+    /// Use that number once in the independent prefix namespace.
+    pub(crate) async fn write_prefix_view(
+        &self,
+        reservation: u64,
+        manifest: &Manifest,
+    ) -> Result<u64, SlateDBError> {
+        if reservation == 0 || reservation >= PREFIX_VIEW {
+            return Err(InvalidDBState);
+        }
+        let id = self
+            .views()
+            .write_unchecked(Some(MonotonicId::new(reservation - 1)), manifest)
+            .await?;
+        Ok(PREFIX_VIEW | u64::from(id))
+    }
+
+    pub(crate) async fn list_prefix_views(
+        &self,
+    ) -> Result<Vec<IdentifiedObjectMetadata<u64>>, SlateDBError> {
+        use std::ops::Bound::Unbounded;
+        Ok(self
+            .views()
+            .list(Unbounded, Unbounded)
+            .await?
+            .into_iter()
+            .map(|m| m.map_id(|id| PREFIX_VIEW | u64::from(id)))
+            .collect())
     }
 
     pub(crate) async fn advance_boundary(&self, id: u64) -> Result<(), SlateDBError> {
@@ -626,11 +717,14 @@ impl ManifestStore {
             .core
             .checkpoints
             .iter()
-            .any(|ck| ck.manifest_id == id)
+            .any(|ck| ck.manifest_id == id || ck.manifest_id == (id & !PREFIX_VIEW))
         {
             return Err(SlateDBError::InvalidDeletion);
         }
 
+        if id & PREFIX_VIEW != 0 {
+            return self.delete_manifest_unchecked(id).await;
+        }
         debug!("deleting manifest [id={}]", id);
         Ok(self.inner.delete(MonotonicId::new(id)).await?)
     }
@@ -641,6 +735,12 @@ impl ManifestStore {
     /// by an active checkpoint, and is safe to delete.
     pub(crate) async fn delete_manifest_unchecked(&self, id: u64) -> Result<(), SlateDBError> {
         debug!("deleting manifest [id={}]", id);
+        if id & PREFIX_VIEW != 0 {
+            return Ok(self
+                .views()
+                .delete_unchecked(MonotonicId::new(id & !PREFIX_VIEW))
+                .await?);
+        }
         Ok(self.inner.delete_unchecked(MonotonicId::new(id)).await?)
     }
 
@@ -710,6 +810,12 @@ impl ManifestStore {
         &self,
         id: u64,
     ) -> Result<Option<Manifest>, SlateDBError> {
+        if id & PREFIX_VIEW != 0 {
+            return Ok(self
+                .views()
+                .try_read_unchecked(MonotonicId::new(id & !PREFIX_VIEW))
+                .await?);
+        }
         Ok(self.inner.try_read_unchecked(MonotonicId::new(id)).await?)
     }
 

@@ -92,6 +92,10 @@ impl GcTask for ManifestGcTask {
     /// that are older than the minimum age specified in the options.
     async fn collect(&self, utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
         let min_age = self.manifest_min_age();
+        // Inventory views first. A concurrent creation either stays out of this
+        // inventory or has a reservation or a published reference in the log.
+        use crate::manifest::store::PREFIX_VIEW;
+        let views = self.manifest_store.list_prefix_views().await?;
         let mut manifest_metadata_list = self.manifest_store.list_manifests(..).await?;
 
         // Remove the last element so we never delete the latest manifest
@@ -113,8 +117,8 @@ impl GcTask for ManifestGcTask {
 
         // Delete manifests older than min_age
         // Capture length before into_iter() consumes the list; +1 re-adds the popped latest.
-        let pre_gc_count = manifest_metadata_list.len() as u64 + 1;
-        let manifests_to_delete = manifest_metadata_list
+        let pre_gc_count = (manifest_metadata_list.len() + views.len() + 1) as u64;
+        let mut manifests_to_delete = manifest_metadata_list
             .into_iter()
             .filter(|manifest_metadata| {
                 let is_active = active_manifest_ids.contains(&manifest_metadata.id);
@@ -137,6 +141,12 @@ impl GcTask for ManifestGcTask {
                 self.manifest_store.advance_boundary(boundary).await?;
             }
         }
+        // Keep projected IDs out of the monotonic boundary calculation.
+        manifests_to_delete.extend(views.into_iter().filter(|v| {
+            !active_manifest_ids.contains(&v.id)
+                && !active_manifest_ids.contains(&(v.id & !PREFIX_VIEW))
+                && utc_now.signed_duration_since(v.metadata.last_modified) > min_age
+        }));
         let manifests_to_delete =
             retain_allowed_by_gc_filter(&self.gc_filter, manifests_to_delete).await;
         let manifest_ids_to_delete = manifests_to_delete
