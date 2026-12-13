@@ -1233,9 +1233,9 @@ impl TableStore {
         &self,
         local: &crate::spill::Local,
         id: SsTableId,
+        prefix: Bytes,
     ) -> Result<Vec<crate::flush::SegmentedSstHandle>, SlateDBError> {
         let (store, mut guard) = SstUploadGuard::new(self.object_store.clone());
-        let prefix = Bytes::new();
         let tag = ObjectStoreCallTag::new_with_segment(
             self.kind,
             SstType::from(&id),

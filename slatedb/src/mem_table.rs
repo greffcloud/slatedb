@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 
-use crate::db_common::extract_segment_prefix;
+use crate::db_common::record_segment;
 use crate::error::SlateDBError;
 use crate::iter::{IterationOrder, RowEntryIterator};
 use crate::prefix_extractor::PrefixExtractor;
@@ -363,6 +363,8 @@ impl ImmutableMemtable {
     pub(crate) fn install_local(&self, local: Arc<crate::spill::Local>) -> Arc<KVTable> {
         let mut slot = self.table.write();
         let mut table = KVTable::new();
+        // Dispatch and checkpoint projection still need every original segment.
+        table.record_touched_segments(slot.touched_segments());
         table.local = Some(local);
         table.durable = slot.durable.clone();
         table.last_tick.store(slot.last_tick(), SeqCst);
@@ -397,7 +399,7 @@ impl ImmutableMemtable {
     /// through it to rebuild the touched-segment set (RFC-0024) from
     /// scratch — the same derivation the writer applies in
     /// [`WriteBatch::extract_entries`], via the shared
-    /// [`extract_segment_prefix`]. Prefixes whose every row was filtered
+    /// [`record_segment`]. Prefixes whose every row was filtered
     /// out are therefore dropped, and no row's prefix can survive without
     /// its row. An empty/absent prefix is an `EmptySegmentPrefix` error,
     /// matching the write and replay paths. When `segment_extractor` is
@@ -413,7 +415,7 @@ impl ImmutableMemtable {
         while let Some(entry) = table_iter.next_sync() {
             if entry.seq > seq {
                 if let Some(extractor) = segment_extractor {
-                    surviving_segments.insert(extract_segment_prefix(extractor, &entry.key)?);
+                    record_segment(&mut surviving_segments, extractor, &entry.key)?;
                 }
                 new_table.put(entry);
             }

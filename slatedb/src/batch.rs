@@ -5,7 +5,7 @@
 //! atomically to the database.
 
 use crate::config::{MergeOptions, PutOptions};
-use crate::db_common::extract_segment_prefix;
+use crate::db_common::record_segment;
 use crate::error::SlateDBError;
 use crate::iter::{IterationOrder, RowEntryIterator};
 use crate::merge_operator::{MergeOperatorIterator, MergeOperatorType};
@@ -356,7 +356,7 @@ impl WriteBatch {
                 _ => {}
             }
             if let Some(ext) = extractor {
-                touched_segments.insert(extract_segment_prefix(ext, &entry.key)?);
+                record_segment(&mut touched_segments, ext, &entry.key)?;
             }
             entries_bytes += (entry.key.len() + entry.value.len()) as u64;
             entries.push(entry);

@@ -6,7 +6,7 @@ use {
         config::{CheckpointOptions, DbReaderOptions, ReadOptions, ScanOptions},
         db_cache::CacheTarget,
         db_cache_manager,
-        db_common::extract_segment_prefix,
+        db_common::record_segment,
         db_reader_snapshot::{millis, DbReaderSnapshot, SnapshotRegistry},
         db_state::{collect_touched_segments, SsTableHandle, SsTableId},
         db_stats::DbStats,
@@ -1085,7 +1085,7 @@ impl DbReaderInner {
         let mut touched_segments: BTreeSet<Bytes> = BTreeSet::new();
         let mut iter = table.table().iter();
         while let Some(entry) = iter.next_sync() {
-            touched_segments.insert(extract_segment_prefix(extractor, &entry.key)?);
+            record_segment(&mut touched_segments, extractor, &entry.key)?;
         }
         table.record_touched_segments(touched_segments);
         Ok(())
@@ -1515,7 +1515,6 @@ impl DbReader {
             return Err(SlateDBError::InvalidDBState);
         }
         core.validate_extractor_configuration(segment_extractor.as_deref())?;
-        let segment_extractor = crate::namespace::runtime_extractor(segment_extractor);
 
         let inner = Arc::new(
             DbReaderInner::new_with_initial(

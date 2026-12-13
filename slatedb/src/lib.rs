@@ -68,7 +68,7 @@ pub use iter::IterationOrder;
 pub use manifest::VersionedManifest;
 pub use merge_operator::{MergeOperator, MergeOperatorError};
 pub use mirror_policy::{SlateDbMirrorPolicy, SlateDbMirrorPolicyBuilder};
-pub use namespace::{Cell, Namespace, NamespaceBatch, NamespaceLayout, NamespaceScan};
+pub use namespace::{Cell, Namespace, NamespaceBatch, NamespaceScan};
 pub use ops::{DbCacheManagerOps, DbMetadataOps, DbReadOps, DbTransactionOps, DbWriteOps};
 pub use paths::PathResolver;
 pub use prefix_extractor::{PrefixExtractor, PrefixTarget};

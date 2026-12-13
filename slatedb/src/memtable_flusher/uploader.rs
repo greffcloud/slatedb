@@ -215,26 +215,38 @@ impl UploadHandler {
                 job.shard_limit
             };
             let result = if let Some(local) = &table.local {
-                let prefix = Bytes::new();
-                let base = job
-                    .segment_sst_ids
-                    .get(&prefix)
-                    .ok_or(SlateDBError::InvalidDBState)?;
-                let id = Ulid(base.0 + offset as u128);
-                if self.db.settings.blob_min_value_size.is_some()
+                // A mixed local file retains the original sorted keys. Split it only on drain.
+                let ids = &job.segment_sst_ids;
+                if ids.len() != 1
+                    || self.db.settings.blob_min_value_size.is_some()
                     || self.db.settings.l0_max_sst_size.is_some_and(|n| n > 0)
                 {
-                    let ids = BTreeMap::from([(prefix, id)]);
+                    let reserved = ids
+                        .iter()
+                        .map(|(prefix, base)| (prefix.clone(), Ulid(base.0 + offset as u128)))
+                        .collect();
                     self.db
-                        .stream_imm_ssts(table, retention.clone(), &ids, &self.upload_slots, limit)
+                        .stream_imm_ssts(
+                            table,
+                            retention.clone(),
+                            &reserved,
+                            &self.upload_slots,
+                            limit,
+                        )
                         .await
                 } else {
+                    let (prefix, base) =
+                        ids.first_key_value().ok_or(SlateDBError::InvalidDBState)?;
+                    let id = Ulid(base.0 + offset as u128);
                     let _permit = self
                         .upload_slots
                         .acquire()
                         .await
                         .map_err(|_| SlateDBError::Closed)?;
-                    self.db.table_store.upload_local(local, id.into()).await
+                    self.db
+                        .table_store
+                        .upload_local(local, id.into(), prefix.clone())
+                        .await
                 }
             } else {
                 let upload = self.db.stream_imm_ssts(

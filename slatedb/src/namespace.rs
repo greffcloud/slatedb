@@ -29,8 +29,8 @@
 //! # }
 //! ```
 //!
-//! Use [crate::DbBuilder::build_cell] or [crate::DbReaderBuilder::build_cell] to choose the
-//! layout. The manifest records this choice. A different layout requires a separate database.
+//! Use [crate::DbBuilder::build_cell] or [crate::DbReaderBuilder::build_cell] to open a cell.
+//! Every namespace starts in segment zero. Select another segment only when needed.
 
 use crate::config::PutOptions;
 use crate::tenant::{Scoped, TenantScan};
@@ -39,71 +39,60 @@ use bytes::Bytes;
 use object_store::{path::Path, ObjectStore};
 use std::sync::Arc;
 
-/// Each ID occupies eight bytes in big-endian order. Applications supply only the final key.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum NamespaceLayout {
-    /// One tree. Keys contain the namespace ID and the application key.
-    #[default]
-    Single,
-    /// Each segment has its own tree. Keys also start with the segment ID.
-    /// SlateDB publishes all pending rows before a checkpoint. Spill requires `Single`.
-    Segmented,
+/// Segment IDs use a byte count followed by the shortest big-endian payload.
+/// This gives each ID one sortable, prefix-free encoding. Zero costs one byte.
+/// A namespace always uses the next eight bytes.
+pub(crate) const ROUTING: &str = "slatedb.namespace.v2";
+
+pub(crate) struct Routing;
+
+fn segment_len(bytes: &[u8]) -> Option<usize> {
+    let width = *bytes.first()? as usize;
+    if width > 8 || bytes.len() <= width || (width != 0 && bytes[1] == 0) {
+        return None;
+    }
+    Some(width + 1)
 }
 
-// Reserve two extractor names in the manifest. Single needs a format guard but no runtime
-// extractor. Readers and writers check the guard before WAL replay.
-pub(crate) const SINGLE: &str = "slatedb.namespace.single.v1";
-const SEGMENTED: &str = "slatedb.namespace.segmented.v1";
-
-pub(crate) struct Routing(pub(crate) NamespaceLayout);
+pub(crate) fn namespace_of(key: &[u8]) -> Option<u64> {
+    let start = segment_len(key)?;
+    Some(u64::from_be_bytes(*key[start..].first_chunk()?))
+}
 
 impl PrefixExtractor for Routing {
     fn name(&self) -> &str {
-        match self.0 {
-            NamespaceLayout::Single => SINGLE,
-            NamespaceLayout::Segmented => SEGMENTED,
-        }
+        ROUTING
     }
 
     fn prefix_len(&self, target: &PrefixTarget) -> Option<usize> {
-        if self.0 == NamespaceLayout::Single {
-            return None;
-        }
         match target {
-            PrefixTarget::Point(key) => (key.len() >= 16).then_some(8),
-            PrefixTarget::Prefix(prefix) => (prefix.len() >= 8).then_some(8),
+            PrefixTarget::Point(key) => segment_len(key).filter(|n| key.len() >= n + 8),
+            PrefixTarget::Prefix(prefix) => segment_len(prefix),
         }
     }
 }
 
 pub(crate) fn check_custom_extractor(extractor: Option<&dyn PrefixExtractor>) -> Result<(), Error> {
-    if matches!(extractor.map(|e| e.name()), Some(SINGLE | SEGMENTED)) {
+    if extractor.is_some_and(|e| e.name().starts_with("slatedb.namespace.")) {
         return Err(Error::invalid("reserved cell layout name".into()));
     }
     Ok(())
 }
 
-pub(crate) fn runtime_extractor(
-    extractor: Option<Arc<dyn PrefixExtractor>>,
-) -> Option<Arc<dyn PrefixExtractor>> {
-    extractor.filter(|e| e.name() != SINGLE)
-}
-
 /// The trusted owner of a writer or a reader. Only this handle can issue namespace handles.
 pub struct Cell<T = Db> {
     inner: T,
-    layout: NamespaceLayout,
 }
 
 impl<T> Cell<T> {
-    pub(crate) fn new(inner: T, layout: NamespaceLayout) -> Self {
-        Self { inner, layout }
+    pub(crate) fn new(inner: T) -> Self {
+        Self { inner }
     }
 
     /// Issue a handle for an authorized ID. Each handle starts in segment zero.
     pub fn namespace(&self, id: u64) -> Namespace<&T> {
         Scoped {
-            id: NamespacePrefix::new(self.layout, id),
+            id: NamespacePrefix::new(id),
             inner: &self.inner,
         }
     }
@@ -121,11 +110,9 @@ impl<T> Cell<T> {
 }
 
 impl Cell {
-    /// Open a single tree. Use the writer builder for custom settings or explicit segments.
+    /// Open a cell. Use the writer builder for custom settings.
     pub async fn open(path: impl Into<Path>, store: Arc<dyn ObjectStore>) -> Result<Self, Error> {
-        Db::builder(path, store)
-            .build_cell(NamespaceLayout::Single)
-            .await
+        Db::builder(path, store).build_cell().await
     }
 
     /// Flush the shared database with the configured durability policy.
@@ -153,56 +140,59 @@ pub type NamespaceScan = TenantScan<NamespacePrefix>;
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NamespacePrefix {
-    bytes: [u8; 16],
-    layout: NamespaceLayout,
+    // Build the segment backwards. Switching segments leaves the namespace in place.
+    bytes: [u8; 17],
+    start: u8,
 }
 
 impl NamespacePrefix {
-    fn new(layout: NamespaceLayout, namespace: u64) -> Self {
-        let mut bytes = [0; 16];
-        bytes[8..].copy_from_slice(&namespace.to_be_bytes());
-        Self { bytes, layout }
+    fn new(namespace: u64) -> Self {
+        let mut bytes = [0; 17];
+        bytes[9..].copy_from_slice(&namespace.to_be_bytes());
+        Self { bytes, start: 8 }
     }
 
-    pub(crate) fn segmented(segment: u64, namespace: u64) -> Self {
-        let mut id = Self::new(NamespaceLayout::Segmented, namespace);
-        id.bytes[..8].copy_from_slice(&segment.to_be_bytes());
-        id
-    }
-
-    fn select(&mut self, segment: u64) -> Result<(), Error> {
-        if self.layout == NamespaceLayout::Single && segment != 0 {
-            return Err(Error::invalid(
-                "explicit segments require a segmented cell".into(),
-            ));
+    pub(crate) fn from_segment(
+        segment: &[u8],
+        namespace: u64,
+    ) -> Result<Self, crate::error::SlateDBError> {
+        if segment_len(segment) != Some(segment.len()) {
+            return Err(crate::error::SlateDBError::InvalidDBState);
         }
-        self.bytes[..8].copy_from_slice(&segment.to_be_bytes());
-        Ok(())
+        let mut prefix = Self::new(namespace);
+        let start = 9 - segment.len();
+        prefix.bytes[start..9].copy_from_slice(segment);
+        prefix.start = start as u8;
+        Ok(prefix)
+    }
+
+    fn select(&mut self, segment: u64) {
+        let start = (segment.leading_zeros() / 8) as usize;
+        self.bytes[1..9].copy_from_slice(&segment.to_be_bytes());
+        self.bytes[start] = (8 - start) as u8;
+        self.start = start as u8;
     }
 }
 
 impl AsRef<[u8]> for NamespacePrefix {
     fn as_ref(&self) -> &[u8] {
-        match self.layout {
-            NamespaceLayout::Single => &self.bytes[8..],
-            NamespaceLayout::Segmented => &self.bytes,
-        }
+        &self.bytes[self.start as usize..]
     }
 }
 
 impl<T> Namespace<T> {
     pub fn namespace_id(&self) -> u64 {
-        u64::from_be_bytes(self.id.bytes[8..].try_into().unwrap())
+        u64::from_be_bytes(self.id.bytes[9..].try_into().unwrap())
     }
 
     /// Select a segment. Snapshots and transactions keep their original sequence and pin.
-    pub fn segment(mut self, segment: u64) -> Result<Self, Error> {
-        self.select_segment(segment)?;
-        Ok(self)
+    pub fn segment(mut self, segment: u64) -> Self {
+        self.select_segment(segment);
+        self
     }
 
     /// Switch segments on a transaction or snapshot without cloning the handle.
-    pub fn select_segment(&mut self, segment: u64) -> Result<(), Error> {
+    pub fn select_segment(&mut self, segment: u64) {
         self.id.select(segment)
     }
 }
@@ -226,7 +216,7 @@ pub struct NamespaceBatch<'a> {
 }
 
 impl NamespaceBatch<'_> {
-    pub fn select_segment(&mut self, segment: u64) -> Result<(), Error> {
+    pub fn select_segment(&mut self, segment: u64) {
         self.id.select(segment)
     }
 

@@ -339,7 +339,7 @@ impl<P: Copy + AsRef<[u8]>> Scoped<&Db, P> {
         lifetime: Option<Duration>,
         retry: Option<Uuid>,
     ) -> Result<CheckpointCreateResult, Error> {
-        if let Scope::Segmented(id) = Scope::from_prefix(self.id.as_ref()) {
+        if let Scope::Namespace(id) = Scope::from_prefix(self.id.as_ref()) {
             return self.inner.segmented_checkpoint(id, lifetime, retry).await;
         }
         self.inner
@@ -348,8 +348,7 @@ impl<P: Copy + AsRef<[u8]>> Scoped<&Db, P> {
     }
 
     /// Save the entire namespace across all segments at one sequence.
-    /// With one tree and a WAL, keep other namespaces' pending rows in memory.
-    /// Segmented or WAL-disabled databases retain the shared flush path.
+    /// With a WAL, a cell publishes only this namespace's pending rows.
     pub async fn checkpoint(
         &self,
         lifetime: Option<Duration>,
@@ -365,7 +364,7 @@ impl<P: Copy + AsRef<[u8]>> Scoped<&Db, P> {
                 hash.update(&id);
                 hash
             }
-            Scope::Single(id) | Scope::Segmented(id) => {
+            Scope::Namespace(id) => {
                 let mut hash = blake3::Hasher::new_derive_key("slatedb namespace checkpoint v1");
                 hash.update(&id.to_be_bytes());
                 hash

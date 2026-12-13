@@ -443,24 +443,30 @@ mod tests {
 
         // A private delta has no live L0 entry. Protect it even if its
         // upload takes longer than the configured grace period.
-        let pending = ulid::Ulid::from_parts(1_000, 22);
+        let pending = [
+            ulid::Ulid::from_parts(1_000, 22),
+            ulid::Ulid::from_parts(1_000, 23),
+        ];
         let epoch = stored_manifest.manifest().writer_epoch;
-        let pin = stored_manifest
-            .reserve_prefix_view(epoch, 0, uuid::Uuid::from_u128(pending.0))
+        let ids = pending.map(|id| uuid::Uuid::from_u128(id.0));
+        stored_manifest
+            .reserve_prefix_view(epoch, 0, &ids)
             .await
             .unwrap();
-        table_store
-            .write_sst(&pending.into(), &sst_to_delete, Some(Bytes::new()))
-            .await
-            .unwrap();
+        for id in pending {
+            table_store
+                .write_sst(&id.into(), &sst_to_delete, Some(Bytes::new()))
+                .await
+                .unwrap();
+        }
         task.collect(utc_now).await.unwrap();
-        assert!(table_store
-            .list_compacted_ssts(..)
-            .await
-            .unwrap()
-            .iter()
-            .any(|sst| sst.id.value() == pending));
-        stored_manifest.delete_checkpoint(pin.id).await.unwrap();
+        let files = table_store.list_compacted_ssts(..).await.unwrap();
+        for id in pending {
+            assert!(files.iter().any(|sst| sst.id.value() == id));
+        }
+        for id in ids {
+            stored_manifest.delete_checkpoint(id).await.unwrap();
+        }
         task.collect(utc_now).await.unwrap();
         let remaining: Vec<_> = table_store
             .list_compacted_ssts(..)

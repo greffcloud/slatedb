@@ -376,12 +376,7 @@ impl Db {
             global_range: None,
             segment_filter: Some(Arc::new(|prefix| !prefix.is_empty())),
             segment_projection: Some(Arc::new(move |segment| {
-                let segment = u64::from_be_bytes(
-                    segment
-                        .try_into()
-                        .map_err(|_| SlateDBError::InvalidDBState)?,
-                );
-                let prefix = crate::namespace::NamespacePrefix::segmented(segment, namespace);
+                let prefix = crate::namespace::NamespacePrefix::from_segment(segment, namespace)?;
                 Ok(BytesRange::from_prefix(prefix.as_ref()))
             })),
         };
@@ -389,7 +384,7 @@ impl Db {
             lifetime,
             ..Default::default()
         };
-        self.save_projection(config, &options, retry_id, false)
+        self.save_projection(config, &options, retry_id, self.inner.wal_enabled)
             .await
     }
 
@@ -404,7 +399,10 @@ impl Db {
         use crate::manifest::store::StoredManifest;
 
         self.inner.check_closed()?;
-        if independent && (!self.inner.wal_enabled || self.inner.segment_extractor.is_some()) {
+        if independent
+            && (!self.inner.wal_enabled
+                || (config.global_range.is_some() && self.inner.segment_extractor.is_some()))
+        {
             return Err(crate::Error::invalid(
                 "range checkpoints require an unsegmented database with WAL".into(),
             ));
@@ -445,15 +443,7 @@ impl Db {
             }
         }
         let delta = independent
-            .then(|| {
-                Delta::capture(
-                    self,
-                    config
-                        .global_range
-                        .as_ref()
-                        .ok_or(SlateDBError::InvalidDBState)?,
-                )
-            })
+            .then(|| Delta::capture(self, &config))
             .transpose()?;
         let floor = delta.as_ref().map_or(floor, |d| d.base);
         if writer.db_state().last_l0_seq < floor {
@@ -469,18 +459,24 @@ impl Db {
             }
             writer.refresh().await?;
         }
-        let sst = self
-            .inner
-            .rand
-            .rng()
-            .gen_ulid(self.inner.system_clock.as_ref());
-        let reservation_id = Uuid::from_u128(sst.0);
-        let reservation = writer
-            .reserve_prefix_view(epoch, floor, reservation_id)
-            .await?;
+        // One manifest update pins the base and all prospective segment files. Even a clean
+        // checkpoint needs one pin to keep its source files alive during publication.
+        let count = delta.as_ref().map_or(1, |d| d.outputs().max(1));
+        let mut ids = smallvec::SmallVec::<[Uuid; 1]>::with_capacity(count);
+        for _ in 0..count {
+            ids.push(Uuid::from_u128(
+                self.inner
+                    .rand
+                    .rng()
+                    .gen_ulid(self.inner.system_clock.as_ref())
+                    .0,
+            ));
+        }
+        ids.sort_unstable();
+        let reservation = writer.reserve_prefix_view(epoch, floor, &ids).await?;
         let mut view = self.project_view(writer.manifest(), &config)?;
         if let Some(delta) = delta {
-            delta.attach(self, &mut view, sst.into()).await?;
+            delta.attach(self, &mut view, &ids).await?;
         }
         let manifest_id = store
             .write_prefix_view(reservation.manifest_id, &view)
@@ -493,7 +489,10 @@ impl Db {
             expire_time: lifetime.map(|ttl| prefix_expiry(now, ttl)).transpose()?,
             name: options.name.clone(),
         };
-        let published_id = match writer.publish_prefix_view(epoch, &reservation, view).await {
+        let published_id = match writer
+            .publish_prefix_view(epoch, &reservation, &ids, view)
+            .await
+        {
             Ok(winner) => winner,
             Err(error) => {
                 // The store can fail after it accepts the final manifest.

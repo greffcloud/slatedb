@@ -724,7 +724,13 @@ impl DbInner {
         &self,
         batch_prefixes: &BTreeSet<Bytes>,
     ) -> Result<(), SlateDBError> {
-        if batch_prefixes.is_empty() {
+        // Every valid cell prefix includes its length. Two different IDs cannot nest.
+        if batch_prefixes.is_empty()
+            || self
+                .segment_extractor
+                .as_ref()
+                .is_some_and(|e| e.name() == crate::namespace::ROUTING)
+        {
             return Ok(());
         }
 
@@ -763,7 +769,7 @@ impl DbInner {
         let guard = self.state.read();
         let memtable = guard.memtable();
         self.status_manager.add_memtable_segments(&touched_segments);
-        memtable.record_touched_segments(touched_segments.clone());
+        memtable.record_touched_segments(touched_segments);
         entries.into_iter().for_each(|entry| memtable.put(entry));
         memtable.table().durable_watcher()
     }

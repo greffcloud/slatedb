@@ -421,14 +421,17 @@ async fn gc_protects_the_upload_then_reclaims_an_interrupted_publication(
     let epoch = writer.manifest().writer_epoch;
     let id = Uuid::new_v4();
     assert!(matches!(
-        writer.reserve_prefix_view(epoch + 1, 0, id).await,
+        writer.reserve_prefix_view(epoch + 1, 0, &[id]).await,
         Err(SlateDBError::Fenced)
     ));
     assert!(writer
-        .reserve_prefix_view(epoch, u64::MAX, id)
+        .reserve_prefix_view(epoch, u64::MAX, &[id])
         .await
         .is_err());
-    let pin = writer.reserve_prefix_view(epoch, 0, id).await?;
+    let mut ids = [id, Uuid::new_v4()];
+    ids.sort_unstable();
+    let id = ids[0];
+    let pin = writer.reserve_prefix_view(epoch, 0, &ids).await?;
     let mut view = pin.clone();
     view.id = Uuid::new_v4();
     view.manifest_id = store
@@ -453,13 +456,24 @@ async fn gc_protects_the_upload_then_reclaims_an_interrupted_publication(
     assert!(admin.read_manifest(Some(view.manifest_id)).await?.is_some());
     assert!(matches!(
         writer
-            .publish_prefix_view(epoch + 1, &pin, view.clone())
+            .publish_prefix_view(epoch + 1, &pin, &ids, view.clone())
             .await,
         Err(SlateDBError::Fenced)
     ));
+    // Losing a secondary hold must abort the entire publication.
+    writer.delete_checkpoint(ids[1]).await?;
+    assert!(matches!(
+        writer
+            .publish_prefix_view(epoch, &pin, &ids, view.clone())
+            .await,
+        Err(SlateDBError::CheckpointMissing(_))
+    ));
+    assert!(writer.db_state().find_checkpoint(id).is_some());
     clock.set(chrono::Utc::now().timestamp_millis() + 301_000);
     assert!(matches!(
-        writer.publish_prefix_view(epoch, &pin, view.clone()).await,
+        writer
+            .publish_prefix_view(epoch, &pin, &[id], view.clone())
+            .await,
         Err(SlateDBError::CheckpointMissing(_))
     ));
     // Simulate the passage of the lease in the persisted manifest as well.

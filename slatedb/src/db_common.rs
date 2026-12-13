@@ -6,23 +6,26 @@ use crate::oracle::Oracle;
 use crate::prefix_extractor::{PrefixExtractor, PrefixTarget};
 use crate::wal_replay::ReplayedMemtable;
 
-/// Extract the segment prefix (RFC-0024) from `key` under `extractor`.
-///
-/// Returns the prefix bytes — a cheap refcount slice of `key`. An
-/// absent or zero-length prefix is a hard error
-/// ([`SlateDBError::EmptySegmentPrefix`]): every key in a segmented DB
-/// must map to a non-empty segment. This is the single point where a
-/// key's segment prefix is derived; the write path, WAL replay, and
-/// checkpoint filtering all route through it so they agree on both the
-/// extraction and the empty-prefix error.
-pub(crate) fn extract_segment_prefix(
+/// Validate each row, including on replay. Keep one short prefix per segment.
+/// A slice of a large application key could otherwise keep its whole allocation alive.
+pub(crate) fn record_segment(
+    segments: &mut std::collections::BTreeSet<Bytes>,
     extractor: &dyn PrefixExtractor,
     key: &Bytes,
-) -> Result<Bytes, SlateDBError> {
-    match extractor.prefix_len(&PrefixTarget::Point(key.clone())) {
-        Some(0) | None => Err(SlateDBError::EmptySegmentPrefix { key: key.clone() }),
-        Some(n) => Ok(key.slice(0..n)),
+) -> Result<(), SlateDBError> {
+    let prefix = match extractor.prefix_len(&PrefixTarget::Point(key.clone())) {
+        Some(n) if (1..=key.len()).contains(&n) => &key[..n],
+        _ => return Err(SlateDBError::EmptySegmentPrefix { key: key.clone() }),
+    };
+    // Batches and replayed memtables arrive in key order.
+    if segments.last().is_none_or(|prev| prev.as_ref() != prefix) {
+        segments.insert(if prefix == [0] {
+            Bytes::from_static(&[0])
+        } else {
+            Bytes::copy_from_slice(prefix)
+        });
     }
+    Ok(())
 }
 
 impl DbInner {

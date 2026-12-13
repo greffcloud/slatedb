@@ -51,7 +51,7 @@ use crate::config::{
     CloseOptions, FlushOptions, FlushType, MergeOptions, PutOptions, ReadOptions, ScanOptions,
     Settings, WriteOptions,
 };
-use crate::db_common::extract_segment_prefix;
+use crate::db_common::record_segment;
 use crate::db_iter::{DbIterator, DbRecencyIterator};
 use crate::db_snapshot::DbSnapshot;
 use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableId};
@@ -656,8 +656,7 @@ impl DbInner {
                     std::collections::BTreeSet::new();
                 let mut iter = replayed_table.table.table().iter();
                 while let Some(entry) = iter.next_sync() {
-                    touched_segments
-                        .insert(extract_segment_prefix(extractor.as_ref(), &entry.key)?);
+                    record_segment(&mut touched_segments, extractor.as_ref(), &entry.key)?;
                 }
                 replayed_table
                     .table

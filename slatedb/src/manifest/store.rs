@@ -497,8 +497,12 @@ impl StoredManifest {
         &mut self,
         epoch: u64,
         floor: u64,
-        id: Uuid,
+        ids: &[Uuid],
     ) -> Result<Checkpoint, SlateDBError> {
+        let id = *ids.first().ok_or(InvalidDBState)?;
+        if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(InvalidDBState);
+        }
         self.inner
             .maybe_apply_update(|sr| {
                 if sr.object().writer_epoch != epoch {
@@ -510,21 +514,22 @@ impl StoredManifest {
                 if !core.initialized
                     || core.last_l0_seq < floor
                     || manifest_id >= PREFIX_VIEW
-                    || core.find_checkpoint(id).is_some()
+                    || core
+                        .checkpoints
+                        .iter()
+                        .any(|pin| ids.binary_search(&pin.id).is_ok())
                 {
                     return Err(InvalidDBState);
                 }
                 let now = self.clock.now();
-                core.checkpoints.push(Checkpoint {
+                let expiry = crate::checkpoint::prefix_expiry(now, Duration::from_secs(300))?;
+                core.checkpoints.extend(ids.iter().map(|&id| Checkpoint {
                     id,
                     manifest_id,
                     create_time: now,
-                    expire_time: Some(crate::checkpoint::prefix_expiry(
-                        now,
-                        Duration::from_secs(300),
-                    )?),
+                    expire_time: Some(expiry),
                     name: Some(crate::checkpoint::PENDING_DELTA.to_owned()),
-                });
+                }));
                 Ok(Some(dirty))
             })
             .await?;
@@ -543,9 +548,12 @@ impl StoredManifest {
         &mut self,
         epoch: u64,
         reservation: &Checkpoint,
+        ids: &[Uuid],
         view: Checkpoint,
     ) -> Result<u64, SlateDBError> {
-        if view.id == reservation.id || view.manifest_id != (reservation.manifest_id | PREFIX_VIEW)
+        if ids.first() != Some(&reservation.id)
+            || ids.binary_search(&view.id).is_ok()
+            || view.manifest_id != (reservation.manifest_id | PREFIX_VIEW)
         {
             return Err(InvalidDBState);
         }
@@ -556,17 +564,18 @@ impl StoredManifest {
                     return Err(SlateDBError::Fenced);
                 }
                 let core = &mut dirty.value.core;
-                let Some(current) = core.find_checkpoint(reservation.id) else {
-                    return Err(CheckpointMissing(reservation.id));
-                };
-                if current.manifest_id != reservation.manifest_id
-                    || current
-                        .expire_time
-                        .is_some_and(|end| end <= self.clock.now())
-                {
+                // Check every GC hold before making this view reachable. The update is atomic.
+                let now = self.clock.now();
+                let before = core.checkpoints.len();
+                core.checkpoints.retain(|pin| {
+                    pin.manifest_id != reservation.manifest_id
+                        || pin.name.as_deref() != Some(crate::checkpoint::PENDING_DELTA)
+                        || pin.expire_time.is_some_and(|end| end <= now)
+                        || ids.binary_search(&pin.id).is_err()
+                });
+                if before - core.checkpoints.len() != ids.len() {
                     return Err(CheckpointMissing(reservation.id));
                 }
-                core.checkpoints.retain(|cp| cp.id != reservation.id);
                 // Concurrent retries can both reserve and upload. Keep the first winner.
                 // Removing the losing reservation lets GC collect its unreferenced view.
                 if core.find_checkpoint(view.id).is_none() {

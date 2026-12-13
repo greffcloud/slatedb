@@ -130,27 +130,22 @@ impl SnapshotManager {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Scope {
     Tenant(crate::TenantId),
-    Single(u64),
-    Segmented(u64),
+    Namespace(u64),
 }
 
 impl Scope {
     // Only the private constructors of Scoped can supply a prefix.
     pub(crate) fn from_prefix(prefix: &[u8]) -> Self {
-        match prefix.len() {
-            8 => Self::Single(u64::from_be_bytes(prefix.try_into().unwrap())),
-            16 => Self::Segmented(u64::from_be_bytes(prefix[8..].try_into().unwrap())),
-            _ => Self::Tenant(prefix.try_into().expect("fixed tenant prefix")),
+        if let Ok(tenant) = prefix.try_into() {
+            return Self::Tenant(tenant);
         }
+        Self::Namespace(crate::namespace::namespace_of(prefix).expect("cell prefix"))
     }
 
     fn for_row(&self, key: &[u8]) -> Option<Self> {
         match self {
             Self::Tenant(_) => Some(Self::Tenant(*key.first_chunk()?)),
-            Self::Single(_) => Some(Self::Single(u64::from_be_bytes(*key.first_chunk()?))),
-            Self::Segmented(_) => Some(Self::Segmented(u64::from_be_bytes(
-                *key.get(8..)?.first_chunk()?,
-            ))),
+            Self::Namespace(_) => crate::namespace::namespace_of(key).map(Self::Namespace),
         }
     }
 }

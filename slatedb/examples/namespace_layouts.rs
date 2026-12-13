@@ -1,10 +1,10 @@
-//! Compare the old 32-byte scopes with single and segmented namespace layouts.
+//! Compare the old 32-byte scopes with one and eight active segments.
 //! Use an in-memory store, one shared WAL and the same application keys in each trial.
 use bytes::Bytes;
 use slatedb::{
     config::{FlushOptions, FlushType},
     object_store::memory::InMemory,
-    Db, NamespaceLayout, Settings, WriteBatch,
+    Db, Settings, WriteBatch,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -13,8 +13,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Layout {
     Legacy,
-    Single,
-    Segmented,
+    Main,
+    Eight,
 }
 
 async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Result<()> {
@@ -33,12 +33,7 @@ async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Res
         old = builder.build().await?;
         (&old, None)
     } else {
-        let layout = if mode == Layout::Single {
-            NamespaceLayout::Single
-        } else {
-            NamespaceLayout::Segmented
-        };
-        cell = builder.build_cell(layout).await?;
+        cell = builder.build_cell().await?;
         (cell.dangerously_get_raw_db_handle(), Some(&cell))
     };
     let ids = (0..namespaces as u64)
@@ -48,14 +43,14 @@ async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Res
             bytes
         })
         .collect::<Vec<_>>();
-    let segment = |day| if mode == Layout::Segmented { day } else { 0 };
+    let segment = |day| if mode == Layout::Eight { day } else { 0 };
     let mut samples = Vec::with_capacity(namespaces * 8);
     let value = Bytes::from(vec![3; size]);
     for day in 0..8u64 {
         for (ns, id) in ids.iter().enumerate() {
             let start = Instant::now();
             if let Some(c) = owner {
-                let mut batch = c.namespace(ns as u64).segment(segment(day))?.batch();
+                let mut batch = c.namespace(ns as u64).segment(segment(day)).batch();
                 for k in 0..keys {
                     batch.put(&((day << 32) + k as u64).to_be_bytes(), value.clone())?;
                 }
@@ -101,7 +96,7 @@ async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Res
             let actual = match owner {
                 Some(c) => {
                     c.namespace(ns as u64)
-                        .segment(segment(day))?
+                        .segment(segment(day))
                         .get(key)
                         .await?
                 }
@@ -118,7 +113,7 @@ async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Res
             match owner {
                 Some(c) => {
                     c.namespace(ns as u64)
-                        .segment(segment(day))?
+                        .segment(segment(day))
                         .put(&key, value.clone())
                         .await?
                 }
@@ -160,16 +155,16 @@ async fn main() -> Result<()> {
     if let Some(layout) = std::env::args().nth(1) {
         let mode = match layout.as_str() {
             "legacy" => Layout::Legacy,
-            "single" => Layout::Single,
-            "segmented" => Layout::Segmented,
-            _ => return Err("expected legacy, single or segmented".into()),
+            "main" => Layout::Main,
+            "eight" => Layout::Eight,
+            _ => return Err("expected legacy, main or eight".into()),
         };
         for _ in 0..12 {
             trial(mode, 128, 4096, 4).await?;
         }
         return Ok(());
     }
-    let modes = [Layout::Legacy, Layout::Single, Layout::Segmented];
+    let modes = [Layout::Legacy, Layout::Main, Layout::Eight];
     for rep in 0..7 {
         for (ns, size, keys) in [(512, 128, 8), (128, 4096, 4), (32, 65536, 1)] {
             for i in 0..3 {

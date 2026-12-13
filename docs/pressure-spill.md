@@ -10,7 +10,7 @@ Two independent settings control the writer. Both default to `None`.
   with file locks, sparse files and preallocation. Do not remove it while writers are active.
 
 Use a separate, recoverable WAL. An outage that also blocks WAL acknowledgements still stops
-durable commits. The spill path requires a WAL and a single tree with no segment extractor.
+durable commits. The spill path requires a WAL.
 Opening a writer checks the byte limit against both L0 size targets. A large row, a batch
 or encoding overhead can still exceed the budget. Leave room for several frozen tables.
 
@@ -24,12 +24,12 @@ a wait gives this uploader another 50 ms, up to four extensions. An upload that 
 ends the wait immediately. Once spilling starts, queued tables without progress skip the wait.
 The worker drains to 50%. The active table stays in memory. At 100% the writer waits for space.
 
-For an inline SST with no sharding, a pending single PUT already holds a complete encoded
+For one segment with inline values and no sharding, a single PUT holds a complete encoded
 table. The worker can copy these buffers straight to a local file and read its footer.
 The table keeps a weak reference. The upload buffers expire on completion or cancellation
 unless a copy is in progress. Multipart uploads release earlier blocks as they stream.
 If such an upload stalls, the worker encodes the table again. It does the same for queued
-tables, shards and blob packs. This avoids keeping another table in RAM for every upload.
+tables, mixed segments, shards and blob packs. This limits memory use during uploads.
 
 All writers that use the directory count in-flight files and live read mappings. The defaults
 allow 256 files and leave 1 GiB free. The byte limit counts encoded data and reservations.
@@ -44,10 +44,11 @@ buffers. Older iterators can retain their original memory or mapping until they 
 The memory estimate does not cap process RSS, page cache, or in-flight reader and upload buffers.
 
 The normal uploader drains local files in the background. It verifies and uploads the encoded
-bytes directly for inline, unsharded data. Sharded or blob-packed layouts stream the retained
-rows through their usual writers. The manifest still publishes in sequence order. A local
-spill cannot advance WAL replay or allow WAL deletion. A new host needs the remote database
-and its WAL. It does not need the scratch files. A new reservation reclaims abandoned leases.
+bytes directly for one segment with inline, unsharded data. For a mixed file it streams
+the retained keys into separate segment SSTs. Shards and blob packs use their usual writers.
+The manifest still publishes in sequence order. A local spill cannot advance WAL replay or
+allow WAL deletion. A new host needs the remote database and its WAL. It does not need the
+scratch files. A new reservation reclaims abandoned leases.
 
 An explicit memtable flush, a checkpoint that publishes a remote object and a default close
 can still wait for remote storage. A WAL-only handoff requires a reachable WAL.

@@ -302,8 +302,9 @@ impl DbInner {
                     let writer = self
                         .table_store
                         .table_writer(SsTableId::from(id), Some(prefix.clone()));
-                    // A shard or a table with blob references cannot stand in for the whole IMM.
+                    // Reuse only an upload that covers the entire frozen table.
                     if report_progress
+                        && segment_sst_ids.len() == 1
                         && target.is_none()
                         && self.settings.blob_min_value_size.is_none()
                     {

@@ -21,86 +21,81 @@ async fn incompatible_layouts_never_reinterpret_data() -> TestResult {
     legacy.put([0; 8], b"raw").await?;
     legacy.close().await?;
     assert!(Cell::open("legacy", store.clone()).await.is_err());
-    for (path, layout, wrong) in [
-        ("flat", NamespaceLayout::Single, NamespaceLayout::Segmented),
-        ("days", NamespaceLayout::Segmented, NamespaceLayout::Single),
-    ] {
-        let cell = Db::builder(path, store.clone()).build_cell(layout).await?;
-        assert_eq!(cell.main().namespace_id(), 0);
-        assert_eq!(
-            cell.main().segment(1).is_err(),
-            layout == NamespaceLayout::Single
-        );
-        let mut b = cell.namespace(MAX).batch();
-        b.put(b"", OLD)?;
-        b.put(&[255; 33], NEW)?;
-        let h = b.commit().await?;
-        // Treating another namespace's complete physical key as a suffix cannot escape main.
-        let forged = cell.namespace(MAX).id;
-        cell.main().put(forged.as_ref(), NEW).await?;
-        cell.flush().await?;
-        h.await_durable().await?;
-        assert!(cell
-            .dangerously_get_raw_db_handle()
-            .manifest()
-            .all_sst_views()
-            .next()
-            .is_none());
-        cell.inner
-            .close_with_options(CloseOptions::default().with_flush_type(None))
-            .await?;
-        assert!(Db::open(path, store.clone()).await.is_err());
-        assert!(Db::builder(path, store.clone())
-            .build_cell(wrong)
-            .await
-            .is_err());
-        assert!(DbReader::builder(path, store.clone())
-            .build()
-            .await
-            .is_err());
-        assert!(DbReader::builder(path, store.clone())
-            .build_cell(wrong)
-            .await
-            .is_err());
-        assert!(Db::builder(path, store.clone())
-            .with_segment_extractor(Arc::new(Routing(layout)))
-            .build()
-            .await
-            .is_err());
-        let cell = Db::builder(path, store.clone()).build_cell(layout).await?;
-        assert_eq!(cell.main().get(forged.as_ref()).await?, Some(NEW));
-        cell.main().delete(forged.as_ref()).await?;
-        assert!(cell.main().scan(..).await?.next().await?.is_none());
-        assert_eq!(cell.namespace(MAX).get(b"").await?, Some(OLD));
-        let options = ScanOptions::default().with_order(IterationOrder::Descending);
-        let mut rows = cell.namespace(MAX).scan_with_options(.., &options).await?;
-        assert_eq!(rows.next().await?.unwrap().key.as_ref(), &[255; 33]);
-        assert!(rows.next().await?.unwrap().key.is_empty());
-        assert!(rows.next().await?.is_none());
-        cell.close().await?;
-    }
+    let path = "days";
+    let cell = Cell::open(path, store.clone()).await?;
+    assert_eq!(cell.main().namespace_id(), 0);
+    assert_eq!(cell.namespace(42).id.as_ref().len(), 9);
+    assert_eq!(
+        cell.namespace(42).id.as_ref(),
+        cell.namespace(42).segment(0).id.as_ref()
+    );
+    assert_ne!(cell.main().id.as_ref(), cell.main().segment(1).id.as_ref());
+    let mut b = cell.namespace(MAX).batch();
+    b.put(b"", OLD)?;
+    b.put(&[255; 33], NEW)?;
+    b.select_segment(MAX);
+    b.put(b"", NEW)?;
+    let h = b.commit().await?;
+    // Treating another namespace's complete physical key as a suffix cannot escape main.
+    let forged = cell.namespace(MAX).id;
+    cell.main().put(forged.as_ref(), NEW).await?;
+    cell.flush().await?;
+    h.await_durable().await?;
+    assert!(cell
+        .dangerously_get_raw_db_handle()
+        .manifest()
+        .all_sst_views()
+        .next()
+        .is_none());
+    cell.inner
+        .close_with_options(CloseOptions::default().with_flush_type(None))
+        .await?;
+    assert!(Db::open(path, store.clone()).await.is_err());
+    assert!(DbReader::builder(path, store.clone())
+        .build()
+        .await
+        .is_err());
+    assert!(Db::builder(path, store.clone())
+        .with_segment_extractor(Arc::new(Routing))
+        .build()
+        .await
+        .is_err());
+    let cell = Db::builder(path, store.clone()).build_cell().await?;
+    assert_eq!(cell.main().get(forged.as_ref()).await?, Some(NEW));
+    cell.main().delete(forged.as_ref()).await?;
+    assert!(cell.main().scan(..).await?.next().await?.is_none());
+    assert_eq!(cell.namespace(MAX).get(b"").await?, Some(OLD));
+    assert_eq!(cell.namespace(MAX).segment(MAX).get(b"").await?, Some(NEW));
+    cell.namespace(MAX).segment(255).put(b"", OLD).await?;
+    assert_eq!(cell.namespace(MAX).segment(255).get(b"").await?, Some(OLD));
+    let options = ScanOptions::default().with_order(IterationOrder::Descending);
+    let mut rows = cell.namespace(MAX).scan_with_options(.., &options).await?;
+    assert_eq!(rows.next().await?.unwrap().key.as_ref(), &[255; 33]);
+    assert!(rows.next().await?.unwrap().key.is_empty());
+    assert!(rows.next().await?.is_none());
+    cell.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     let cell = Db::builder("pin", Arc::new(InMemory::new()))
-        .build_cell(NamespaceLayout::Segmented)
+        .build_cell()
         .await?;
     let ns = cell.namespace(1);
     let mut batch = ns.batch();
     for day in [0, 1, MAX] {
-        batch.select_segment(day)?;
+        batch.select_segment(day);
         batch.put(b"key", OLD)?;
     }
     batch.commit().await?;
     let mut snapshot = ns.snapshot()?;
     let mut tx = ns.begin(IsolationLevel::SerializableSnapshot)?;
     let mut other = cell.namespace(2).begin(IsolationLevel::Snapshot)?;
-    let conflict = ns.segment(MAX)?.begin(IsolationLevel::Snapshot)?;
+    let conflict = ns.segment(MAX).begin(IsolationLevel::Snapshot)?;
     for day in [0, 1, MAX] {
-        tx.select_segment(day)?;
-        other.select_segment(day)?;
+        tx.select_segment(day);
+        other.select_segment(day);
         other.put(b"key", OLD)?;
         tx.put(b"key", NEW)?;
         assert_eq!(tx.get(b"key").await?, Some(NEW));
@@ -114,7 +109,7 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     let mut cursor = 0;
     for day in [0, 1, MAX] {
         for id in [0, 1, 2, MAX] {
-            let prefix = cell.namespace(id).segment(day)?.id;
+            let prefix = cell.namespace(id).segment(day).id;
             assert_eq!(
                 scopes.boundary(prefix.as_ref(), &mut cursor),
                 if id == 1 { snapshot.seq() } else { last }
@@ -130,10 +125,10 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     assert!(manifest.l0().is_empty());
     assert_eq!(manifest.segments().len(), 3);
     for day in [0, 1, MAX] {
-        snapshot.select_segment(day)?;
+        snapshot.select_segment(day);
         assert_eq!(snapshot.get(b"key").await?, Some(OLD));
         assert_eq!(snapshot.at_seq(last)?.get(b"key").await?, Some(NEW));
-        assert_eq!(ns.segment(day)?.get(b"key").await?, Some(NEW));
+        assert_eq!(ns.segment(day).get(b"key").await?, Some(NEW));
     }
     let mut scan = snapshot.scan(..).await?;
     drop(snapshot);
@@ -147,52 +142,46 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
 
 #[tokio::test]
 async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> TestResult {
-    for layout in [NamespaceLayout::Single, NamespaceLayout::Segmented] {
+    for days in [&[0][..], &[0, 7, 256, MAX][..]] {
         let store = Arc::new(InMemory::new());
-        let cell = Db::builder("src", store.clone()).build_cell(layout).await?;
-        let days: &[u64] = match layout {
-            NamespaceLayout::Single => &[0],
-            NamespaceLayout::Segmented => &[0, 7, MAX],
-        };
+        let cell = Db::builder("src", store.clone()).build_cell().await?;
         for &day in days {
             for id in [0, 1, MAX] {
-                cell.namespace(id).segment(day)?.put(b"", OLD).await?;
+                cell.namespace(id).segment(day).put(b"", OLD).await?;
             }
         }
         let token = Uuid::new_v4();
         let ns = cell.namespace(MAX);
         let last_day = *days.last().unwrap();
         let cut = ns
-            .segment(last_day)?
+            .segment(last_day)
             .checkpoint_with_token(token, None)
             .await?;
         assert_eq!(ns.checkpoint_id(token), cut.id);
         assert_ne!(cell.main().checkpoint_id(token), cut.id);
-        if layout == NamespaceLayout::Single {
-            assert_eq!(cell.inner.manifest().last_l0_seq(), 0);
-        }
+        assert_eq!(cell.inner.manifest().last_l0_seq(), 0);
         for &day in days {
-            ns.segment(day)?.delete(b"").await?;
+            ns.segment(day).delete(b"").await?;
         }
         let retry = ns.checkpoint_with_token(token, None).await?;
         assert_eq!(cut.manifest_id, retry.manifest_id);
         let reader = DbReader::builder("src", store.clone())
             .with_reader_mode(DbReaderMode::Checkpoint(cut.id))
-            .build_cell(layout)
+            .build_cell()
             .await?;
         let mut snap = reader.namespace(MAX).snapshot().await?;
         for &day in days {
-            snap.select_segment(day)?;
+            snap.select_segment(day);
             assert_eq!(snap.get(b"").await?, Some(OLD));
             assert!(reader
                 .main()
-                .segment(day)?
+                .segment(day)
                 .scan(..)
                 .await?
                 .next()
                 .await?
                 .is_none());
-            assert!(reader.namespace(1).segment(day)?.get(b"").await?.is_none());
+            assert!(reader.namespace(1).segment(day).get(b"").await?.is_none());
         }
         drop(snap);
         reader.close().await?;
@@ -201,14 +190,12 @@ async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> Test
             .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint("src", cut.id))
             .build()
             .await?;
-        let fork = Db::builder("fork", store.clone())
-            .build_cell(layout)
-            .await?;
+        let fork = Db::builder("fork", store.clone()).build_cell().await?;
         for &day in days {
-            assert_eq!(fork.namespace(MAX).segment(day)?.get(b"").await?, Some(OLD));
-            assert!(fork.main().segment(day)?.get(b"").await?.is_none());
-            fork.namespace(MAX).segment(day)?.put(b"", NEW).await?;
-            assert!(ns.segment(day)?.get(b"").await?.is_none());
+            assert_eq!(fork.namespace(MAX).segment(day).get(b"").await?, Some(OLD));
+            assert!(fork.main().segment(day).get(b"").await?.is_none());
+            fork.namespace(MAX).segment(day).put(b"", NEW).await?;
+            assert!(ns.segment(day).get(b"").await?.is_none());
         }
         fork.close().await?;
         cell.close().await?;
@@ -217,7 +204,7 @@ async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> Test
 }
 
 #[tokio::test]
-async fn single_tree_preserves_spill_and_rejects_segmented_spill() -> TestResult {
+async fn mixed_spill_keeps_all_segments_and_drains_to_distinct_trees() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
         InMemory::new(),
@@ -235,10 +222,11 @@ async fn single_tree_preserves_spill_and_rejects_segmented_spill() -> TestResult
         manifest_poll_interval: Duration::from_secs(600),
         ..Default::default()
     };
+    let wal = Arc::new(InMemory::new());
     let cell = Db::builder("flat", store.clone())
-        .with_wal_object_store(Arc::new(InMemory::new()))
+        .with_wal_object_store(wal.clone())
         .with_settings(settings.clone())
-        .build_cell(NamespaceLayout::Single)
+        .build_cell()
         .await?;
     store.put_opts_gate.close();
     cell.main().put(b"", OLD).await?;
@@ -248,6 +236,7 @@ async fn single_tree_preserves_spill_and_rejects_segmented_spill() -> TestResult
         for i in 0..80u32 {
             let h = cell
                 .namespace(MAX)
+                .segment((i % 2) as u64)
                 .put(&i.to_be_bytes(), Bytes::from(vec![i as u8; 4096]))
                 .await?;
             cell.flush().await?;
@@ -260,7 +249,11 @@ async fn single_tree_preserves_spill_and_rejects_segmented_spill() -> TestResult
     assert_eq!(snapshot.get(b"").await?, Some(OLD));
     assert_eq!(cell.main().get(b"").await?, Some(NEW));
     assert_eq!(
-        cell.namespace(MAX).get(1u32.to_be_bytes()).await?.unwrap()[0],
+        cell.namespace(MAX)
+            .segment(1)
+            .get(1u32.to_be_bytes())
+            .await?
+            .unwrap()[0],
         1
     );
     assert!(cell.main().get(1u32.to_be_bytes()).await?.is_none());
@@ -274,11 +267,22 @@ async fn single_tree_preserves_spill_and_rejects_segmented_spill() -> TestResult
     assert_eq!(snapshot.get(b"").await?, Some(OLD));
     drop(snapshot);
     cell.close().await?;
-    assert!(Db::builder("seg", store)
+    let reopened = Db::builder("flat", store)
+        .with_wal_object_store(wal)
         .with_settings(settings)
-        .build_cell(NamespaceLayout::Segmented)
-        .await
-        .is_err());
+        .build_cell()
+        .await?;
+    assert_eq!(reopened.inner.manifest().segments().len(), 2);
+    for i in 0..80u32 {
+        let ns = reopened.namespace(MAX);
+        let day = (i % 2) as u64;
+        assert_eq!(
+            ns.segment(day).get(i.to_be_bytes()).await?.unwrap()[0],
+            i as u8
+        );
+        assert!(ns.segment(1 - day).get(i.to_be_bytes()).await?.is_none());
+    }
+    reopened.close().await?;
     Ok(())
 }
 
@@ -294,14 +298,14 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
             }),
             ..Default::default()
         })
-        .build_cell(NamespaceLayout::Segmented)
+        .build_cell()
         .await?;
     let mut pin = None;
     for round in 0..4 {
         for id in [0, 1, MAX] {
             let mut batch = cell.namespace(id).batch();
             for day in [0, 1, MAX] {
-                batch.select_segment(day)?;
+                batch.select_segment(day);
                 batch.put(b"k", Bytes::from(vec![round; 4096]))?;
             }
             batch.commit().await?;
@@ -334,14 +338,132 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
     cell.inner.refresh_manifest().await?;
     let mut pin = pin.unwrap();
     for day in [0, 1, MAX] {
-        pin.select_segment(day)?;
+        pin.select_segment(day);
         assert_eq!(pin.get(b"k").await?.unwrap()[0], 0);
         assert_eq!(
-            cell.namespace(1).segment(day)?.get(b"k").await?.unwrap()[0],
+            cell.namespace(1).segment(day).get(b"k").await?.unwrap()[0],
             3
         );
     }
     drop(pin);
+    cell.close().await?;
+    Ok(())
+}
+
+#[test]
+fn segment_encoding_is_ordered_canonical_and_prefix_free() {
+    let mut id = NamespacePrefix::new(MAX);
+    let mut prior = Vec::new();
+    let mut segments = vec![0, 1, 255, MAX];
+    for i in 1..8 {
+        let n = 1u64 << (8 * i);
+        segments.extend([n - 1, n, n + 1]);
+    }
+    segments.sort_unstable();
+    segments.dedup();
+    for segment in segments {
+        id.select(segment);
+        let key = id.as_ref();
+        let width = segment_len(key).unwrap();
+        assert_eq!(namespace_of(key), Some(MAX));
+        assert_eq!(width + 8, key.len());
+        let encoded = &key[..width];
+        if !prior.is_empty() {
+            assert!(prior.as_slice() < encoded && !encoded.starts_with(&prior));
+        }
+        assert_eq!(
+            NamespacePrefix::from_segment(encoded, MAX)
+                .unwrap()
+                .as_ref(),
+            key
+        );
+        prior = encoded.to_vec();
+    }
+    id.select(0);
+    assert_eq!(id.as_ref(), NamespacePrefix::new(MAX).as_ref());
+    for bad in [
+        vec![],
+        vec![0; 8],
+        vec![1; 9],
+        vec![1, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+        vec![9; 18],
+    ] {
+        assert!(Routing
+            .prefix_len(&PrefixTarget::Point(bad.into()))
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestResult {
+    let store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
+        InMemory::new(),
+    )));
+    let cell = Db::builder("race", store.clone())
+        .with_settings(Settings {
+            flush_interval: None,
+            manifest_poll_interval: Duration::from_secs(600),
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build_cell()
+        .await?;
+    let ns = cell.namespace(7);
+    for day in [0, 255] {
+        ns.segment(day).put(b"key", NEW).await?;
+        cell.main().segment(day).put(b"key", NEW).await?;
+    }
+    cell.inner
+        .flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+    let base = cell.inner.manifest().last_l0_seq();
+    let write = async |v: Bytes| -> Result<(), Error> {
+        let mut b = ns.batch();
+        for day in [0, 255, 256, MAX] {
+            b.select_segment(day);
+            b.put(b"key", v.clone())?;
+        }
+        b.commit().await?;
+        Ok(())
+    };
+    write(OLD).await?;
+    cell.main().segment(33).put(b"key", NEW).await?;
+    cell.flush().await?;
+    let gate = &store.put_opts_gate;
+    let n = gate.arrivals();
+    gate.close();
+    let race = async {
+        gate.wait_for_arrivals(n + 1).await;
+        let result = write(NEW).await;
+        gate.release();
+        result
+    };
+    let (cut, changed) = timeout(Duration::from_secs(10), async {
+        tokio::join!(ns.checkpoint(None), race)
+    })
+    .await?;
+    changed?;
+    assert_eq!(cell.inner.manifest().last_l0_seq(), base);
+    let cut = cut?;
+    let view = cell.inner.checkpoint_state(cut.id).await?;
+    assert_eq!(view.manifest().segments().len(), 4);
+    assert_eq!(cell.inner.manifest().checkpoints().len(), 1);
+    let reader = DbReader::builder("race", store)
+        .with_reader_mode(DbReaderMode::Checkpoint(cut.id))
+        .build_cell()
+        .await?;
+    for day in [0, 255, 256, MAX] {
+        assert_eq!(
+            reader.namespace(7).segment(day).get(b"key").await?,
+            Some(OLD)
+        );
+        assert!(reader.main().segment(day).get(b"key").await?.is_none());
+        assert_eq!(ns.segment(day).get(b"key").await?, Some(NEW));
+    }
+    reader.close().await?;
     cell.close().await?;
     Ok(())
 }
