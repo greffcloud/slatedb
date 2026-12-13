@@ -361,9 +361,7 @@ impl CompactorEventHandler {
             self.state_writer.write_quiet_floor(floor).await?;
         }
         if materialized {
-            self.state_writer
-                .write_compactions_retaining(Some(id))
-                .await?;
+            self.state_writer.write_compactions_retaining(&[id]).await?;
         }
         Ok(())
     }

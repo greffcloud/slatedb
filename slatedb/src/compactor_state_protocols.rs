@@ -169,9 +169,7 @@ impl CompactorStateWriter {
                 }
             });
             let before_retain = dirty_compactions.value.iter().count();
-            dirty_compactions
-                .value
-                .retain_active_and_last_finished(None);
+            dirty_compactions.value.retain_active_and_last_finished(&[]);
             if dirty_compactions.value.iter().count() != before_retain {
                 changed = true;
             }
@@ -346,21 +344,20 @@ impl CompactorStateWriter {
     /// local dirty object with the latest version.
     ///
     /// Process-local state retains every terminal transition until this write succeeds.
-    /// Only the outgoing value is trimmed to the latest terminal entry. This preserves
-    /// terminal entries as tombstones across conflict retries while keeping the persisted
-    /// `.compactions` object bounded.
+    /// Keep the highest finished ID for GC. Only the outgoing value drops older entries.
+    /// Local tombstones prevent retries from reviving finished jobs.
     ///
     /// ## Returns
     /// - `Ok(())` when compactions are successfully written.
     /// - `SlateDBError` if an unrecoverable error occurs.
     pub(crate) async fn write_compactions_safely(&mut self) -> Result<(), SlateDBError> {
-        self.write_compactions_retaining(None).await
+        self.write_compactions_retaining(&[]).await
     }
 
-    /// Keep the local outcome visible even when a more recent drain finished first.
+    /// Keep the supplied sorted IDs for this publication. The next write can trim them.
     pub(crate) async fn write_compactions_retaining(
         &mut self,
-        just_finished: Option<Ulid>,
+        just_finished: &[Ulid],
     ) -> Result<(), SlateDBError> {
         let mut desired_value = self.state.compactions().value.clone();
         desired_value.retain_active_and_last_finished(just_finished);

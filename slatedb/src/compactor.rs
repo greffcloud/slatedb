@@ -1772,6 +1772,7 @@ impl CompactorEventHandler {
         }
 
         let mut manifest_changed = false;
+        let mut finished = smallvec::SmallVec::<[Ulid; 1]>::new();
 
         for compaction in &submitted_compactions {
             // Validate the candidate compaction; mark as failed if invalid.
@@ -1783,6 +1784,7 @@ impl CompactorEventHandler {
                 self.state_mut().update_compaction(&compaction.id(), |c| {
                     c.set_status(CompactionStatus::Failed)
                 });
+                finished.push(compaction.id());
                 continue;
             }
 
@@ -1792,11 +1794,13 @@ impl CompactorEventHandler {
 
             if compaction.spec().is_drain() {
                 self.state_mut().finish_drain_compaction(compaction.id());
+                finished.push(compaction.id());
                 manifest_changed = true;
             } else if let Some(output_sr) = trivial_move_output {
                 info!("trivially moving compaction [spec={}]", compaction.spec());
                 self.state_mut()
                     .finish_compaction(compaction.id(), output_sr);
+                finished.push(compaction.id());
                 manifest_changed = true;
             } else {
                 // Promotion is the coordinator's last chance to apply
@@ -1831,14 +1835,19 @@ impl CompactorEventHandler {
         }
 
         if manifest_changed {
-            self.state_writer.write_state_safely().await?;
+            self.state_writer.write_manifest_safely().await?;
+        }
+        // Two submissions in the same millisecond can have IDs in either order.
+        // Publish every outcome from this batch at least once, including rejected jobs.
+        finished.sort_unstable();
+        self.state_writer
+            .write_compactions_retaining(&finished)
+            .await?;
+        if manifest_changed {
             self.stats
                 .last_compaction_ts
                 .set(self.system_clock.now().timestamp());
-        } else {
-            self.state_writer.write_compactions_safely().await?;
         }
-
         Ok(())
     }
 
@@ -6207,6 +6216,15 @@ mod tests {
             }),
         }];
 
+        // A previous rejection in the same millisecond can sort after this drain.
+        fixture
+            .handler
+            .state_mut()
+            .add_compaction(
+                Compaction::new(Ulid::from_parts(3, 1), CompactionSpec::new(Vec::new(), 2))
+                    .with_status(CompactionStatus::Failed),
+            )
+            .unwrap();
         let drain_id = Ulid::from_parts(3, 0);
         fixture
             .handler

@@ -875,8 +875,8 @@ impl Compactions {
             .filter(move |c| statuses.contains(&c.status()))
     }
 
-    /// Keeps the most recently finished compaction and any active compactions, and removes others.
-    pub(crate) fn retain_active_and_last_finished(&mut self, just_finished: Option<Ulid>) {
+    /// Keep active jobs, the largest finished ID for GC and this publication's sorted IDs.
+    pub(crate) fn retain_active_and_last_finished(&mut self, just_finished: &[Ulid]) {
         let latest_finished = self
             .core
             .recent_compactions
@@ -891,7 +891,9 @@ impl Compactions {
             .max();
 
         self.core.recent_compactions.retain(|id, compaction| {
-            compaction.active() || Some(*id) == latest_finished || Some(*id) == just_finished
+            compaction.active()
+                || Some(*id) == latest_finished
+                || just_finished.binary_search(id).is_ok()
         });
     }
 }
@@ -1625,7 +1627,7 @@ mod tests {
         ));
         compactions.insert(compaction_with_status(active, CompactionStatus::Submitted));
 
-        compactions.retain_active_and_last_finished(None);
+        compactions.retain_active_and_last_finished(&[]);
 
         assert!(compactions.contains(&active));
         assert!(compactions.contains(&latest_finished));
@@ -1667,7 +1669,7 @@ mod tests {
         compactions.insert(compaction_with_status(middle, CompactionStatus::Failed));
         compactions.insert(compaction_with_status(newest, CompactionStatus::Completed));
 
-        compactions.retain_active_and_last_finished(None);
+        compactions.retain_active_and_last_finished(&[]);
 
         assert!(!compactions.contains(&older));
         assert!(!compactions.contains(&middle));
@@ -1686,7 +1688,7 @@ mod tests {
         ));
         compactions.insert(compaction_with_status(running, CompactionStatus::Running));
 
-        compactions.retain_active_and_last_finished(None);
+        compactions.retain_active_and_last_finished(&[]);
 
         assert!(compactions.contains(&submitted));
         assert!(compactions.contains(&running));
