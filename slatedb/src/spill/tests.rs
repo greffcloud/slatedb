@@ -381,20 +381,30 @@ async fn drain_honors_blob_packs_and_l0_shards() -> Result<()> {
 #[tokio::test]
 async fn never_spill_before_wal_acknowledgement() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (db, store) = cell(settings(dir.path())).await?;
+    let store = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+    let wal = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+    let db = Db::builder("db", store.clone())
+        .with_wal_object_store(wal.clone())
+        .with_settings(settings(dir.path()))
+        .build()
+        .await?;
     store.put_opts_gate.close();
+    wal.put_opts_gate.close();
     let mut batch = WriteBatch::new();
     for i in 0u32..24 {
         batch
             .tenant(A)
             .put(&i.to_be_bytes(), Bytes::from(vec![1; 4096]))?;
     }
-    let h = db.write(batch).await?;
+    let h = timeout(WAIT, db.write(batch)).await??;
     let controller = db.inner.spill.get().unwrap();
     controller.pressure(100, 100);
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(controller.running.load(Ordering::Acquire));
+    assert_eq!(db.subscribe().borrow().durable_seq, 0);
+    assert_eq!(db.spill_stats().unwrap().tables, 0);
+    assert!(candidate(&db.inner, false).is_some());
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+    wal.put_opts_gate.release();
     db.flush().await?;
     timeout(WAIT, h.await_durable()).await??;
     timeout(WAIT, async {

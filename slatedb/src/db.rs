@@ -414,9 +414,8 @@ impl DbInner {
                     .fold(0usize, |total, size| total.saturating_add(size));
                 (active_memtable_size_bytes, imm_memtable_size_bytes)
             };
-            let total_mem_size_bytes = active_memtable_size_bytes
-                .saturating_add(imm_memtable_size_bytes)
-                .saturating_add(wal_status.estimated_bytes);
+            let resident = active_memtable_size_bytes.saturating_add(imm_memtable_size_bytes);
+            let total_mem_size_bytes = resident.saturating_add(wal_status.estimated_bytes);
             self.db_stats
                 .total_mem_size_bytes
                 .set(total_mem_size_bytes as i64);
@@ -431,7 +430,9 @@ impl DbInner {
             );
 
             if let Some(s) = spill.filter(|_| imm_memtable_size_bytes > 0) {
-                s.pressure(total_mem_size_bytes, self.settings.max_unflushed_bytes);
+                // The WAL contributes to admission pressure. Only the memtables
+                // can make progress through spill. Do not wake on WAL backlog alone.
+                s.pressure(resident, self.settings.max_unflushed_bytes);
             }
             if total_mem_size_bytes >= self.settings.max_unflushed_bytes {
                 self.db_stats.backpressure_count.increment(1);

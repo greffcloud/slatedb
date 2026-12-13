@@ -179,10 +179,13 @@ impl Controller {
             let last = table.last_seq().unwrap_or(u64::MAX);
             if db.oracle.last_remote_persisted_seq() < last {
                 // Never evict a version that recovery cannot yet reconstruct.
+                let wait = db.status_manager.durability_waiter();
                 drop(table);
                 drop(imm);
                 drop(db);
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                if wait(last).await.is_err() {
+                    return;
+                }
                 continue;
             }
             let retention = db.flush_retention(last);
