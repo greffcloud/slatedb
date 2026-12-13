@@ -40,6 +40,11 @@ The example never forces one final merge. Compare different window lengths and r
 
 - `L0_MIB=1`, `BUFFER_MIB=8` and `OUTPUT_KIB=512` set the L0 target, admission threshold and
   output file target. The minimum splice size is a quarter of the output target.
+- `ADAPTIVE=true` enables early freezes when uploads cannot keep up. This option defaults
+  to false. It also works with `L0_MIB` in `spill_pressure`. That example defaults to 32 MiB.
+  Use `L0_MIB=64 BUFFER_MIB=96 OUTPUT_KIB=32768` for the Offscript table sizes.
+- `WARM_MODE` selects a different write pattern for the first phase. For example, use
+  `WARM_MODE=hot` with `append` to test a change in load. The example checks both phases.
 - `CAP=20` applies to both L0 limits. `TRIGGER=12` enables early scheduling. Zero disables it.
   `POLL_MS=1000` sets the regular interval. Use a long interval and zero trigger for a control.
   Keep the workload below the cap in that case.

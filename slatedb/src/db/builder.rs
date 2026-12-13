@@ -297,6 +297,7 @@ pub struct DbBuilder<P: Into<Path>> {
     write_observer: Option<Box<dyn WriteObserver>>,
     #[cfg(feature = "compaction_filters")]
     allow_compaction_filter_with_write_observer: bool,
+    adaptive_memtable_freeze: bool,
     conflict_window_commits: usize,
     deferred_compactor_init: bool,
     manifest_id_hint: Option<u64>,
@@ -338,6 +339,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             write_observer: None,
             #[cfg(feature = "compaction_filters")]
             allow_compaction_filter_with_write_observer: false,
+            adaptive_memtable_freeze: false,
             conflict_window_commits: 0,
             deferred_compactor_init: false,
             manifest_id_hint: None,
@@ -387,6 +389,18 @@ impl<P: Into<Path>> DbBuilder<P> {
         extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
     ) -> Self {
         self.segment_extractor = Some(extractor);
+        self
+    }
+
+    /// Adjust the freeze threshold to leave room for writes during L0 uploads.
+    ///
+    /// This option defaults to false. Start with the smaller of the L0 target and a
+    /// quarter of the unflushed byte budget. Return to the full target after two
+    /// quiet uploads or when three tables already wait for publication.
+    /// Smaller tables can increase object requests and compaction work.
+    /// This option does not change write admission, WAL flushes or replay.
+    pub fn with_adaptive_memtable_freeze(mut self, enabled: bool) -> Self {
+        self.adaptive_memtable_freeze = enabled;
         self
     }
 
@@ -1030,6 +1044,9 @@ impl<P: Into<Path>> DbBuilder<P> {
             )
             .await?,
         );
+        if self.adaptive_memtable_freeze {
+            inner.state.write().enable_adaptive_freeze();
+        }
         if let Some(options) = self.settings.spill.clone() {
             crate::spill::Controller::attach(&inner, options);
         }

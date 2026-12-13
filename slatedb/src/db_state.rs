@@ -822,6 +822,8 @@ impl SortedRun {
 }
 
 pub(crate) struct DbState {
+    // Writer feedback only. Snapshots and the manifest do not carry it.
+    quiet_uploads: Option<u8>,
     memtable: WritableKVTable,
     state: Arc<COWDbState>,
 }
@@ -891,6 +893,7 @@ pub(crate) fn collect_touched_segments(
 impl DbState {
     pub(crate) fn new(manifest: DirtyObject<Manifest>) -> Self {
         Self {
+            quiet_uploads: None,
             memtable: WritableKVTable::new(),
             state: Arc::new(COWDbState {
                 imm_memtable: VecDeque::new(),
@@ -912,6 +915,36 @@ impl DbState {
 
     pub(crate) fn memtable(&self) -> &WritableKVTable {
         &self.memtable
+    }
+
+    pub(crate) fn enable_adaptive_freeze(&mut self) {
+        self.quiet_uploads = Some(0);
+    }
+
+    pub(crate) fn freeze_target(&self, settings: &crate::config::Settings) -> usize {
+        let target = settings.l0_sst_size_bytes;
+        // Leave space for two uploads, a queued table and the writer. If the queue
+        // keeps growing during an outage, pack the spill files at the normal size.
+        if self.quiet_uploads.is_some_and(|n| n < 2) && self.state.imm_memtable.len() < 3 {
+            target.min((settings.max_unflushed_bytes / 4).max(1))
+        } else {
+            target
+        }
+    }
+
+    pub(crate) fn observe_upload(&mut self, budget: usize) {
+        let Some(quiet) = &mut self.quiet_uploads else {
+            return;
+        };
+        // Read the current table only. If a newer table already froze, the
+        // writer filled at least one more table during the upload.
+        let active = self.memtable.table().entry_bytes();
+        // Avoid switching to large tables on a single quiet upload.
+        if !self.state.imm_memtable.is_empty() || active >= budget / 4 {
+            *quiet = 0;
+        } else if active < budget / 8 {
+            *quiet = quiet.saturating_add(1);
+        }
     }
 
     pub(crate) fn freeze_memtable(&mut self, replay_after_wal_id: u64) {
@@ -1018,6 +1051,45 @@ mod tests {
     use std::ops::Bound::{self, Excluded, Included, Unbounded};
     use std::ops::RangeBounds;
     use std::sync::Arc;
+
+    #[test]
+    fn adaptive_freeze_keeps_the_budget_and_bounds_small_tables() {
+        use crate::config::Settings;
+        use crate::types::RowEntry;
+
+        let mut state = DbState::new(new_dirty_manifest());
+        let settings = Settings {
+            l0_sst_size_bytes: 64 << 10,
+            max_unflushed_bytes: 96 << 10,
+            ..Default::default()
+        };
+        let budget = settings.max_unflushed_bytes;
+        state.observe_upload(budget);
+        assert_eq!(state.freeze_target(&settings), 64 << 10);
+        state.enable_adaptive_freeze();
+        assert_eq!(
+            state.freeze_target(&Settings::default()),
+            Settings::default().l0_sst_size_bytes
+        );
+        state.observe_upload(budget);
+        assert_eq!(state.freeze_target(&settings), 24 << 10);
+        state.observe_upload(budget);
+        assert_eq!(state.freeze_target(&settings), 64 << 10);
+
+        state
+            .memtable()
+            .put(RowEntry::new_value(b"k", &vec![0; 25 << 10], 1));
+        state.observe_upload(budget);
+        assert_eq!(state.freeze_target(&settings), 24 << 10);
+        state.freeze_memtable(1);
+        for seq in 2..=3 {
+            state.observe_upload(budget);
+            assert_eq!(state.freeze_target(&settings), 24 << 10);
+            state.memtable().put(RowEntry::new_value(b"k", b"v", seq));
+            state.freeze_memtable(seq);
+        }
+        assert_eq!(state.freeze_target(&settings), 64 << 10);
+    }
 
     #[test]
     fn test_should_merge_db_state_with_new_checkpoints() {

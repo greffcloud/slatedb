@@ -172,7 +172,9 @@ async fn verify(db: &Db, model: BTreeMap<(usize, u64), usize>) -> Result<()> {
 
 async fn run() -> Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "cycle".into());
+    let warm_mode = param("WARM_MODE", mode.clone())?;
     let cap = param("CAP", 20usize)?;
+    let adaptive = param("ADAPTIVE", false)?;
     let trigger = param("TRIGGER", 12usize)?;
     let min = param("MIN_IN", 4usize)?;
     let max = param("FAN_IN", 8usize)?;
@@ -226,6 +228,7 @@ async fn run() -> Result<()> {
     let db = Db::builder("db", store.clone())
         .with_metrics_recorder(recorder.clone())
         .with_seed(34925)
+        .with_adaptive_memtable_freeze(adaptive)
         .with_settings(Settings {
             spill,
             compression_codec: None,
@@ -258,7 +261,12 @@ async fn run() -> Result<()> {
             baseline = snapshot(&db, &store, &samples, &recorder);
             start = Instant::now();
         }
-        let tenant = match mode.as_str() {
+        let pattern = if i < warm * BATCHES_PER_MIB {
+            &warm_mode
+        } else {
+            &mode
+        };
+        let tenant = match pattern.as_str() {
             "repeat" => 0,
             "skew" if i % 8 != 0 => 0,
             "skew" => 1 + i / 8 % (TENANTS - 1),
@@ -267,7 +275,7 @@ async fn run() -> Result<()> {
         };
         let seq = counts[tenant];
         counts[tenant] += 1;
-        let slot = match mode.as_str() {
+        let slot = match pattern.as_str() {
             "repeat" | "hot" => 0,
             "append" => seq,
             "skew" if tenant == 0 => seq % 8,
@@ -324,6 +332,8 @@ async fn run() -> Result<()> {
         |m: &Metrics| m.get("compaction_sst_put_bytes").copied().unwrap_or(0);
     let mut result = serde_json::json!({
         "mode": mode,
+        "warm_mode": warm_mode,
+        "adaptive": adaptive,
         "trigger": trigger,
         "spill": spill_enabled,
         "cap": cap,

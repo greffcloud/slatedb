@@ -826,6 +826,9 @@ impl ManifestWriterHandler {
             Ok(modifier.state.manifest.clone())
         })?;
 
+        if !staged_batch.is_empty() {
+            guard.observe_upload(self.db.settings.max_unflushed_bytes);
+        }
         self.report_to_status_manager(&guard, manifest.into());
         Ok(())
     }

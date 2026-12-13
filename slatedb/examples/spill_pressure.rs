@@ -28,7 +28,17 @@ async fn run(delay: u64, cap: usize, batches: u8) -> Result<()> {
     let wal = Arc::new(InMemory::new());
     let spill = std::env::var_os("PUBLICATION_SPILL_DIR")
         .map(|dir| slatedb::SpillOptions::new(dir, 256 << 20));
+    let adaptive = std::env::var("ADAPTIVE")
+        .unwrap_or_else(|_| "false".into())
+        .parse()?;
+    let l0_mib: usize = std::env::var("L0_MIB")
+        .unwrap_or_else(|_| "32".into())
+        .parse()?;
+    if !(1..96).contains(&l0_mib) {
+        return Err("use 1 <= L0_MIB < 96".into());
+    }
     let db = Db::builder("db", objects.clone())
+        .with_adaptive_memtable_freeze(adaptive)
         .with_wal_object_store(wal)
         .with_settings(Settings {
             spill,
@@ -36,7 +46,7 @@ async fn run(delay: u64, cap: usize, batches: u8) -> Result<()> {
             flush_interval: None,
             compactor_options: None,
             garbage_collector_options: None,
-            l0_sst_size_bytes: 32 << 20,
+            l0_sst_size_bytes: l0_mib << 20,
             l0_flush_parallelism: 2,
             l0_max_ssts: cap,
             l0_max_ssts_per_key: cap,
@@ -105,7 +115,7 @@ async fn run(delay: u64, cap: usize, batches: u8) -> Result<()> {
     )
     .await??;
     assert_eq!(db.spill_stats().unwrap_or_default().pending, 0);
-    println!("delay={delay} cap={cap} A_goal_MiB={batches} distinct={distinct} A_ready={durable} fill_ms={elapsed} l0={depth} B_wait_us={wait} blocked={waiting} spill={stats:?}");
+    println!("delay={delay} cap={cap} A_goal_MiB={batches} distinct={distinct} A_ready={durable} fill_ms={elapsed} l0={depth} B_wait_us={wait} blocked={waiting} spill={stats:?} adaptive={adaptive} l0_mib={l0_mib}");
     db.close().await?;
     Ok(())
 }

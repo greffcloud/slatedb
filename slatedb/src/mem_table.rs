@@ -518,9 +518,13 @@ impl KVTable {
         Ok(false)
     }
 
+    pub(crate) fn entry_bytes(&self) -> usize {
+        self.entries_size_in_bytes.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn metadata(&self) -> KVTableMetadata {
         let entry_num = self.map.len();
-        let entries_size_in_bytes = self.entries_size_in_bytes.load(Ordering::Relaxed);
+        let entries_size_in_bytes = self.entry_bytes();
         let last_tick = self.last_tick.load(SeqCst);
         let last_seq = self.last_seq().unwrap_or(0);
         let first_seq = self.first_seq().unwrap_or(0);

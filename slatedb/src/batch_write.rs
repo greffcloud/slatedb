@@ -523,7 +523,7 @@ impl DbInner {
     ) -> Result<(), SlateDBError> {
         // extract the information required to make a freeze decision under a read-lock first
         // so we don't call into `WalWriter` while holding a lock
-        let (l0_sst_size_est, last_freeze_wal_id) = {
+        let (l0_sst_size_est, last_freeze_wal_id, target) = {
             let guard = self.state.read();
             let meta = guard.memtable().metadata();
 
@@ -538,13 +538,17 @@ impl DbInner {
                 .table_store
                 .estimate_encoded_size_compacted(meta.entry_num, meta.entries_size_in_bytes);
 
-            (l0_sst_size_est, last_freeze_wal_id)
+            (
+                l0_sst_size_est,
+                last_freeze_wal_id,
+                guard.freeze_target(&self.settings),
+            )
         };
 
         let wal_should_flush_memtable = wal_writer
             .is_some_and(|wal_writer| wal_writer.should_flush_memtable(last_freeze_wal_id));
 
-        if !wal_should_flush_memtable && l0_sst_size_est < self.settings.l0_sst_size_bytes {
+        if !wal_should_flush_memtable && l0_sst_size_est < target {
             return Ok(());
         }
 
@@ -881,6 +885,48 @@ mod tests {
             }),
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn adaptive_freeze_learns_from_publication_and_preserves_snapshots() {
+        use crate::config::{FlushOptions, FlushType, Settings};
+
+        let store = Arc::new(InMemory::new());
+        let db = Db::builder("adaptive", store.clone())
+            .with_adaptive_memtable_freeze(true)
+            .with_settings(Settings {
+                l0_sst_size_bytes: 64 << 10,
+                max_unflushed_bytes: 96 << 10,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+
+        for value in 1..=2 {
+            db.put(b"key", vec![value; 32 << 10]).await.unwrap();
+            assert!(db.inner.state.read().memtable().is_empty());
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        }
+        let snapshot = db.snapshot().unwrap();
+        db.put(b"key", vec![3; 32 << 10]).await.unwrap();
+        assert!(!db.inner.state.read().memtable().is_empty());
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot.get(b"key").await.unwrap().unwrap()[0], 2);
+        drop(snapshot);
+        db.close().await.unwrap();
+
+        let reopened = Db::open("adaptive", store).await.unwrap();
+        assert_eq!(reopened.get(b"key").await.unwrap().unwrap()[0], 3);
+        reopened.close().await.unwrap();
     }
 
     #[tokio::test]
