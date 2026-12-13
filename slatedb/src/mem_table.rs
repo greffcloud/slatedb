@@ -92,6 +92,7 @@ impl<T: RangeBounds<Bytes>> From<T> for KVTableInternalKeyRange {
 }
 
 pub(crate) struct KVTable {
+    pub(crate) local: Option<Arc<crate::spill::Local>>,
     map: Arc<SkipMap<SequencedKey, RowEntry>>,
     durable: WatchableOnceCell<Result<(), SlateDBError>>,
     entries_size_in_bytes: AtomicUsize,
@@ -112,6 +113,7 @@ pub(crate) struct KVTable {
     touched_segments: Mutex<std::collections::BTreeSet<Bytes>>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct KVTableMetadata {
     pub(crate) entry_num: usize,
     pub(crate) entries_size_in_bytes: usize,
@@ -172,7 +174,8 @@ pub(crate) struct ImmutableMemtable {
     /// IMM, so we still need to take the last l0's `last_seq` to filter out the entries that are
     /// already contained in the last L0 SST.
     replay_after_wal_id: u64,
-    table: Arc<KVTable>,
+    table: parking_lot::RwLock<Arc<KVTable>>,
+    pub(crate) spilled: tokio::sync::Notify,
     /// Notified when the memtable's SST has been uploaded to object storage.
     /// Used to release backpressure on writers when unflushed bytes are too high.
     uploaded: WatchableOnceCell<Result<(), SlateDBError>>,
@@ -336,7 +339,8 @@ impl ImmutableMemtable {
     pub(crate) fn new(table: WritableKVTable, replay_after_wal_id: u64) -> Self {
         let sequence_tracker = table.table.sequence_tracker_snapshot();
         Self {
-            table: table.table,
+            table: parking_lot::RwLock::new(table.table),
+            spilled: Default::default(),
             replay_after_wal_id,
             uploaded: WatchableOnceCell::new(),
             sequence_tracker,
@@ -346,11 +350,26 @@ impl ImmutableMemtable {
     /// Segment prefixes touched by writes in this imm.
     /// Delegate to [`KVTable::touched_segments`].
     pub(crate) fn touched_segments(&self) -> std::collections::BTreeSet<Bytes> {
-        self.table.touched_segments()
+        self.table().touched_segments()
     }
 
     pub(crate) fn table(&self) -> Arc<KVTable> {
-        self.table.clone()
+        self.table.read().clone()
+    }
+
+    /// Preserve the immutable frontier and its existing upload waiters. New readers
+    /// use the local SST. Already open iterators hold their original skiplist.
+    pub(crate) fn install_local(&self, local: Arc<crate::spill::Local>) -> Arc<KVTable> {
+        let mut slot = self.table.write();
+        let mut table = KVTable::new();
+        table.local = Some(local);
+        table.durable = slot.durable.clone();
+        table.last_tick.store(slot.last_tick(), SeqCst);
+        table.last_seq.store(slot.last_seq.load(SeqCst), SeqCst);
+        table.first_seq.store(slot.first_seq.load(SeqCst), SeqCst);
+        let previous = std::mem::replace(&mut *slot, Arc::new(table));
+        self.spilled.notify_one();
+        previous
     }
 
     pub(crate) fn recent_flushed_wal_id(&self) -> u64 {
@@ -389,7 +408,7 @@ impl ImmutableMemtable {
     ) -> Result<Self, SlateDBError> {
         let new_table = WritableKVTable::new();
         let mut surviving_segments = std::collections::BTreeSet::new();
-        let mut table_iter = self.table.iter();
+        let mut table_iter = self.table().iter();
         while let Some(entry) = table_iter.next_sync() {
             if entry.seq > seq {
                 if let Some(extractor) = segment_extractor {
@@ -406,6 +425,7 @@ impl ImmutableMemtable {
 impl KVTable {
     pub(crate) fn new() -> Self {
         Self {
+            local: None,
             map: Arc::new(SkipMap::new()),
             entries_size_in_bytes: AtomicUsize::new(0),
             durable: WatchableOnceCell::new(),
@@ -512,7 +532,7 @@ impl KVTable {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.local.is_none() && self.map.is_empty()
     }
 
     pub(crate) fn last_tick(&self) -> i64 {
@@ -537,6 +557,20 @@ impl KVTable {
         }
     }
 
+    pub(crate) fn read_iter(
+        &self,
+        range: crate::bytes_range::BytesRange,
+        order: IterationOrder,
+        trace: ReadTrace,
+    ) -> Result<Option<Box<dyn RowEntryIterator>>, SlateDBError> {
+        if let Some(local) = &self.local {
+            return Ok(local
+                .iter(range, order)?
+                .map(|i| Box::new(i) as Box<dyn RowEntryIterator>));
+        }
+        Ok(Some(Box::new(self.range(range, order, trace))))
+    }
+
     pub(crate) fn iter(&self) -> MemTableIterator {
         self.range_ascending(..)
     }
@@ -551,6 +585,7 @@ impl KVTable {
         ordering: IterationOrder,
         read_trace: ReadTrace,
     ) -> MemTableIterator {
+        debug_assert!(self.local.is_none());
         let internal_range = KVTableInternalKeyRange::from(range);
         let end_bound = internal_range.end_bound.clone();
         let mut iterator = MemTableIteratorInnerBuilder {

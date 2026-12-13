@@ -332,7 +332,11 @@ impl FlushTracker {
             .l0_max_sst_size
             .filter(|size| *size > 0)
             .map_or(1, |target| {
-                let meta = imm.table().metadata();
+                let table = imm.table();
+                let meta = table
+                    .local
+                    .as_ref()
+                    .map_or_else(|| table.metadata(), |l| l.original);
                 let growth = settings.blob_min_value_size.map_or(0, |min| {
                     crate::blob_pack::BlobRef::ENCODED_LEN.saturating_sub(min)
                 });

@@ -2628,6 +2628,7 @@ mod tests {
     ) -> crate::config::Settings {
         crate::config::Settings {
             l0_compaction_trigger: None,
+            spill: None,
             l0_max_sst_size: None,
             blob_min_value_size: None,
             blob_target_pack_size: 32 * 1024 * 1024,

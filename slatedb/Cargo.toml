@@ -33,6 +33,9 @@ flatbuffers = { workspace = true }
 foyer = { workspace = true, features = ["serde"], optional = true }
 futures = { workspace = true }
 log = { workspace = true }
+fs4 = "0.13"
+memmap2 = "0.9"
+tempfile = { workspace = true }
 lz4_flex = { workspace = true }
 moka = { workspace = true, features = ["future"], optional = true }
 object_store = { workspace = true }
@@ -79,7 +82,6 @@ proptest = { workspace = true }
 rstest = { workspace = true }
 slatedb-common = { workspace = true, features = ["serde", "test-util"] }
 slatedb-txn-obj = { workspace = true, features = ["test-util"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-test = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }

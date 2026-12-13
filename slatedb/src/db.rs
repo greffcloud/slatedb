@@ -185,6 +185,7 @@ pub(crate) struct DbInner {
     pub(crate) segment_extractor: Option<Arc<dyn PrefixExtractor>>,
     /// Gate pausing embedded compactor/GC ticks during `Db::prepare_handoff`.
     pub(crate) handoff_gate: Arc<HandoffGate>,
+    pub(crate) spill: std::sync::OnceLock<Arc<crate::spill::Controller>>,
     pub(crate) l0_wake: std::sync::OnceLock<crate::compactor::L0Wake>,
     pub(crate) quiet_manifest: std::sync::OnceLock<crate::compactor::ManifestUpdates>,
     /// When true, `ManifestWriterHandler::try_graceful_cleanup` skips the final
@@ -279,6 +280,7 @@ impl DbInner {
             status_manager,
             segment_extractor,
             handoff_gate: Arc::new(HandoffGate::new()),
+            spill: Default::default(),
             l0_wake: Default::default(),
             quiet_manifest: Default::default(),
             skip_manifest_write_on_close: AtomicBool::new(false),
@@ -389,6 +391,10 @@ impl DbInner {
         loop {
             self.check_closed()?;
             let wal_status = self.wal_observer.status()?;
+            let spill = self.spill.get();
+            // Take the notification epoch before sampling memory. No lock or
+            // waiter registration is necessary on an ordinary commit.
+            let progress = spill.map(|s| s.changes.notified());
             let (active_memtable_size_bytes, imm_memtable_size_bytes) = {
                 let guard = self.state.read();
                 let estimate = |metadata: KVTableMetadata| {
@@ -402,7 +408,9 @@ impl DbInner {
                     .state()
                     .imm_memtable
                     .iter()
-                    .map(|imm| estimate(imm.table().metadata()))
+                    .map(|imm| imm.table())
+                    .take_while(|table| table.local.is_none())
+                    .map(|table| estimate(table.metadata()))
                     .fold(0usize, |total, size| total.saturating_add(size));
                 (active_memtable_size_bytes, imm_memtable_size_bytes)
             };
@@ -422,6 +430,9 @@ impl DbInner {
                 format_bytes_si(self.settings.max_unflushed_bytes as u64),
             );
 
+            if let Some(s) = spill.filter(|_| imm_memtable_size_bytes > 0) {
+                s.pressure(total_mem_size_bytes, self.settings.max_unflushed_bytes);
+            }
             if total_mem_size_bytes >= self.settings.max_unflushed_bytes {
                 self.db_stats.backpressure_count.increment(1);
                 warn!(
@@ -435,7 +446,13 @@ impl DbInner {
 
                 let maybe_oldest_unflushed_memtable = {
                     let guard = self.state.read();
-                    guard.state().imm_memtable.back().cloned()
+                    guard
+                        .state()
+                        .imm_memtable
+                        .iter()
+                        .rev()
+                        .find(|m| m.table().local.is_none())
+                        .cloned()
                 };
 
                 // There is a window of time after total_mem_size_bytes is larger than
@@ -446,6 +463,15 @@ impl DbInner {
                     continue;
                 }
 
+                // Subscribe only when blocking. Detect a spill between sampling memory and
+                // registering the waiter. A spill releases RAM but never signals durability.
+                let await_spill = async {
+                    if let Some(progress) = progress {
+                        progress.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 let await_memtable_uploaded = async {
                     if let Some(oldest_unflushed_memtable) = maybe_oldest_unflushed_memtable {
                         oldest_unflushed_memtable.await_uploaded().await
@@ -472,6 +498,7 @@ impl DbInner {
 
                     result = await_closed => result?,
                     result = await_memtable_uploaded => result?,
+                    _ = await_spill => {},
                     result = await_flush_wal => result?,
                     _ = timeout_fut => {
                         warn!("backpressure timeout: waited 30s, no memtable/WAL flushed yet");
@@ -8741,6 +8768,7 @@ mod tests {
     ) -> Settings {
         Settings {
             l0_compaction_trigger: None,
+            spill: None,
             l0_max_sst_size: None,
             blob_min_value_size: None,
             blob_target_pack_size: 32 * 1024 * 1024,

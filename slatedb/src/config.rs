@@ -1041,6 +1041,11 @@ pub struct Settings {
     /// to object storage.
     pub max_unflushed_bytes: usize,
 
+    /// Write frozen, WAL-durable tables to local disk when uploads fall behind.
+    /// The default keeps the existing memory-only path.
+    #[serde(default)]
+    pub spill: Option<crate::SpillOptions>,
+
     /// Configuration options for the compactor. The embedded compaction worker
     /// is configured via [`CompactorOptions::worker`].
     pub compactor_options: Option<CompactorOptions>,
@@ -1102,6 +1107,8 @@ impl std::fmt::Debug for Settings {
                 "max_wal_flushes_before_l0_flush",
                 &self.max_wal_flushes_before_l0_flush,
             )
+            .field("l0_compaction_trigger", &self.l0_compaction_trigger)
+            .field("spill", &self.spill)
             .field("l0_max_ssts", &self.l0_max_ssts)
             .field("l0_max_ssts_per_key", &self.l0_max_ssts_per_key)
             .field("l0_flush_parallelism", &self.l0_flush_parallelism)
@@ -1136,6 +1143,9 @@ impl Settings {
                 "l0_compaction_trigger must be positive and within both L0 limits".into(),
             )
             .into());
+        }
+        if let Some(spill) = &self.spill {
+            spill.validate(self)?;
         }
         if self.l0_flush_parallelism == 0 {
             return Err(SlateDBError::InvalidConfiguration(
@@ -1342,6 +1352,7 @@ impl Default for Settings {
             manifest_update_timeout: Duration::from_secs(300),
             min_filter_keys: 1000,
             max_unflushed_bytes: 1_073_741_824,
+            spill: None,
             l0_sst_size_bytes: 64 * 1024 * 1024,
             max_wal_flushes_before_l0_flush: 4096,
             l0_max_ssts: 8,

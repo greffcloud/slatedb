@@ -171,12 +171,14 @@ mod retrying_object_store;
 mod segment_iterator;
 mod snapshot_manager;
 mod sorted_run_iterator;
+mod spill;
 mod sst_builder;
 mod sst_io;
 mod sst_iter;
 mod sst_reader;
 mod sst_stats;
 mod sst_upload;
+pub use spill::{SpillOptions, SpillStats};
 mod subcompaction;
 mod tablestore;
 #[cfg(test)]

@@ -597,6 +597,18 @@ impl RecencySourceContext {
         source: &RecencySource,
     ) -> Result<Option<Box<dyn RowEntryIterator + 'static>>, SlateDBError> {
         let iter: Box<dyn RowEntryIterator + 'static> = match source {
+            RecencySource::MemTable(table) if table.local.is_some() => {
+                let Some(mut iter) = table.read_iter(
+                    self.range.clone(),
+                    self.sst_iter_options.order,
+                    self.read_trace.clone(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                iter.init().await?;
+                iter
+            }
             RecencySource::MemTable(table) => {
                 let mut iter = table.range(
                     self.range.clone(),

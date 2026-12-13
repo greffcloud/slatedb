@@ -146,18 +146,13 @@ impl Reader {
         db_state: &(dyn DbStateReader + Sync),
         order: IterationOrder,
         read_trace: ReadTrace,
-    ) -> Vec<Box<dyn RowEntryIterator + 'static>> {
-        let mut memtables = VecDeque::new();
-        memtables.push_back(db_state.memtable());
-        for memtable in db_state.imm_memtable() {
-            memtables.push_back(memtable.table());
-        }
-
-        memtables
-            .iter()
-            .map(|table| {
-                Box::new(table.range(range.clone(), order, read_trace.clone()))
-                    as Box<dyn RowEntryIterator + 'static>
+    ) -> Result<Vec<Box<dyn RowEntryIterator + 'static>>, SlateDBError> {
+        std::iter::once(db_state.memtable())
+            .chain(db_state.imm_memtable().iter().map(|imm| imm.table()))
+            .filter_map(|table| {
+                table
+                    .read_iter(range.clone(), order, read_trace.clone())
+                    .transpose()
             })
             .collect()
     }
@@ -173,8 +168,12 @@ impl Reader {
         max_seq: Option<u64>,
         read_trace: ReadTrace,
     ) -> Result<IteratorSources, SlateDBError> {
-        let mem_iters =
-            Self::build_memtable_iters(range, db_state, sst_iter_options.order, read_trace.clone());
+        let mem_iters = Self::build_memtable_iters(
+            range,
+            db_state,
+            sst_iter_options.order,
+            read_trace.clone(),
+        )?;
 
         let default_seg;
         let segments: &[Segment] = match db_state.core().select_segments(range) {

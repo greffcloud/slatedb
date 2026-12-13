@@ -694,6 +694,12 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
+        if self.settings.spill.is_some() && self.segment_extractor.is_some() {
+            return Err(SlateDBError::InvalidConfiguration(
+                "spill requires one unsegmented tree".into(),
+            )
+            .into());
+        }
         validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
         if self.write_observer.is_some() {
             #[cfg(feature = "compaction_filters")]
@@ -1024,6 +1030,9 @@ impl<P: Into<Path>> DbBuilder<P> {
             )
             .await?,
         );
+        if let Some(options) = self.settings.spill.clone() {
+            crate::spill::Controller::attach(&inner, options);
+        }
         inner
             .skip_post_replay_manifest_refresh
             .store(self.skip_post_replay_manifest_refresh, Ordering::Release);

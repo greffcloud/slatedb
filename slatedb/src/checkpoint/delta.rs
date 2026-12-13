@@ -38,8 +38,22 @@ impl Delta {
             .map(|t| t.last_tick())
             .max()
             .unwrap_or(i64::MIN);
-        let rows =
-            MergeIterator::new(tables.map(|m| m.range_ascending(range.clone())))?.with_dedup(false);
+        let rows = if db.inner.spill.get().is_some() {
+            let iters = tables
+                .filter_map(|m| {
+                    m.read_iter(
+                        range.clone(),
+                        crate::iter::IterationOrder::Ascending,
+                        crate::read_trace::ReadTrace::none(),
+                    )
+                    .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            MergeIterator::new(iters)?
+        } else {
+            MergeIterator::new(tables.map(|m| m.range_ascending(range.clone())))?
+        }
+        .with_dedup(false);
         Ok(Self {
             base,
             through,

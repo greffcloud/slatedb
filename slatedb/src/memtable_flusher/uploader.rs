@@ -205,17 +205,56 @@ impl UploadHandler {
         let retention = self.db.flush_retention(last_seq);
 
         let segments = loop {
-            match self
-                .db
-                .stream_imm_ssts(
-                    job.imm_memtable.table(),
+            let table = job.imm_memtable.table();
+            // A cancelled direct upload can still complete. Give the spill the
+            // upper half of the reserved ID block, including its pack seed.
+            let offset = crate::flush::MAX_L0_SHARDS / 2;
+            let limit = if self.db.spill.get().is_some() {
+                job.shard_limit.min(offset)
+            } else {
+                job.shard_limit
+            };
+            let result = if let Some(local) = &table.local {
+                let prefix = Bytes::new();
+                let base = job
+                    .segment_sst_ids
+                    .get(&prefix)
+                    .ok_or(SlateDBError::InvalidDBState)?;
+                let id = Ulid(base.0 + offset as u128);
+                if self.db.settings.blob_min_value_size.is_some()
+                    || self.db.settings.l0_max_sst_size.is_some_and(|n| n > 0)
+                {
+                    let ids = BTreeMap::from([(prefix, id)]);
+                    self.db
+                        .stream_imm_ssts(table, retention.clone(), &ids, &self.upload_slots, limit)
+                        .await
+                } else {
+                    let _permit = self
+                        .upload_slots
+                        .acquire()
+                        .await
+                        .map_err(|_| SlateDBError::Closed)?;
+                    self.db.table_store.upload_local(local, id.into()).await
+                }
+            } else {
+                let upload = self.db.stream_imm_ssts(
+                    table,
                     retention.clone(),
                     &job.segment_sst_ids,
                     &self.upload_slots,
-                    job.shard_limit,
-                )
-                .await
-            {
+                    limit,
+                );
+                if self.db.spill.get().is_some() {
+                    tokio::select! {
+                        biased;
+                        result=upload=>result,
+                        _=job.imm_memtable.spilled.notified()=>continue,
+                    }
+                } else {
+                    upload.await
+                }
+            };
+            match result {
                 Ok(segments) => break segments,
                 Err(e) if should_retry_upload_error(&e) => {
                     // When the WAL is enabled and the database is shutting

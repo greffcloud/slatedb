@@ -46,6 +46,12 @@ async fn open(store: Arc<InMemory>, load: bool) -> Result<Arc<Db>> {
                 garbage_collector_options: None,
                 l0_sst_size_bytes: if load { 1 << 20 } else { 128 << 20 },
                 max_unflushed_bytes: if load { 8 << 20 } else { 256 << 20 },
+                l0_compaction_trigger: std::env::var("PUBLICATION_TRIGGER")
+                    .ok()
+                    .map(|v| v.parse())
+                    .transpose()?,
+                spill: std::env::var_os("PUBLICATION_SPILL_DIR")
+                    .map(|dir| slatedb::SpillOptions::new(dir, 256 << 20)),
                 l0_max_ssts: 8,
                 l0_max_ssts_per_key: 8,
                 ..Default::default()
@@ -162,6 +168,9 @@ async fn load(mode: &str) -> Result<()> {
     let runs = db.manifest().compacted().len();
     let stalls = writes.iter().filter(|&&us| us >= 1000).count();
     let snapshots = cuts.len();
+    if let Some(stats) = db.spill_stats() {
+        eprintln!("{stats:?}");
+    }
     println!(
         "load,{mode},{elapsed},{},{},{},{},{},{},{logs},{wal},{files},{bytes},{depth},{runs},{stalls},{snapshots}",
         percentile(&writes, 50),

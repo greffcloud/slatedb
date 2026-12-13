@@ -1212,6 +1212,60 @@ impl TableStore {
         self.path_resolver.sst_path(id)
     }
 
+    pub(crate) fn local_reader(&self, object_store: Arc<dyn ObjectStore>) -> Arc<Self> {
+        Arc::new(Self {
+            object_store,
+            cache: None,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn estimate_encoded_size_compacted_from_table(
+        &self,
+        table: &crate::mem_table::KVTable,
+    ) -> usize {
+        let meta = table.metadata();
+        self.estimate_encoded_size_compacted(meta.entry_num, meta.entries_size_in_bytes)
+    }
+
+    /// Drain the exact encoded bytes. Check integrity before completing the remote object.
+    pub(crate) async fn upload_local(
+        &self,
+        local: &crate::spill::Local,
+        id: SsTableId,
+    ) -> Result<Vec<crate::flush::SegmentedSstHandle>, SlateDBError> {
+        let (store, mut guard) = SstUploadGuard::new(self.object_store.clone());
+        let prefix = Bytes::new();
+        let tag = ObjectStoreCallTag::new_with_segment(
+            self.kind,
+            SstType::from(&id),
+            Some(prefix.clone()),
+        );
+        let mut writer = tagged_buf_writer(store, self.path(&id), tag);
+        let encoded_bytes = local.file.len() as u64;
+        let mut start = 0;
+        let mut digest = blake3::Hasher::new();
+        while start < encoded_bytes {
+            let end = (start + (1 << 20)).min(encoded_bytes);
+            let bytes = local.file.read(start..end).await?;
+            digest.update(&bytes);
+            if end == encoded_bytes && digest.finalize() != local.file.digest {
+                return Err(SlateDBError::ChecksumMismatch { path: None });
+            }
+            writer.put(bytes).await?;
+            start = end;
+        }
+        writer.shutdown().await?;
+        guard.disarm();
+        let mut sst_handle = local.handle.clone();
+        sst_handle.id = id;
+        Ok(vec![crate::flush::SegmentedSstHandle {
+            prefix,
+            sst_handle,
+            encoded_bytes,
+        }])
+    }
+
     pub(crate) fn estimate_encoded_size_compacted(
         &self,
         num_entries: usize,

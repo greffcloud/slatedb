@@ -208,9 +208,23 @@ impl DbInner {
         let Some(mut prefix) = prefixes.next() else {
             return Ok(Vec::new());
         };
-        let mut entries = self
-            .iter_imm_table(imm_table.clone(), retention.into())
-            .await?;
+        // The spill encoder already applied merge and retention. Stream its rows
+        // through the normal pack and shard writers without applying either twice.
+        let mut entries: Box<dyn RowEntryIterator> = if let Some(local) = &imm_table.local {
+            let mut it = local
+                .iter(
+                    crate::bytes_range::BytesRange::unbounded(),
+                    crate::iter::IterationOrder::Ascending,
+                )?
+                .ok_or(SlateDBError::InvalidDBState)?;
+            it.init().await?;
+            Box::new(it)
+        } else {
+            Box::new(
+                self.iter_imm_table(imm_table.clone(), retention.into())
+                    .await?,
+            )
+        };
         let mut uploads = PendingSstUploads::new(upload_slots);
         let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
         let target = self.settings.l0_max_sst_size.filter(|size| *size > 0);
@@ -237,10 +251,17 @@ impl DbInner {
                         && entry.key != previous_key
                 }) {
                     // Check the tail only at a possible split. The immutable table stays pinned.
-                    let mut tail = imm_table.range_ascending(entry.key.clone()..);
+                    let mut tail = imm_table
+                        .read_iter(
+                            crate::bytes_range::BytesRange::from(entry.key.clone()..),
+                            crate::iter::IterationOrder::Ascending,
+                            ReadTrace::none(),
+                        )?
+                        .ok_or(SlateDBError::InvalidDBState)?;
+                    tail.init().await?;
                     let mut remaining = 0usize;
                     while remaining < max / 4 {
-                        let Some(row) = tail.next_sync() else { break };
+                        let Some(row) = tail.next().await? else { break };
                         if !row.key.starts_with(&prefix) {
                             break;
                         }
@@ -448,7 +469,7 @@ impl DbInner {
         self.flush_retention(last_seq).min
     }
 
-    async fn iter_imm_table(
+    pub(crate) async fn iter_imm_table(
         &self,
         imm_table: Arc<KVTable>,
         retention: Retention,
