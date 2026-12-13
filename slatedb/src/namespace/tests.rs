@@ -497,3 +497,69 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
     cell.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn parallel_uploads_share_slots_and_publish_only_complete_checkpoints() -> TestResult {
+    let store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
+        InMemory::new(),
+    )));
+    let db = Db::builder("parallel", store.clone())
+        .with_settings(Settings {
+            l0_flush_parallelism: 2,
+            flush_interval: None,
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build_cell()
+        .await?;
+    let ns = db.namespace(1);
+    for segment in [0, 1, 2, MAX] {
+        ns.segment(segment).put(b"k", OLD).await?;
+    }
+    db.flush().await?;
+    let token = Uuid::new_v4();
+    let gate = &store.compacted_put_gate;
+    gate.close();
+    let fail_one = async {
+        gate.wait_for_arrivals(2).await;
+        assert_eq!(gate.arrivals(), 2);
+        gate.admit(1);
+        gate.wait_for_arrivals(3).await;
+        assert_eq!(gate.arrivals(), 3);
+        gate.set_error(|| object_store::Error::NotSupported {
+            source: "upload failed".into(),
+        });
+        gate.admit(1);
+    };
+    let (failed, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(ns.checkpoint_with_token(token, None), fail_one)
+    })
+    .await?;
+    assert!(failed.is_err());
+    gate.clear_error();
+    gate.release();
+    assert!(db
+        .inner
+        .checkpoint_state(ns.checkpoint_id(token))
+        .await
+        .is_err());
+    let saved = timeout(
+        Duration::from_secs(10),
+        ns.checkpoint_with_token(token, None),
+    )
+    .await??;
+    let reader = DbReader::builder("parallel", store)
+        .with_reader_mode(DbReaderMode::Checkpoint(saved.id))
+        .build_cell()
+        .await?;
+    for segment in [0, 1, 2, MAX] {
+        assert_eq!(
+            reader.namespace(1).segment(segment).get(b"k").await?,
+            Some(OLD)
+        );
+    }
+    reader.close().await?;
+    db.close().await?;
+    Ok(())
+}

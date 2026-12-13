@@ -1030,6 +1030,7 @@ pub struct Settings {
     /// Each writer holds a slot from creation through upload completion, regardless
     /// of its segment or memtable. This also limits the number of memtable workers.
     /// Multipart requests within each SST use a separate concurrency limit.
+    /// Independent checkpoints share a separate pool of this size for their private SSTs.
     /// Higher values allow more upload overlap and use more memory.
     /// If compaction cannot keep up, writes can stall at `l0_max_ssts`.
     pub l0_flush_parallelism: usize,

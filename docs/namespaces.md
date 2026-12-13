@@ -55,7 +55,10 @@ An external WAL receives complete keys. It must preserve sequence order and batc
   Retry with that UUID only while the checkpoint exists. The first successful cut wins.
 * With a WAL, the writer samples the committed sequence and memtables once. It projects the
   base manifest and saves up to one private SST per segment with pending rows for the namespace.
-  It reserves all prospective files in one manifest update and writes them one at a time.
+  It reserves all prospective files in one manifest update. It uploads separate SSTs in parallel.
+  All checkpoints share a pool of `l0_flush_parallelism` slots per writer, separate from normal
+  flushes. Each checkpoint holds one slot and uses spare slots without waiting for them.
+  The writer checks WAL durability once before it publishes the complete view.
   Each file has a temporary GC hold. Publication replaces the holds with one checkpoint.
   Concurrent flushes can advance the shared base. Without a WAL the writer flushes shared data.
 * Use `DbReaderMode::Checkpoint(id)` and `build_cell()` to read the saved version.
@@ -99,7 +102,21 @@ four processes, each with one warmup and eleven measured trials. The benchmark w
 four 4 KiB values per namespace per day across 128 namespaces and eight days.
 It rewrites one key per namespace per day and flushes the WAL before the second checkpoint.
 Only eight of the 1,024 pending rows belong to the selected namespace.
-Eight segments require eight private files in this test. Remote latency can dominate that cost.
+Eight segments require eight private files in this test. These timings predate parallel uploads.
+
+### Parallel uploads
+
+A separate test used 128 namespaces with eight pending 4 KiB rows each. It flushed the WAL
+and timed one namespace checkpoint. The in-memory store delayed each PUT by 4 ms.
+The table shows medians from eleven trials after one warmup. Times include manifest writes.
+
+| Segments | One slot | Two slots | Four slots | Eight slots |
+| --- | ---: | ---: | ---: | ---: |
+| Eight | 56.3 ms | 35.9 ms | 25.7 ms | 20.6 ms |
+| One | 20.5 ms | — | 20.4 ms | — |
+
+Without the delay, eight segments took 122 µs with one slot and 124 µs with four.
+The test measures overlap under simulated latency. Actual storage costs depend on the backend.
 
 ### Space in segment zero
 

@@ -12,6 +12,7 @@ use crate::oracle::Oracle;
 use crate::retention_iterator::RetentionIterator;
 use crate::Error;
 use bytes::Bytes;
+use futures::{stream::FuturesUnordered, StreamExt};
 use std::sync::Arc;
 
 /// The reservation pins the base manifest. Its ID also protects the new SST
@@ -24,6 +25,29 @@ pub(super) struct Delta {
     tick: i64,
     tables: Vec<Arc<KVTable>>,
     ranges: smallvec::SmallVec<[(Bytes, BytesRange); 1]>,
+}
+
+struct Upload<'a> {
+    segment: &'a Bytes,
+    sst: SsTableView,
+    last: u64,
+    tick: i64,
+}
+
+impl Upload<'_> {
+    fn install(self, view: &mut Manifest) -> Result<(), Error> {
+        let core = &mut view.core;
+        let tree = if self.segment.is_empty() {
+            Arc::make_mut(&mut core.tree)
+        } else {
+            core.maybe_insert_tree(self.segment)?
+        };
+        tree.l0.push_front(self.sst);
+        core.last_l0_seq = core.last_l0_seq.max(self.last);
+        core.last_l0_clock_tick = core.last_l0_clock_tick.max(self.tick);
+        core.recent_snapshot_min_seq = core.last_l0_seq;
+        Ok(())
+    }
 }
 
 impl Delta {
@@ -110,25 +134,63 @@ impl Delta {
         if ids.len() < self.ranges.len() {
             return Err(SlateDBError::InvalidDBState.into());
         }
-        // Keep at most one encoder and one set of iterators per permit.
-        for ((segment, range), id) in self.ranges.iter().zip(ids) {
-            let rows = self.rows(range)?;
-            let id = SsTableId::from(ulid::Ulid(id.as_u128()));
-            self.attach_range(db, view, base, segment, rows, id).await?;
+        // Each checkpoint already holds one slot. Never wait for extra slots while
+        // holding it. Other checkpoints can finish even if every slot is in use.
+        let slots = db.checkpoint_slots();
+        let spare = self
+            .ranges
+            .len()
+            .saturating_sub(1)
+            .min(slots.available_permits());
+        let extra = u32::try_from(spare)
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| slots.try_acquire_many(n).ok());
+        let mut ranges = self.ranges.iter().zip(ids);
+        if let Some(permits) = extra {
+            let mut uploads = FuturesUnordered::new();
+            let limit = 1 + permits.num_permits();
+            loop {
+                while uploads.len() < limit {
+                    let Some(((segment, range), id)) = ranges.next() else {
+                        break;
+                    };
+                    uploads.push(self.upload(db, base, segment, range, *id));
+                }
+                let Some(result) = uploads.next().await else {
+                    break;
+                };
+                if let Some(upload) = result? {
+                    upload.install(view)?;
+                }
+            }
+        } else {
+            // Avoid a queue allocation for the common single-segment checkpoint.
+            for ((segment, range), id) in ranges {
+                if let Some(upload) = self.upload(db, base, segment, range, *id).await? {
+                    upload.install(view)?;
+                }
+            }
+        }
+        // The view remains private until every upload and this durability check succeed.
+        let last = view.core.last_l0_seq;
+        if last > base && db.inner.oracle.last_remote_persisted_seq() < last {
+            db.flush().await?;
+            (db.inner.status_manager.durability_waiter())(last).await?;
         }
         Ok(())
     }
 
-    async fn attach_range(
+    async fn upload<'a>(
         &self,
         db: &Db,
-        view: &mut Manifest,
         base: u64,
-        segment: &Bytes,
-        rows: MergeIterator<'static>,
-        id: SsTableId,
-    ) -> Result<(), Error> {
-        let core = &mut view.core;
+        segment: &'a Bytes,
+        range: &BytesRange,
+        id: uuid::Uuid,
+    ) -> Result<Option<Upload<'a>>, Error> {
+        let rows = self.rows(range)?;
+        let id = SsTableId::from(ulid::Ulid(id.as_u128()));
         // Ignore newer commits before version filtering. Otherwise a later
         // overwrite could hide the version that belongs in this checkpoint.
         let through = self.through;
@@ -142,7 +204,7 @@ impl Delta {
         rows.init().await?;
         let mut output = None;
         let mut last = base;
-        let mut tick = core.last_l0_clock_tick;
+        let mut tick = i64::MIN;
         while let Some(row) = rows.next().await? {
             tokio::task::coop::consume_budget().await;
             last = last.max(row.seq);
@@ -157,21 +219,15 @@ impl Delta {
             writer.add_row(row, None).await?;
         }
         drop(rows);
-        let Some(writer) = output else { return Ok(()) };
-        if db.inner.oracle.last_remote_persisted_seq() < last {
-            db.flush().await?;
-            (db.inner.status_manager.durability_waiter())(last).await?;
-        }
-        let (sst, _) = writer.close().await?;
-        let tree = if segment.is_empty() {
-            Arc::make_mut(&mut core.tree)
-        } else {
-            core.maybe_insert_tree(segment)?
+        let Some(writer) = output else {
+            return Ok(None);
         };
-        tree.l0.push_front(SsTableView::identity(sst));
-        core.last_l0_seq = core.last_l0_seq.max(last);
-        core.last_l0_clock_tick = tick;
-        core.recent_snapshot_min_seq = core.last_l0_seq;
-        Ok(())
+        let (sst, _) = writer.close().await?;
+        Ok(Some(Upload {
+            segment,
+            sst: SsTableView::identity(sst),
+            last,
+            tick,
+        }))
     }
 }

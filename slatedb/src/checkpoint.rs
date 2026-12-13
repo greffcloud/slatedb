@@ -388,6 +388,12 @@ impl Db {
             .await
     }
 
+    fn checkpoint_slots(&self) -> &tokio::sync::Semaphore {
+        self.inner.checkpoint_manifests.delta_slots.get_or_init(|| {
+            tokio::sync::Semaphore::new(self.inner.settings.l0_flush_parallelism.max(1))
+        })
+    }
+
     async fn save_projection(
         &self,
         config: ProjectionConfig,
@@ -414,10 +420,12 @@ impl Db {
         // Limit the number of pinned memtable sets and upload buffers. Independent
         // checkpoints never take a permit from the normal publisher.
         let _slot = if independent {
-            let slots = self.inner.checkpoint_manifests.delta_slots.get_or_init(|| {
-                tokio::sync::Semaphore::new(self.inner.settings.l0_flush_parallelism.max(1))
-            });
-            Some(slots.acquire().await.map_err(|_| SlateDBError::Closed)?)
+            Some(
+                self.checkpoint_slots()
+                    .acquire()
+                    .await
+                    .map_err(|_| SlateDBError::Closed)?,
+            )
         } else {
             None
         };

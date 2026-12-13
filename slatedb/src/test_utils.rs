@@ -1262,6 +1262,7 @@ pub(crate) struct GatedObjectStore {
     pub(crate) get_opts_gate: Gate,
     pub(crate) head_gate: Gate,
     pub(crate) put_opts_gate: Gate,
+    pub(crate) compacted_put_gate: Gate,
     pub(crate) put_multipart_opts_gate: Gate,
     pub(crate) multipart_created_gate: Arc<Gate>,
     pub(crate) multipart_put_part_gate: Arc<Gate>,
@@ -1282,6 +1283,7 @@ impl GatedObjectStore {
             get_opts_gate: Gate::default(),
             head_gate: Gate::default(),
             put_opts_gate: Gate::default(),
+            compacted_put_gate: Gate::default(),
             put_multipart_opts_gate: Gate::default(),
             multipart_created_gate: Arc::new(Gate::default()),
             multipart_put_part_gate: Arc::new(Gate::default()),
@@ -1352,6 +1354,9 @@ impl ObjectStore for GatedObjectStore {
         opts: OS_PutOptions,
     ) -> object_store::Result<PutResult> {
         self.put_opts_gate.wait().await?;
+        if location.as_ref().contains("/compacted/") && location.as_ref().ends_with(".sst") {
+            self.compacted_put_gate.wait().await?;
+        }
         self.inner.put_opts(location, payload, opts).await
     }
 
