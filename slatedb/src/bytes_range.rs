@@ -213,6 +213,26 @@ impl BytesRange {
     ///   [`Self::from_prefix`]; an empty prefix degenerates to a plain range
     ///   over the subrange bounds.
     pub(crate) fn from_prefix_and_subrange(prefix: &[u8], subrange: impl ByteRangeBounds) -> Self {
+        let (start, end) = Self::prefix_subrange_bounds(prefix, subrange);
+        Self::new(start, end)
+    }
+
+    /// Like [`Self::from_prefix_and_subrange`], but returns `None` for an empty range
+    /// instead of panicking.
+    pub(crate) fn try_from_prefix_and_subrange(
+        prefix: &[u8],
+        subrange: impl ByteRangeBounds,
+    ) -> Option<Self> {
+        let (start, end) = Self::prefix_subrange_bounds(prefix, subrange);
+        Self::try_new(start, end)
+    }
+
+    /// The bounds of `subrange` under `prefix`. A non-empty prefix bounds both ends,
+    /// so the result never leaves the keys that start with `prefix`.
+    fn prefix_subrange_bounds(
+        prefix: &[u8],
+        subrange: impl ByteRangeBounds,
+    ) -> (Bound<Bytes>, Bound<Bytes>) {
         let concat = |suffix: &[u8]| {
             let mut key = Vec::with_capacity(prefix.len() + suffix.len());
             key.extend_from_slice(prefix);
@@ -232,7 +252,7 @@ impl BytesRange {
                 .map(Excluded)
                 .unwrap_or(Unbounded),
         };
-        Self::new(start, end)
+        (start, end)
     }
 
     /// Compute the smallest byte string that is lexicographically greater than any key

@@ -1,6 +1,6 @@
 use super::*;
 use crate::admin::AdminBuilder;
-use crate::config::{CloseOptions, FlushOptions, FlushType, ScanOptions};
+use crate::config::{CloseOptions, FlushOptions, FlushType, ReadOptions, ScanOptions};
 use crate::object_store::memory::InMemory;
 use crate::{
     CloneSourceSpec, DbReaderMode, IsolationLevel, IterationOrder, Settings, SpillOptions,
@@ -559,6 +559,267 @@ async fn parallel_uploads_share_slots_and_publish_only_complete_checkpoints() ->
         );
     }
     reader.close().await?;
+    db.close().await?;
+    Ok(())
+}
+
+type Tx = Namespace<crate::DbTransaction>;
+
+/// Commit `writer`, then `reader`. Returns whether the reader failed with a conflict.
+async fn reader_conflicts(reader: Tx, writer: Tx) -> Result<bool, Error> {
+    writer.commit().await?;
+    reader.put(b"\xffreader", NEW)?;
+    match reader.commit().await {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == crate::ErrorKind::Transaction => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+#[tokio::test]
+async fn masked_reads_and_writes_conflict_only_on_shared_domains() -> TestResult {
+    let db = Db::open("masks", Arc::new(InMemory::new())).await?;
+    let ns = db.namespace(1);
+    ns.put(b"k", OLD).await?;
+    let si = IsolationLevel::Snapshot;
+    for (read, write, other_ns, conflict) in [
+        (0b01, 0b10, false, false),
+        (0b01, 0b11, false, true),
+        (0b01, u64::MAX, false, true),
+        // The same relative key in another namespace is a different physical key.
+        (0b01, 0b01, true, false),
+    ] {
+        let reader = ns.begin(si)?;
+        reader.mark_read_masked([b"k"], read)?;
+        let writer = db.namespace(if other_ns { 2 } else { 1 }).begin(si)?;
+        writer.put(b"k", NEW)?;
+        writer.set_write_mask(b"k", write)?;
+        assert_eq!(
+            reader_conflicts(reader, writer).await?,
+            conflict,
+            "read {read:#b} write {write:#b} other namespace {other_ns}"
+        );
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_ranges_stay_inside_one_namespace_segment() -> TestResult {
+    let db = Db::open("ranges", Arc::new(InMemory::new())).await?;
+    let si = IsolationLevel::Snapshot;
+    // (namespace, segment, relative key) of the competing write.
+    let neighbours: [(u64, u64, &[u8]); 6] = [
+        // Namespace 2 segment 0 starts exactly where namespace 1 segment 0 ends.
+        (2, 0, b""),
+        (2, 0, b"a"),
+        (0, 0, &[0xff; 40]),
+        (1, 1, b""),
+        (1, 1, b"a"),
+        (1, MAX, b"a"),
+    ];
+    type Mark = fn(&Tx) -> Result<(), Error>;
+    let marks: [(&str, Mark); 4] = [
+        ("..", |tx| tx.mark_read_range(..)),
+        ("a..", |tx| tx.mark_read_range(b"a".as_slice()..)),
+        ("..=masked", |tx| tx.mark_read_range_masked(.., 0b01)),
+        ("a..masked", |tx| {
+            tx.mark_read_range_masked(b"a".as_slice().., 0b01)
+        }),
+    ];
+    for (name, mark) in marks {
+        for (id, segment, key) in neighbours {
+            let reader = db.namespace(1).begin(si)?;
+            mark(&reader)?;
+            let writer = db.namespace(id).segment(segment).begin(si)?;
+            writer.put(key, NEW)?;
+            assert!(
+                !reader_conflicts(reader, writer).await?,
+                "{name} escaped to namespace {id} segment {segment} key {key:?}"
+            );
+        }
+        // Inside the range: conflicts unless the write mask is disjoint from the read.
+        let masked = name.ends_with("masked");
+        for (key, write_mask, conflict) in [
+            (&b"a"[..], None, true),
+            (b"zz", None, true),
+            (b"a", Some(0b01), true),
+            (b"a", Some(0b10), !masked),
+        ] {
+            let reader = db.namespace(1).begin(si)?;
+            mark(&reader)?;
+            let writer = db.namespace(1).begin(si)?;
+            writer.put(key, NEW)?;
+            if let Some(mask) = write_mask {
+                writer.set_write_mask(key, mask)?;
+            }
+            assert_eq!(
+                reader_conflicts(reader, writer).await?,
+                conflict,
+                "{name} key {key:?} mask {write_mask:?}"
+            );
+        }
+        // A key below the start of a bounded relative range.
+        let reader = db.namespace(1).begin(si)?;
+        mark(&reader)?;
+        let writer = db.namespace(1).begin(si)?;
+        writer.put(b"", NEW)?;
+        assert_eq!(
+            reader_conflicts(reader, writer).await?,
+            name.starts_with(".."),
+            "{name} empty key"
+        );
+    }
+    // Empty and reversed relative ranges mark nothing and do not panic.
+    let reader = db.namespace(1).begin(si)?;
+    reader.mark_read_range(b"b".as_slice()..b"a".as_slice())?;
+    reader.mark_read_range(b"a".as_slice()..b"a".as_slice())?;
+    reader.mark_read_range_masked(.., 0)?;
+    let writer = db.namespace(1).begin(si)?;
+    writer.put(b"a", NEW)?;
+    assert!(!reader_conflicts(reader, writer).await?);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_tracking_operations_use_relative_keys() -> TestResult {
+    let db = Db::open("ops", Arc::new(InMemory::new())).await?;
+    let ns = db.namespace(1);
+    let si = IsolationLevel::Snapshot;
+    for key in [&b"a"[..], b"b", b"c", b"d"] {
+        ns.put(key, OLD).await?;
+    }
+    db.namespace(2).put(b"a", NEW).await?;
+
+    // Reads return relative keys from the transaction, the handle and a snapshot.
+    let options = ReadOptions::default();
+    let tx = ns.begin(si)?;
+    let other = ns.begin(si)?;
+    assert_ne!(tx.id(), other.id());
+    assert_eq!(tx.id(), tx.inner.id());
+    drop(other);
+    let row = tx
+        .get_key_value_with_options(b"a", &options)
+        .await?
+        .unwrap();
+    assert_eq!((row.key.as_ref(), row.value.clone()), (&b"a"[..], OLD));
+    let row = ns
+        .get_key_value_with_options(b"a", &options)
+        .await?
+        .unwrap();
+    assert_eq!(row.key.as_ref(), b"a");
+    let snapshot = ns.snapshot()?;
+    let row = snapshot.get_key_value_with_options(b"a", &options).await?;
+    assert_eq!(row.unwrap().key.as_ref(), b"a");
+    assert!(tx
+        .get_key_value_with_options(b"x", &options)
+        .await?
+        .is_none());
+    tx.put_bytes(b"x", NEW)?;
+    tx.put_bytes_with_options(b"y", NEW, &PutOptions::default())?;
+    let row = tx
+        .get_key_value_with_options(b"x", &options)
+        .await?
+        .unwrap();
+    assert_eq!((row.key.as_ref(), row.value), (&b"x"[..], NEW));
+    tx.commit().await?;
+    assert_eq!(ns.get(b"y").await?, Some(NEW));
+    assert!(db.namespace(2).get(b"x").await?.is_none());
+
+    // mark_read conflicts with the same relative key in this namespace only.
+    for (id, conflict) in [(2, false), (1, true)] {
+        let reader = ns.begin(si)?;
+        reader.mark_read([b"d"])?;
+        let writer = db.namespace(id).begin(si)?;
+        writer.put(b"d", NEW)?;
+        assert_eq!(reader_conflicts(reader, writer).await?, conflict);
+    }
+
+    // A concurrent write of the key conflicts unless the write is unmarked.
+    for unmark in [false, true] {
+        let tx = ns.begin(si)?;
+        let writer = ns.begin(si)?;
+        writer.put(b"c", NEW)?;
+        writer.commit().await?;
+        tx.put(b"c", OLD)?;
+        if unmark {
+            tx.unmark_write([b"c"])?;
+        }
+        assert_eq!(tx.commit().await.is_ok(), unmark);
+    }
+
+    // validate_write_since accepts a commit that the caller read after it began.
+    for validate in [false, true] {
+        let tx = ns.begin(si)?;
+        ns.put(b"b", NEW).await?;
+        let newest = ns.get_key_value(b"b").await?.unwrap();
+        assert_eq!(newest.key.as_ref(), b"b");
+        tx.put(b"b", OLD)?;
+        if validate {
+            tx.validate_write_since(b"b", newest.seq)?;
+        }
+        assert_eq!(tx.commit().await.is_ok(), validate);
+    }
+
+    // set_write_recompute rebuilds a stale write from the newest committed value.
+    ns.put(b"n", Bytes::from_static(b"1")).await?;
+    let tx = ns.begin(si)?;
+    let row = tx.get_key_value(b"n").await?.unwrap();
+    let append: crate::WriteRecompute = Arc::new(|value: &[u8]| {
+        let mut out = value.to_vec();
+        out.push(b'+');
+        Some(out.into())
+    });
+    tx.put_bytes(b"n", append(&row.value).unwrap())?;
+    tx.validate_write_since(b"n", row.seq)?;
+    tx.set_write_recompute(b"n", append)?;
+    ns.put(b"n", Bytes::from_static(b"2")).await?;
+    tx.commit().await?;
+    assert_eq!(ns.get(b"n").await?, Some(Bytes::from_static(b"2+")));
+
+    // commit_with_options passes the options through.
+    let tx = ns.begin(si)?;
+    tx.put(b"s", NEW)?;
+    let mut write = crate::config::WriteOptions::default();
+    write.seqnum = db.inner.last_committed_seq() + 100;
+    tx.commit_with_options(&write).await?.unwrap();
+    let row = ns.get_key_value(b"s").await?.unwrap();
+    assert_eq!((row.key.as_ref(), row.seq), (&b"s"[..], write.seqnum));
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn namespace_transaction_pins_only_its_namespace() -> TestResult {
+    let db = Db::open("txpin", Arc::new(InMemory::new())).await?;
+    for id in [0, 1, 2] {
+        db.namespace(id).put(b"k", OLD).await?;
+    }
+    let tx = db.namespace(1).begin(IsolationLevel::Snapshot)?;
+    tx.mark_read_range(..)?;
+    tx.mark_read_masked([b"k"], 1)?;
+    tx.set_write_mask(b"k", 1)?;
+    for id in [0, 1, 2] {
+        db.namespace(id).put(b"k", NEW).await?;
+    }
+    let last = db.inner.last_committed_seq();
+    assert!(tx.seq() < last);
+    let scopes = db.inner.inner.flush_retention(last).scopes.unwrap();
+    let mut cursor = 0;
+    for day in [0, 1] {
+        for id in [0, 1, 2] {
+            let prefix = db.namespace(id).segment(day).id;
+            assert_eq!(
+                scopes.boundary(prefix.as_ref(), &mut cursor),
+                if id == 1 { tx.seq() } else { last },
+                "namespace {id} segment {day}"
+            );
+        }
+    }
+    assert_eq!(tx.get(b"k").await?, Some(OLD));
+    tx.rollback();
+    assert!(db.inner.inner.snapshot_manager.min_active_seq().is_none());
     db.close().await?;
     Ok(())
 }

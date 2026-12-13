@@ -20,12 +20,14 @@
 //! # }
 //! ```
 
-use crate::config::{PutOptions, ReadOptions, ScanOptions};
+use crate::bytes_range::BytesRange;
+use crate::config::{PutOptions, ReadOptions, ScanOptions, WriteOptions};
 use crate::snapshot_manager::Scope;
 use crate::DbReaderSnapshot;
 use crate::{
     ByteRangeBounds, CheckpointCreateResult, DbIterator, DbSnapshot, DbTransaction, Error,
     IsolationLevel, KeyValue, RawDb as Db, RawDbReader as DbReader, WriteBatch, WriteHandle,
+    WriteRecompute,
 };
 use bytes::Bytes;
 use smallvec::SmallVec;
@@ -141,6 +143,20 @@ macro_rules! reads {
             ) -> Result<Option<KeyValue>, Error> {
                 self.inner
                     .get_key_value(key(self.id.as_ref(), suffix.as_ref()))
+                    .await?
+                    .map(|row| relative(self.id.as_ref(), row))
+                    .transpose()
+            }
+
+            /// Read a row and its sequence with explicit options. The returned key has no
+            /// tenant prefix.
+            pub async fn get_key_value_with_options(
+                &self,
+                suffix: impl AsRef<[u8]>,
+                options: &ReadOptions,
+            ) -> Result<Option<KeyValue>, Error> {
+                self.inner
+                    .get_key_value_with_options(key(self.id.as_ref(), suffix.as_ref()), options)
                     .await?
                     .map(|row| relative(self.id.as_ref(), row))
                     .transpose()
@@ -443,6 +459,101 @@ impl<P: Copy + AsRef<[u8]>> Scoped<DbTransaction, P> {
         self.inner.seqnum()
     }
 
+    /// The unique ID of the underlying transaction.
+    pub fn id(&self) -> Uuid {
+        self.inner.id()
+    }
+
+    /// Mark relative keys as read for conflict detection at any isolation level.
+    pub fn mark_read<K, I>(&self, keys: I) -> Result<(), Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        let id = self.id.as_ref();
+        self.inner
+            .mark_read(keys.into_iter().map(|k| key(id, k.as_ref())))
+    }
+
+    /// Mark relative keys as read in the conflict domains of `mask` only.
+    pub fn mark_read_masked<K, I>(&self, keys: I, mask: u64) -> Result<(), Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        let id = self.id.as_ref();
+        self.inner
+            .mark_read_masked(keys.into_iter().map(|k| key(id, k.as_ref())), mask)
+    }
+
+    /// Mark relative bounds as read. An open end stops at the scope boundary, as in
+    /// [Self::scan]: the marked range never covers keys outside this prefix.
+    pub fn mark_read_range(&self, range: impl ByteRangeBounds) -> Result<(), Error> {
+        self.mark_read_range_masked(range, crate::transaction_manager::ALL_CONFLICT_DOMAINS)
+    }
+
+    /// Mark relative bounds as read in the conflict domains of `mask` only. An empty
+    /// range or a mask of 0 marks nothing.
+    pub fn mark_read_range_masked(
+        &self,
+        range: impl ByteRangeBounds,
+        mask: u64,
+    ) -> Result<(), Error> {
+        match BytesRange::try_from_prefix_and_subrange(self.id.as_ref(), range) {
+            Some(range) => self.inner.mark_read_range_masked(range, mask),
+            None => Ok(()),
+        }
+    }
+
+    /// Set the conflict domains that this transaction's write of a relative key changes.
+    pub fn set_write_mask(&self, suffix: impl AsRef<[u8]>, mask: u64) -> Result<(), Error> {
+        self.inner
+            .set_write_mask(key(self.id.as_ref(), suffix.as_ref()), mask)
+    }
+
+    /// Validate the write of a relative key only against commits after `seq`.
+    pub fn validate_write_since(&self, suffix: impl AsRef<[u8]>, seq: u64) -> Result<(), Error> {
+        self.inner
+            .validate_write_since(key(self.id.as_ref(), suffix.as_ref()), seq)
+    }
+
+    /// Recompute the write of a relative key at commit. `recompute` receives only the
+    /// newest committed value, never a physical key.
+    pub fn set_write_recompute(
+        &self,
+        suffix: impl AsRef<[u8]>,
+        recompute: WriteRecompute,
+    ) -> Result<(), Error> {
+        self.inner
+            .set_write_recompute(key(self.id.as_ref(), suffix.as_ref()), recompute)
+    }
+
+    /// Exclude written relative keys from conflict detection.
+    pub fn unmark_write<K, I>(&self, keys: I) -> Result<(), Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        let id = self.id.as_ref();
+        self.inner
+            .unmark_write(keys.into_iter().map(|k| key(id, k.as_ref())))
+    }
+
+    /// Buffer a write without copying the value.
+    pub fn put_bytes(&self, suffix: &[u8], value: Bytes) -> Result<(), Error> {
+        self.put_with_options(suffix, value, &PutOptions::default())
+    }
+
+    /// Buffer a write with options without copying the value.
+    pub fn put_bytes_with_options(
+        &self,
+        suffix: &[u8],
+        value: Bytes,
+        options: &PutOptions,
+    ) -> Result<(), Error> {
+        self.put_with_options(suffix, value, options)
+    }
+
     pub fn put_with_options(
         &self,
         suffix: &[u8],
@@ -466,6 +577,14 @@ impl<P: Copy + AsRef<[u8]>> Scoped<DbTransaction, P> {
     /// Commit all writes atomically. Await the returned handle for durability.
     pub async fn commit(self) -> Result<Option<WriteHandle>, Error> {
         self.inner.commit().await
+    }
+
+    /// Commit with explicit write options. Await the returned handle for durability.
+    pub async fn commit_with_options(
+        self,
+        options: &WriteOptions,
+    ) -> Result<Option<WriteHandle>, Error> {
+        self.inner.commit_with_options(options).await
     }
 
     pub fn rollback(self) {
