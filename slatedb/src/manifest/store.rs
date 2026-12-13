@@ -479,13 +479,76 @@ impl StoredManifest {
         Ok(new_checkpoint)
     }
 
+    pub(crate) fn active_prefix_view(&self, id: Uuid) -> Result<Option<u64>, SlateDBError> {
+        let Some(cp) = self.db_state().find_checkpoint(id) else {
+            return Ok(None);
+        };
+        if cp.manifest_id & PREFIX_VIEW == 0 {
+            return Err(InvalidDBState);
+        }
+        if cp.expire_time.is_some_and(|end| end <= self.clock.now()) {
+            return Err(CheckpointMissing(id));
+        }
+        Ok(Some(cp.manifest_id))
+    }
+
+    /// Pin a unique ordinary version. Recheck the fence after every version conflict.
+    pub(crate) async fn reserve_prefix_view(
+        &mut self,
+        epoch: u64,
+        floor: u64,
+        id: Uuid,
+    ) -> Result<Checkpoint, SlateDBError> {
+        self.inner
+            .maybe_apply_update(|sr| {
+                if sr.object().writer_epoch != epoch {
+                    return Err(SlateDBError::Fenced);
+                }
+                let mut dirty = sr.prepare_dirty()?;
+                let core = &mut dirty.value.core;
+                let manifest_id = u64::from(sr.id()).checked_add(1).ok_or(InvalidDBState)?;
+                if !core.initialized
+                    || core.last_l0_seq < floor
+                    || manifest_id >= PREFIX_VIEW
+                    || core.find_checkpoint(id).is_some()
+                {
+                    return Err(InvalidDBState);
+                }
+                let now = self.clock.now();
+                core.checkpoints.push(Checkpoint {
+                    id,
+                    manifest_id,
+                    create_time: now,
+                    expire_time: Some(crate::checkpoint::prefix_expiry(
+                        now,
+                        Duration::from_secs(300),
+                    )?),
+                    name: None,
+                });
+                Ok(Some(dirty))
+            })
+            .await?;
+        let cp = self
+            .db_state()
+            .find_checkpoint(id)
+            .ok_or(CheckpointMissing(id))?;
+        if cp.manifest_id != self.id() {
+            return Err(InvalidDBState);
+        }
+        Ok(cp.clone())
+    }
+
     /// Check the writer and temporary pin on each publication attempt.
     pub(crate) async fn publish_prefix_view(
         &mut self,
         epoch: u64,
         reservation: &Checkpoint,
         view: Checkpoint,
-    ) -> Result<(), SlateDBError> {
+    ) -> Result<u64, SlateDBError> {
+        if view.id == reservation.id || view.manifest_id != (reservation.manifest_id | PREFIX_VIEW)
+        {
+            return Err(InvalidDBState);
+        }
         self.inner
             .maybe_apply_update(|sr| {
                 let mut dirty = sr.prepare_dirty()?;
@@ -504,11 +567,19 @@ impl StoredManifest {
                     return Err(CheckpointMissing(reservation.id));
                 }
                 core.checkpoints.retain(|cp| cp.id != reservation.id);
-                core.checkpoints.push(view.clone());
+                // Concurrent retries can both reserve and upload. Keep the first winner.
+                // Removing the losing reservation lets GC collect its unreferenced view.
+                if core.find_checkpoint(view.id).is_none() {
+                    if view.expire_time.is_some_and(|end| end <= self.clock.now()) {
+                        return Err(CheckpointMissing(view.id));
+                    }
+                    core.checkpoints.push(view.clone());
+                }
                 Ok(Some(dirty))
             })
             .await?;
-        Ok(())
+        self.active_prefix_view(view.id)?
+            .ok_or(CheckpointMissing(view.id))
     }
 
     pub(crate) async fn refresh_checkpoint(
@@ -604,6 +675,7 @@ impl StoredManifest {
 
 // Prefix views have their own namespace. Their IDs must never advance the
 // writer sequence or the manifest deletion boundary.
+pub(crate) const PREFIX_VIEW_DIR: &str = "prefix-views";
 pub(crate) const PREFIX_VIEW: u64 = 1 << 63;
 
 pub(crate) struct ManifestStore {
@@ -648,7 +720,7 @@ impl ManifestStore {
                     ObjectStoreSequencedStorageProtocol::<Manifest>::new(
                         &self.root,
                         self.objects.clone(),
-                        "prefix-views",
+                        PREFIX_VIEW_DIR,
                         "manifest",
                         Box::new(FlatBufferManifestCodec {}),
                     )
@@ -689,6 +761,9 @@ impl ManifestStore {
     }
 
     pub(crate) async fn advance_boundary(&self, id: u64) -> Result<(), SlateDBError> {
+        if id & PREFIX_VIEW != 0 {
+            return Err(InvalidDBState);
+        }
         match self.inner.advance(MonotonicId::new(id)).await {
             Err(TransactionalObjectError::ObjectStoreError(error))
                 if matches!(&error, object_store::Error::NotImplemented { .. }) =>

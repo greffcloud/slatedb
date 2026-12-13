@@ -32,6 +32,7 @@ use slatedb_txn_obj::ObjectCodec;
 use crate::compactions_store::CompactionsStore;
 use crate::compactor_state::{Compactions, VersionedCompactions};
 use crate::flatbuffer_types::{FlatBufferCompactionsCodec, FlatBufferManifestCodec};
+use crate::manifest::store::{PREFIX_VIEW, PREFIX_VIEW_DIR};
 use crate::manifest::{Manifest, VersionedManifest};
 use crate::object_store_tag::{ObjectStoreCallTag, SstType};
 use crate::paths::PathResolver;
@@ -644,9 +645,12 @@ impl PolicyState {
     /// Returns true if `manifest_id` is newer than the current manifest
     /// (`newest`), or if the policy has not processed a manifest yet.
     fn is_manifest_newer_than_current(&self, manifest_id: u64) -> bool {
-        self.newest
-            .as_ref()
-            .is_none_or(|newest| manifest_id > newest.id())
+        // A prefix view can download retained files but can never replace the live manifest.
+        manifest_id & PREFIX_VIEW == 0
+            && self
+                .newest
+                .as_ref()
+                .is_none_or(|newest| manifest_id > newest.id())
     }
 }
 
@@ -710,7 +714,10 @@ fn parse_sequenced_path(path: &Path, dir: &str, suffix: &str) -> Option<(Path, u
 
 /// Splits `<root>/manifest/<id>.manifest` into the root and the manifest ID.
 fn parse_manifest_path(path: &Path) -> Option<(Path, u64)> {
-    parse_sequenced_path(path, MANIFEST_DIR, MANIFEST_SUFFIX)
+    parse_sequenced_path(path, MANIFEST_DIR, MANIFEST_SUFFIX).or_else(|| {
+        parse_sequenced_path(path, PREFIX_VIEW_DIR, MANIFEST_SUFFIX)
+            .map(|(root, id)| (root, PREFIX_VIEW | id))
+    })
 }
 
 /// Splits `<root>/compactions/<id>.compactions` into the root and the ID.
@@ -741,9 +748,15 @@ fn decode_manifest(bytes: &Bytes) -> object_store::Result<Manifest> {
 }
 
 fn manifest_path(root: &Path, manifest_id: u64) -> Path {
+    let dir = if manifest_id & PREFIX_VIEW == 0 {
+        MANIFEST_DIR
+    } else {
+        PREFIX_VIEW_DIR
+    };
+    let id = manifest_id & !PREFIX_VIEW;
     root.clone()
-        .join(MANIFEST_DIR)
-        .join(format!("{manifest_id:020}{MANIFEST_SUFFIX}"))
+        .join(dir)
+        .join(format!("{id:020}{MANIFEST_SUFFIX}"))
 }
 
 #[cfg(test)]
@@ -1097,6 +1110,38 @@ mod tests {
         // A late read of manifest 1 does not download what manifest 2 dropped.
         fixture.observe(1, &manifest(&[1, 2], &[])).await.unwrap();
         assert!(!fixture.contains(1));
+        assert!(fixture.contains(2));
+    }
+
+    #[tokio::test]
+    async fn projected_checkpoint_fetches_old_files_without_replacing_the_live_manifest() {
+        let fixture = Fixture::new(2, SlateDbMirrorPolicy::builder()).await;
+        let id = PREFIX_VIEW | 7;
+        let path = manifest_file(id);
+        assert_eq!(
+            path,
+            Path::from(ROOT)
+                .join("prefix-views")
+                .join("00000000000000000007.manifest")
+        );
+        let view = manifest(&[1], &[]);
+        fixture
+            .remote
+            .put(&path, encode(&view).into())
+            .await
+            .unwrap();
+        fixture
+            .observe(8, &with_checkpoints(manifest(&[2], &[]), &[id]))
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.policy.state.lock().retained,
+            BTreeSet::from([sst(1), sst(2)])
+        );
+        fixture.observe(id, &view).await.unwrap();
+        assert!(fixture.contains(1) && fixture.contains(2));
+        fixture.observe(9, &manifest(&[2], &[])).await.unwrap();
+        assert!(wait_until(|| !fixture.contains(1)).await);
         assert!(fixture.contains(2));
     }
 

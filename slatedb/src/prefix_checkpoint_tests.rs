@@ -399,3 +399,81 @@ async fn repeated_snapshots_reuse_published_data() -> Result<(), Box<dyn std::er
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn gc_protects_the_upload_then_reclaims_an_interrupted_publication(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::error::SlateDBError;
+    use crate::manifest::store::{ManifestStore, StoredManifest};
+    use slatedb_common::clock::MockSystemClock;
+    use uuid::Uuid;
+
+    let objects = Arc::new(InMemory::new());
+    let db = Db::open("interrupted", objects.clone()).await?;
+    let saved = db.create_prefix_checkpoint(b"a", None).await?;
+    db.close().await?;
+    let admin = AdminBuilder::new("interrupted", objects.clone()).build();
+    let store = Arc::new(ManifestStore::new(&"interrupted".into(), objects));
+    let clock = Arc::new(MockSystemClock::with_time(
+        chrono::Utc::now().timestamp_millis(),
+    ));
+    let mut writer = StoredManifest::load(store.clone(), clock.clone()).await?;
+    let epoch = writer.manifest().writer_epoch;
+    let id = Uuid::new_v4();
+    assert!(matches!(
+        writer.reserve_prefix_view(epoch + 1, 0, id).await,
+        Err(SlateDBError::Fenced)
+    ));
+    assert!(writer
+        .reserve_prefix_view(epoch, u64::MAX, id)
+        .await
+        .is_err());
+    let pin = writer.reserve_prefix_view(epoch, 0, id).await?;
+    let mut view = pin.clone();
+    view.id = Uuid::new_v4();
+    view.manifest_id = store
+        .write_prefix_view(pin.manifest_id, writer.manifest())
+        .await?;
+    let gc = GarbageCollectorOptions {
+        manifest_options: Some(GarbageCollectorDirectoryOptions {
+            interval: None,
+            min_age: Duration::ZERO,
+            dry_run: false,
+        }),
+        wal_options: None,
+        wal_fence_options: None,
+        compacted_options: None,
+        compactions_options: None,
+        detach_options: None,
+        ..Default::default()
+    };
+    // A crash here leaves an uploaded view and an ordinary reservation.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    admin.run_gc_once(gc.clone()).await?;
+    assert!(admin.read_manifest(Some(view.manifest_id)).await?.is_some());
+    assert!(matches!(
+        writer
+            .publish_prefix_view(epoch + 1, &pin, view.clone())
+            .await,
+        Err(SlateDBError::Fenced)
+    ));
+    clock.set(chrono::Utc::now().timestamp_millis() + 301_000);
+    assert!(matches!(
+        writer.publish_prefix_view(epoch, &pin, view.clone()).await,
+        Err(SlateDBError::CheckpointMissing(_))
+    ));
+    // Simulate the passage of the lease in the persisted manifest as well.
+    admin.refresh_checkpoint(id, Some(Duration::ZERO)).await?;
+    admin.run_gc_once(gc).await?;
+    assert!(admin
+        .list_checkpoints(None)
+        .await?
+        .iter()
+        .all(|cp| cp.id != id));
+    assert!(admin.read_manifest(Some(view.manifest_id)).await?.is_none());
+    assert!(admin
+        .read_manifest(Some(saved.manifest_id))
+        .await?
+        .is_some());
+    Ok(())
+}

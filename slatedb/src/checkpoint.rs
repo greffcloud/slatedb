@@ -226,6 +226,21 @@ pub(crate) fn checkpoint_outcome_unknown(id: Uuid) -> SlateDBError {
     SlateDBError::CheckpointOutcomeUnknown(id)
 }
 
+// The manifest stores expiry in whole seconds. Zero means no expiry.
+pub(crate) fn prefix_expiry(
+    now: DateTime<Utc>,
+    ttl: std::time::Duration,
+) -> Result<DateTime<Utc>, SlateDBError> {
+    let invalid = || SlateDBError::InvalidCheckpointLifetime(ttl);
+    let delta = chrono::TimeDelta::from_std(ttl).map_err(|_| invalid())?;
+    let end = now.checked_add_signed(delta).ok_or_else(invalid)?;
+    let seconds = end.timestamp() + i64::from(end.timestamp_subsec_nanos() != 0);
+    if ttl.is_zero() || !(1..=i64::from(u32::MAX)).contains(&seconds) {
+        return Err(invalid());
+    }
+    DateTime::from_timestamp(seconds, 0).ok_or_else(invalid)
+}
+
 impl Db {
     /// Save the published contents of a single nonempty key prefix.
     ///
@@ -238,6 +253,15 @@ impl Db {
         &self,
         prefix: &[u8],
         lifetime: Option<std::time::Duration>,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
+        self.prefix_checkpoint(prefix, lifetime, None).await
+    }
+
+    pub(crate) async fn prefix_checkpoint(
+        &self,
+        prefix: &[u8],
+        lifetime: Option<std::time::Duration>,
+        retry_id: Option<Uuid>,
     ) -> Result<CheckpointCreateResult, crate::Error> {
         use crate::bytes_range::BytesRange;
         use crate::config::{FlushOptions, FlushType};
@@ -252,6 +276,10 @@ impl Db {
             .into());
         }
 
+        if let Some(ttl) = lifetime {
+            prefix_expiry(self.inner.system_clock.now(), ttl)?;
+        }
+        let id = retry_id.unwrap_or_else(|| self.inner.rand.rng().gen_uuid());
         let floor = self.last_committed_seq();
         let epoch = self.inner.state.read().state().manifest.value.writer_epoch;
         let (_, store) = self
@@ -265,6 +293,13 @@ impl Db {
         if writer.manifest().writer_epoch != epoch {
             return Err(SlateDBError::Fenced.into());
         }
+        if retry_id.is_some() {
+            if let Some(manifest_id) = writer.active_prefix_view(id)? {
+                // A previous attempt may have stopped before it refreshed local state.
+                self.refresh_manifest().await?;
+                return Ok(CheckpointCreateResult { id, manifest_id });
+            }
+        }
         if writer.db_state().last_l0_seq < floor {
             self.flush_with_options(FlushOptions {
                 flush_type: FlushType::MemTable,
@@ -276,22 +311,9 @@ impl Db {
         // Expiration lets GC reclaim an incomplete attempt after a crash.
         let reservation_id = self.inner.rand.rng().gen_uuid();
         let reservation = writer
-            .write_checkpoint(
-                reservation_id,
-                &CheckpointOptions {
-                    lifetime: Some(std::time::Duration::from_secs(300)),
-                    ..Default::default()
-                },
-            )
+            .reserve_prefix_view(epoch, floor, reservation_id)
             .await?;
         let full = writer.manifest();
-        if full.writer_epoch != epoch {
-            return Err(SlateDBError::Fenced.into());
-        }
-        if full.core.last_l0_seq < floor || writer.id() != reservation.manifest_id {
-            return Err(SlateDBError::InvalidDBState.into());
-        }
-
         let config = ProjectionConfig {
             global_range: Some(BytesRange::from_prefix(prefix)),
             ..Default::default()
@@ -308,21 +330,33 @@ impl Db {
         let manifest_id = store
             .write_prefix_view(reservation.manifest_id, &view)
             .await?;
-        let id = self.inner.rand.rng().gen_uuid();
         let now = self.inner.system_clock.now();
-        writer
-            .publish_prefix_view(
-                epoch,
-                &reservation,
-                Checkpoint {
-                    id,
-                    manifest_id,
-                    create_time: now,
-                    expire_time: lifetime.map(|ttl| now + ttl),
-                    name: None,
-                },
-            )
-            .await?;
+        let view = Checkpoint {
+            id,
+            manifest_id,
+            create_time: now,
+            expire_time: lifetime.map(|ttl| prefix_expiry(now, ttl)).transpose()?,
+            name: None,
+        };
+        let published_id = match writer.publish_prefix_view(epoch, &reservation, view).await {
+            Ok(winner) => winner,
+            Err(error) => {
+                // The store can fail after it accepts the final manifest.
+                writer
+                    .refresh()
+                    .await
+                    .map_err(|_| checkpoint_outcome_unknown(id))?;
+                match writer.active_prefix_view(id)? {
+                    Some(winner) => winner,
+                    None => return Err(error.into()),
+                }
+            }
+        };
+        // Only callers with a stable token can reuse a previous publication.
+        if retry_id.is_none() && published_id != manifest_id {
+            return Err(SlateDBError::InvalidDBState.into());
+        }
+        let manifest_id = published_id;
         // Publication is final. A concurrent close can only prevent the
         // local writer from observing its new checkpoint.
         if let Err(error) = self.refresh_manifest().await {
