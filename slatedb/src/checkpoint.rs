@@ -1,3 +1,8 @@
+mod delta;
+#[cfg(test)]
+mod delta_tests;
+
+use crate::bytes_range::BytesRange;
 use crate::config::{CheckpointOptions, CheckpointScope};
 use crate::db::Db;
 use crate::error::SlateDBError;
@@ -7,6 +12,8 @@ use crate::manifest::{Manifest, VersionedManifest};
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
 use chrono::{DateTime, Utc};
+use delta::Delta;
+pub(crate) use delta::PENDING_DELTA;
 use object_store::path::Path;
 use serde::Serialize;
 use slatedb_txn_obj::ObjectCodec;
@@ -69,6 +76,7 @@ const RECENT_CHECKPOINT_MANIFESTS: usize = 4;
 pub(crate) struct CheckpointManifests {
     store: std::sync::OnceLock<(Path, Arc<ManifestStore>)>,
     recent: parking_lot::Mutex<VecDeque<Arc<VersionedManifest>>>,
+    delta_slots: std::sync::OnceLock<tokio::sync::Semaphore>,
 }
 
 impl CheckpointManifests {
@@ -252,7 +260,7 @@ impl Db {
     pub(crate) fn project_tables(
         &self,
         full: &Manifest,
-        range: crate::bytes_range::BytesRange,
+        range: BytesRange,
     ) -> Result<Manifest, SlateDBError> {
         use crate::manifest::ProjectionConfig;
         let config = ProjectionConfig {
@@ -283,7 +291,29 @@ impl Db {
         prefix: &[u8],
         lifetime: Option<std::time::Duration>,
     ) -> Result<CheckpointCreateResult, crate::Error> {
-        self.prefix_checkpoint(prefix, lifetime, None).await
+        self.prefix_checkpoint(prefix, lifetime, None, false).await
+    }
+
+    /// Save a physical range without flushing the shared memtable. Use this for
+    /// application layouts with variable-length prefixes. The database must use
+    /// a WAL and a single unsegmented tree. A concurrent flush can advance the cut.
+    /// The returned ID works with checkpoint readers and writable clones.
+    pub async fn create_range_checkpoint(
+        &self,
+        range: impl crate::ByteRangeBounds,
+        options: &CheckpointOptions,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
+        if options.source.is_some() {
+            return Err(crate::Error::invalid(
+                "a range checkpoint requires a live source".into(),
+            ));
+        }
+        let range = BytesRange::try_new(
+            range.start_bound().map(bytes::Bytes::copy_from_slice),
+            range.end_bound().map(bytes::Bytes::copy_from_slice),
+        )
+        .ok_or_else(|| crate::Error::invalid("empty checkpoint range".into()))?;
+        self.save_range(range, options, None, true).await
     }
 
     pub(crate) async fn prefix_checkpoint(
@@ -291,12 +321,8 @@ impl Db {
         prefix: &[u8],
         lifetime: Option<std::time::Duration>,
         retry_id: Option<Uuid>,
+        scoped: bool,
     ) -> Result<CheckpointCreateResult, crate::Error> {
-        use crate::bytes_range::BytesRange;
-        use crate::config::{FlushOptions, FlushType};
-        use crate::manifest::store::StoredManifest;
-
-        self.inner.check_closed()?;
         if prefix.is_empty() {
             return Err(SlateDBError::InvalidProjection {
                 prefix: bytes::Bytes::new(),
@@ -304,10 +330,49 @@ impl Db {
             }
             .into());
         }
+        let options = CheckpointOptions {
+            lifetime,
+            ..Default::default()
+        };
+        self.save_range(
+            BytesRange::from_prefix(prefix),
+            &options,
+            retry_id,
+            scoped && self.inner.wal_enabled && self.inner.segment_extractor.is_none(),
+        )
+        .await
+    }
 
+    async fn save_range(
+        &self,
+        range: BytesRange,
+        options: &CheckpointOptions,
+        retry_id: Option<Uuid>,
+        independent: bool,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
+        use crate::config::{FlushOptions, FlushType};
+        use crate::manifest::store::StoredManifest;
+
+        self.inner.check_closed()?;
+        if independent && (!self.inner.wal_enabled || self.inner.segment_extractor.is_some()) {
+            return Err(crate::Error::invalid(
+                "range checkpoints require an unsegmented database with WAL".into(),
+            ));
+        }
+        let lifetime = options.lifetime;
         if let Some(ttl) = lifetime {
             prefix_expiry(self.inner.system_clock.now(), ttl)?;
         }
+        // Limit the number of pinned memtable sets and upload buffers. Independent
+        // checkpoints never take a permit from the normal publisher.
+        let _slot = if independent {
+            let slots = self.inner.checkpoint_manifests.delta_slots.get_or_init(|| {
+                tokio::sync::Semaphore::new(self.inner.settings.l0_flush_parallelism.max(1))
+            });
+            Some(slots.acquire().await.map_err(|_| SlateDBError::Closed)?)
+        } else {
+            None
+        };
         let id = retry_id.unwrap_or_else(|| self.inner.rand.rng().gen_uuid());
         let floor = self.last_committed_seq();
         let epoch = self.inner.state.read().state().manifest.value.writer_epoch;
@@ -329,21 +394,36 @@ impl Db {
                 return Ok(CheckpointCreateResult { id, manifest_id });
             }
         }
+        let delta = independent
+            .then(|| Delta::capture(self, &range))
+            .transpose()?;
+        let floor = delta.as_ref().map_or(floor, |d| d.base);
         if writer.db_state().last_l0_seq < floor {
-            self.flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            })
-            .await?;
+            if independent {
+                // The writer installs uploaded tables in memory just before its
+                // manifest commit. Wait for that commit without freezing more data.
+                self.refresh_manifest().await?;
+            } else {
+                self.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await?;
+            }
             writer.refresh().await?;
         }
-        // Reserve a unique version and protect the files during publication.
-        // Expiration lets GC reclaim an incomplete attempt after a crash.
-        let reservation_id = self.inner.rand.rng().gen_uuid();
+        let sst = self
+            .inner
+            .rand
+            .rng()
+            .gen_ulid(self.inner.system_clock.as_ref());
+        let reservation_id = Uuid::from_u128(sst.0);
         let reservation = writer
             .reserve_prefix_view(epoch, floor, reservation_id)
             .await?;
-        let full = writer.manifest();
-        let view = self.project_tables(full, BytesRange::from_prefix(prefix))?;
+        let mut view = self.project_tables(writer.manifest(), range)?;
+        if let Some(delta) = delta {
+            delta.attach(self, &mut view, sst.into()).await?;
+        }
         let manifest_id = store
             .write_prefix_view(reservation.manifest_id, &view)
             .await?;
@@ -353,7 +433,7 @@ impl Db {
             manifest_id,
             create_time: now,
             expire_time: lifetime.map(|ttl| prefix_expiry(now, ttl)).transpose()?,
-            name: None,
+            name: options.name.clone(),
         };
         let published_id = match writer.publish_prefix_view(epoch, &reservation, view).await {
             Ok(winner) => winner,

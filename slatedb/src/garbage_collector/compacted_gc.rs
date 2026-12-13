@@ -230,7 +230,14 @@ impl GcTask for CompactedGcTask {
             .manifest_store
             .read_referenced_manifests(manifest_id, &manifest)
             .await?;
-        let active_ssts = collect_active_ssts(active_manifests.values());
+        let mut active_ssts = collect_active_ssts(active_manifests.values());
+        // An in-flight range checkpoint can create a table outside the live L0.
+        // The next manifest either references that table via its view or releases it.
+        for pin in &manifest.core.checkpoints {
+            if pin.name.as_deref() == Some(crate::checkpoint::PENDING_DELTA) {
+                active_ssts.insert(SsTableId::new(ulid::Ulid(pin.id.as_u128())));
+            }
+        }
         let active_packs: HashSet<_> = active_manifests
             .values()
             .flat_map(|manifest| {
@@ -434,7 +441,26 @@ mod tests {
 
         let utc_now = DateTime::<Utc>::from_timestamp_millis(10_000).unwrap();
 
-        // Run GC and verify only the old, inactive SST is collected
+        // A private delta has no live L0 entry. Protect it even if its
+        // upload takes longer than the configured grace period.
+        let pending = ulid::Ulid::from_parts(1_000, 22);
+        let epoch = stored_manifest.manifest().writer_epoch;
+        let pin = stored_manifest
+            .reserve_prefix_view(epoch, 0, uuid::Uuid::from_u128(pending.0))
+            .await
+            .unwrap();
+        table_store
+            .write_sst(&pending.into(), &sst_to_delete, Some(Bytes::new()))
+            .await
+            .unwrap();
+        task.collect(utc_now).await.unwrap();
+        assert!(table_store
+            .list_compacted_ssts(..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|sst| sst.id.value() == pending));
+        stored_manifest.delete_checkpoint(pin.id).await.unwrap();
         task.collect(utc_now).await.unwrap();
         let remaining: Vec<_> = table_store
             .list_compacted_ssts(..)

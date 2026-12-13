@@ -317,13 +317,14 @@ impl Tenant<&Db> {
         })
     }
 
-    /// Publish a durable view. Publication can flush other tenants' pending data.
+    /// Save this tenant without publishing other tenants' pending rows.
+    /// Segmented or WAL-disabled databases retain the shared flush path.
     pub async fn checkpoint(
         &self,
         lifetime: Option<Duration>,
     ) -> Result<CheckpointCreateResult, Error> {
         self.inner
-            .create_prefix_checkpoint(&self.id, lifetime)
+            .prefix_checkpoint(&self.id, lifetime, None, true)
             .await
     }
 
@@ -346,7 +347,7 @@ impl Tenant<&Db> {
         lifetime: Option<Duration>,
     ) -> Result<CheckpointCreateResult, Error> {
         self.inner
-            .prefix_checkpoint(&self.id, lifetime, Some(self.checkpoint_id(token)))
+            .prefix_checkpoint(&self.id, lifetime, Some(self.checkpoint_id(token)), true)
             .await
     }
 

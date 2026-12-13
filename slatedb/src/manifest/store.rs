@@ -523,7 +523,7 @@ impl StoredManifest {
                         now,
                         Duration::from_secs(300),
                     )?),
-                    name: None,
+                    name: Some(crate::checkpoint::PENDING_DELTA.to_owned()),
                 });
                 Ok(Some(dirty))
             })

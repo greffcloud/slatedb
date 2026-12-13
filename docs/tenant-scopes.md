@@ -42,7 +42,9 @@ backpressure. Watch WAL latency, L0 depth, compaction backlog and old readers.
    Never reuse a token. Once GC removes the record, a repeated create can take a new cut.
 
 The cut includes writes committed before the first successful attempt starts. It can include
-concurrent writes. The writer can flush pending data for every tenant to publish the cut.
+concurrent writes. With a WAL and an unsegmented tree, the checkpoint publishes only
+the selected tenant's pending rows. Segmented and WAL-disabled databases still flush
+the shared memtable. The original `create_prefix_checkpoint` keeps that behavior too.
 Quiesce a VM before you save its memory and volume together. A checkpoint gives no write lease.
 
 A reservation pins the source manifest for up to five minutes during publication.
@@ -50,6 +52,52 @@ The writer rechecks its epoch and the reservation on retries. After interruption
 expired reservations and unreferenced views. Enable manifest and compacted file GC.
 Keep the normal GC grace period. Checkpoint count increases the size of the shared manifest.
 One checkpoint can keep an entire mixed SST. Limit how many permanent checkpoints you keep.
+
+## Independent checkpoint publication
+
+Use `tenant.checkpoint` or `tenant.checkpoint_with_token` on a 32-byte tenant ID.
+For a physical layer with a different prefix length, use the raw database API.
+
+```rust
+let cut = db.create_range_checkpoint(start..end, &CheckpointOptions {
+    name: Some("fork".into()),
+    ..Default::default()
+}).await?;
+```
+
+This call accepts physical key bounds. Include the catalog and all required data.
+The caller must authorize the range. The API rejects an empty range, a derived source,
+a segment extractor or a disabled WAL. The raw API creates a new ID on each call.
+
+1. Read the committed sequence and take handles to the active and frozen memtables.
+   Release the state lock before storage I/O. Reserve a version that pins the base files.
+2. Project the reserved tables onto the requested range. A concurrent flush can move
+   the base forward. Skip entries that it already published and entries past the cut.
+3. Merge the remaining rows in key order. Apply expiry and version retention. Preserve
+   deletions and merge operands over the base. Stream at most one new SST per cut.
+   If there are no pending rows, reuse the published tables directly.
+4. If the selected changes still need WAL durability, request a shared WAL flush and
+   wait for the write sequence. Do not change the live L0 or the WAL replay position.
+5. Publish a view without a WAL interval. Replace the temporary reservation with the
+   checkpoint in one manifest update. Readers and writable clones use the usual ID.
+
+The temporary checkpoint name `slatedb-pending-range` identifies a reservation.
+Its ID encodes the possible delta SST ID. GC protects that ID during the upload.
+Never use reservations as snapshot IDs. Upgrade the collector before enabling this path.
+
+The database limits concurrent range publications to `l0_flush_parallelism`.
+A pending upload can keep source memtables alive. Repeated checkpoints of the
+same dirty range can write the same data again until the shared publisher catches up.
+Normal publication still writes those rows for the live database. A checkpoint does
+not release WAL space or increase the capacity of the shared compactor.
+
+For a writable fork, use the checkpoint as an immutable base. A child needs its own
+write destination. Keep references to any earlier layers. For a move, drain the
+source and transfer authority with the existing fence protocol. A shared SST can
+still reside in the original bucket. A checkpoint by itself does not move any data
+to a new bucket.
+
+See [publication measurements](tenant-publication.md) for the test conditions.
 
 ## Rollout
 
