@@ -724,7 +724,7 @@ impl DbInner {
         &self,
         batch_prefixes: &BTreeSet<Bytes>,
     ) -> Result<(), SlateDBError> {
-        // Every valid cell prefix includes its length. Two different IDs cannot nest.
+        // All cell segment IDs span eight bytes, so two different IDs cannot nest.
         if batch_prefixes.is_empty()
             || self
                 .segment_extractor

@@ -31,16 +31,14 @@ switch segments with `select_segment`. Its writes commit atomically within the o
 The application supplies only its relative key, which can be empty. Put tree or table IDs there.
 All keys use the same field order.
 
-| Field | Encoding |
-| --- | --- |
-| Segment width | One byte in the range 0 to 8 |
-| Segment ID | The shortest big-endian payload of that width |
-| Namespace ID | Eight bytes, big-endian |
-| Relative key | Remaining bytes |
+| Bytes | Field | Encoding |
+| --- | --- | --- |
+| 0–7 | Segment ID | Big-endian `u64` |
+| 8–15 | Namespace ID | Big-endian `u64` |
+| 16 onward | Relative key | Application bytes |
 
-Segment zero has no payload. Its entire prefix is `00`. The prefix for segment 1 is `01 01`.
-Segment 256 uses `02 01 00`. The width sorts IDs in numeric order and prevents nested prefixes.
-The decoder rejects leading zeros, invalid widths and truncated IDs. No row has an optional field.
+Segment zero uses eight zero bytes. The two fixed fields sort in numeric order.
+A segment prefix spans eight bytes. A point key needs all sixteen routing bytes.
 
 The shared memtable, conflict detector and WAL need the segment before an SST exists.
 An object path alone cannot distinguish two segments with the same namespace and relative key.
@@ -73,9 +71,10 @@ They bypass the namespace API. Applications share the WAL, memory budget, compac
 backpressure. No namespace gets its own worker. [Local spill](pressure-spill.md) can serve
 rows from multiple segments in a single file until the uploader drains it.
 
-The manifest reserves `slatedb.namespace.v2` as the routing name. Both builders reject
+The manifest reserves `slatedb.namespace.v3` as the routing name. Both builders reject
 incompatible opens before WAL replay. The low-level `Db` API remains available for legacy
-databases. The two experimental v1 cell formats require an offline copy using the old reader.
+databases. The experimental v1 and variable-width v2 cells require an offline copy.
+Changing only the manifest name can misroute rows.
 Stop writers, open the source with its original API and create a separate cell. Copy relative
 keys to the chosen namespaces and segments. Preserve any expiry metadata. Flush, reopen and
 verify the destination before switching clients.
@@ -84,24 +83,43 @@ verify the destination before switching clients.
 
 The `namespace_layouts` example compares `main` and `eight` with the same application keys.
 The first uses segment zero for all days. The second uses one segment per day.
-The old writer at `f793aef4` used `single` and `segmented` for these workloads.
+The comparison uses the variable-width layout at `da66c222` and the fixed-width layout.
 
-| Median | Old single | Main | Old eight | Eight |
+| Median | Main v2 | Main v3 | Eight v2 | Eight v3 |
 | --- | ---: | ---: | ---: | ---: |
-| Submit four writes before durability | 3.45 µs | 3.55 µs | 3.54 µs | 3.39 µs |
-| Point read after publication | 4.19 µs | 4.17 µs | 3.76 µs | 3.72 µs |
-| Checkpoint after publication | 67 µs | 66 µs | 93 µs | 99 µs |
-| Checkpoint with pending rows | 113 µs | 116 µs | 2,550 µs | 189 µs |
+| Submit four writes before durability | 3.55 µs | 3.54 µs | 3.34 µs | 3.39 µs |
+| Flush the built-in WAL | 9.50 ms | 9.47 ms | 4.36 ms | 4.44 ms |
+| Point read after publication | 4.12 µs | 4.17 µs | 3.73 µs | 3.74 µs |
+| Checkpoint after publication | 66.5 µs | 67 µs | 98 µs | 98 µs |
+| Checkpoint with pending rows | 118 µs | 116 µs | 189 µs | 188 µs |
 
 Each process used one CPU, a current-thread Tokio runtime and an in-memory object store.
 The example disables compression, compaction, periodic flush and GC. Each column covers
-three processes, each with one warmup and eleven measured trials. The benchmark writes
+four processes, each with one warmup and eleven measured trials. The benchmark writes
 four 4 KiB values per namespace per day across 128 namespaces and eight days.
 It rewrites one key per namespace per day and flushes the WAL before the second checkpoint.
 Only eight of the 1,024 pending rows belong to the selected namespace.
 Eight segments require eight private files in this test. Remote latency can dominate that cost.
 
-A separate size check used the same 4,096 rows and varied only the leading segment bytes
-in the built-in WAL. No segment bytes gave 16,891,272 bytes. A single zero byte per key gave
-16,891,546 bytes. Eight zero bytes per key gave 16,893,464 bytes. Block prefix compression
-removes most repetitions. These counts do not apply to an external WAL codec.
+### Space in segment zero
+
+Separate tests changed only the segment bytes. They used 128 namespaces and eight-byte
+application keys. Each size test gave the same result in three runs.
+
+| Storage | Rows | Value | v2 bytes | v3 bytes | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One SST | 8,192 | 4 KiB | 34,399,523 | 34,522,395 | +0.36% |
+| One SST | 65,536 | 128 B | 10,151,560 | 10,215,998 | +0.63% |
+| Built-in WAL | 4,096 | 4 KiB | 16,891,546 | 16,893,464 | +0.011% |
+| Greff WAL | 4,096 | 4 KiB | 16,933,139 | 16,936,208 | +0.018% |
+| Greff WAL | 4,096 | 128 B | 710,656 | 739,328 | +4.04% |
+
+The SST tests used 4 KiB blocks. Each 4 KiB value took a separate block.
+Each block needed seven more data bytes and about eight more index bytes.
+The Greff test used the batch codec at Blobtree `2f75ccd75` with four pseudorandom values
+per batch. The 128-byte values kept the batch below the 4 KiB LZ4 threshold.
+The counts exclude transport framing and replication.
+
+The memtable counts seven more bytes per entry. The 17-byte and 24-byte keys occupied
+the same heap size class in five runs with glibc. Other key sizes can cross a boundary.
+For example, twelve-byte application keys needed sixteen more heap bytes per entry.

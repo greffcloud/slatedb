@@ -24,7 +24,7 @@ async fn incompatible_layouts_never_reinterpret_data() -> TestResult {
     let path = "days";
     let cell = Cell::open(path, store.clone()).await?;
     assert_eq!(cell.main().namespace_id(), 0);
-    assert_eq!(cell.namespace(42).id.as_ref().len(), 9);
+    assert_eq!(cell.namespace(42).id.as_ref().len(), 16);
     assert_eq!(
         cell.namespace(42).id.as_ref(),
         cell.namespace(42).segment(0).id.as_ref()
@@ -351,47 +351,77 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
 }
 
 #[test]
-fn segment_encoding_is_ordered_canonical_and_prefix_free() {
-    let mut id = NamespacePrefix::new(MAX);
-    let mut prior = Vec::new();
-    let mut segments = vec![0, 1, 255, MAX];
-    for i in 1..8 {
-        let n = 1u64 << (8 * i);
-        segments.extend([n - 1, n, n + 1]);
-    }
-    segments.sort_unstable();
-    segments.dedup();
-    for segment in segments {
+fn cell_keys_start_with_two_big_endian_u64s() {
+    let namespace = 0x0102_0304_0506_0708;
+    let mut id = NamespacePrefix::new(namespace);
+    let mut previous = None;
+    for segment in [0, 1, 255, 256, 0x8000_0000_0000_0000, MAX] {
         id.select(segment);
         let key = id.as_ref();
-        let width = segment_len(key).unwrap();
-        assert_eq!(namespace_of(key), Some(MAX));
-        assert_eq!(width + 8, key.len());
-        let encoded = &key[..width];
-        if !prior.is_empty() {
-            assert!(prior.as_slice() < encoded && !encoded.starts_with(&prior));
+        assert_eq!(key.len(), 16);
+        assert_eq!(&key[..8], &segment.to_be_bytes());
+        assert_eq!(&key[8..], &namespace.to_be_bytes());
+        assert_eq!(namespace_of(key), Some(namespace));
+        if let Some(prior) = previous {
+            assert!(prior < id.bytes);
         }
+        previous = Some(id.bytes);
+        let encoded = Bytes::copy_from_slice(&key[..8]);
         assert_eq!(
-            NamespacePrefix::from_segment(encoded, MAX)
+            NamespacePrefix::from_segment(&encoded, namespace)
                 .unwrap()
                 .as_ref(),
             key
         );
-        prior = encoded.to_vec();
+        assert_eq!(Routing.prefix_len(&PrefixTarget::Prefix(encoded)), Some(8));
+        let point = PrefixTarget::Point(Bytes::copy_from_slice(key));
+        assert_eq!(Routing.prefix_len(&point), Some(8));
     }
     id.select(0);
-    assert_eq!(id.as_ref(), NamespacePrefix::new(MAX).as_ref());
-    for bad in [
-        vec![],
-        vec![0; 8],
-        vec![1; 9],
-        vec![1, 0, 1, 2, 3, 4, 5, 6, 7, 8],
-        vec![9; 18],
-    ] {
-        assert!(Routing
-            .prefix_len(&PrefixTarget::Point(bad.into()))
-            .is_none());
+    assert_eq!(id.as_ref(), NamespacePrefix::new(namespace).as_ref());
+    for len in 0..16 {
+        let short = Bytes::from(vec![0; len]);
+        assert_eq!(namespace_of(&short), None);
+        assert_eq!(
+            Routing.prefix_len(&PrefixTarget::Point(short.clone())),
+            None
+        );
+        assert_eq!(
+            NamespacePrefix::from_segment(&short, namespace).is_ok(),
+            len == 8
+        );
+        assert_eq!(
+            Routing.prefix_len(&PrefixTarget::Prefix(short)),
+            (len >= 8).then_some(8)
+        );
     }
+}
+
+#[tokio::test]
+async fn readers_and_writers_reject_variable_width_cells_before_replay() -> TestResult {
+    use crate::manifest::store::{ManifestStore, StoredManifest};
+    use crate::manifest::ManifestCore;
+    use slatedb_common::clock::DefaultSystemClock;
+
+    // An old cell can have only WAL entries and no segment boundaries to check.
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("variable");
+    let manifests = Arc::new(ManifestStore::new(&path, store.clone()));
+    let mut core = ManifestCore::new();
+    core.segment_extractor_name = Some("slatedb.namespace.v2".into());
+    StoredManifest::create_new_db(manifests, core, Arc::new(DefaultSystemClock::new())).await?;
+    for result in [
+        DbReader::builder(path.clone(), store.clone())
+            .build_cell()
+            .await
+            .err(),
+        Cell::open(path, store).await.err(),
+    ] {
+        let error = result.expect("opened a variable-width cell").to_string();
+        assert!(error.contains("slatedb.namespace.v2"), "{error}");
+        assert!(error.contains("slatedb.namespace.v3"), "{error}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

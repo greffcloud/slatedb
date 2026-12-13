@@ -39,24 +39,15 @@ use bytes::Bytes;
 use object_store::{path::Path, ObjectStore};
 use std::sync::Arc;
 
-/// Segment IDs use a byte count followed by the shortest big-endian payload.
-/// This gives each ID one sortable, prefix-free encoding. Zero costs one byte.
-/// A namespace always uses the next eight bytes.
-pub(crate) const ROUTING: &str = "slatedb.namespace.v2";
+/// The manifest identifies the key layout before readers or writers replay the WAL.
+pub(crate) const ROUTING: &str = "slatedb.namespace.v3";
+const SEGMENT_LEN: usize = 8;
+const PREFIX_LEN: usize = SEGMENT_LEN + 8;
 
 pub(crate) struct Routing;
 
-fn segment_len(bytes: &[u8]) -> Option<usize> {
-    let width = *bytes.first()? as usize;
-    if width > 8 || bytes.len() <= width || (width != 0 && bytes[1] == 0) {
-        return None;
-    }
-    Some(width + 1)
-}
-
 pub(crate) fn namespace_of(key: &[u8]) -> Option<u64> {
-    let start = segment_len(key)?;
-    Some(u64::from_be_bytes(*key[start..].first_chunk()?))
+    Some(u64::from_be_bytes(*key.get(SEGMENT_LEN..)?.first_chunk()?))
 }
 
 impl PrefixExtractor for Routing {
@@ -66,8 +57,8 @@ impl PrefixExtractor for Routing {
 
     fn prefix_len(&self, target: &PrefixTarget) -> Option<usize> {
         match target {
-            PrefixTarget::Point(key) => segment_len(key).filter(|n| key.len() >= n + 8),
-            PrefixTarget::Prefix(prefix) => segment_len(prefix),
+            PrefixTarget::Point(key) => (key.len() >= PREFIX_LEN).then_some(SEGMENT_LEN),
+            PrefixTarget::Prefix(prefix) => (prefix.len() >= SEGMENT_LEN).then_some(SEGMENT_LEN),
         }
     }
 }
@@ -140,49 +131,43 @@ pub type NamespaceScan = TenantScan<NamespacePrefix>;
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NamespacePrefix {
-    // Build the segment backwards. Switching segments leaves the namespace in place.
-    bytes: [u8; 17],
-    start: u8,
+    // Two big-endian u64s preserve numeric order in byte comparisons.
+    bytes: [u8; PREFIX_LEN],
 }
 
 impl NamespacePrefix {
     fn new(namespace: u64) -> Self {
-        let mut bytes = [0; 17];
-        bytes[9..].copy_from_slice(&namespace.to_be_bytes());
-        Self { bytes, start: 8 }
+        let mut bytes = [0; PREFIX_LEN];
+        bytes[SEGMENT_LEN..].copy_from_slice(&namespace.to_be_bytes());
+        Self { bytes }
     }
 
     pub(crate) fn from_segment(
         segment: &[u8],
         namespace: u64,
     ) -> Result<Self, crate::error::SlateDBError> {
-        if segment_len(segment) != Some(segment.len()) {
+        if segment.len() != SEGMENT_LEN {
             return Err(crate::error::SlateDBError::InvalidDBState);
         }
         let mut prefix = Self::new(namespace);
-        let start = 9 - segment.len();
-        prefix.bytes[start..9].copy_from_slice(segment);
-        prefix.start = start as u8;
+        prefix.bytes[..SEGMENT_LEN].copy_from_slice(segment);
         Ok(prefix)
     }
 
     fn select(&mut self, segment: u64) {
-        let start = (segment.leading_zeros() / 8) as usize;
-        self.bytes[1..9].copy_from_slice(&segment.to_be_bytes());
-        self.bytes[start] = (8 - start) as u8;
-        self.start = start as u8;
+        self.bytes[..SEGMENT_LEN].copy_from_slice(&segment.to_be_bytes());
     }
 }
 
 impl AsRef<[u8]> for NamespacePrefix {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start as usize..]
+        &self.bytes
     }
 }
 
 impl<T> Namespace<T> {
     pub fn namespace_id(&self) -> u64 {
-        u64::from_be_bytes(self.id.bytes[9..].try_into().unwrap())
+        namespace_of(self.id.as_ref()).expect("cell prefix")
     }
 
     /// Select a segment. Snapshots and transactions keep their original sequence and pin.
