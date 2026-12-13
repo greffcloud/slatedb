@@ -731,3 +731,44 @@ async fn writer_flush_and_local_completion_leave_proposals_for_the_next_tick() {
     .unwrap();
     r.db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn flush_pressure_schedules_before_the_timer() {
+    let mut settings = Settings {
+        l0_compaction_trigger: Some(4),
+        l0_max_ssts: 8,
+        manifest_poll_interval: Duration::from_secs(3600),
+        garbage_collector_options: None,
+        ..Default::default()
+    };
+    let opts = settings.compactor_options.as_mut().unwrap();
+    opts.quiet_embedded = true;
+    opts.poll_interval = Duration::from_secs(3600);
+    opts.commit_compacted_interval = opts.poll_interval;
+    let db = Db::builder("trigger", Arc::new(InMemory::new()))
+        .with_settings(settings)
+        .build()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for _ in 0..3 {
+        flush_key(&db, b"a0").await;
+    }
+    assert_eq!(db.manifest().l0().len(), 3);
+    flush_key(&db, b"a0").await;
+    let mut changes = db.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while changes
+            .borrow_and_update()
+            .current_manifest
+            .compacted()
+            .is_empty()
+        {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.manifest().l0().len(), 0);
+    db.close().await.unwrap();
+}

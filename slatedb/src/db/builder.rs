@@ -1106,6 +1106,11 @@ impl<P: Into<Path>> DbBuilder<P> {
                 &tokio_handle,
             )?;
             if let Some(updates) = compactor_handlers.updates {
+                if let Some(trigger) = inner.settings.l0_compaction_trigger {
+                    let wake =
+                        crate::compactor::L0Wake::new(trigger, compactor_handlers.tx.clone());
+                    let _ = inner.l0_wake.set(wake);
+                }
                 inner
                     .quiet_manifest
                     .set(updates)

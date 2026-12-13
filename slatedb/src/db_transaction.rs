@@ -2627,6 +2627,7 @@ mod tests {
         compactor_options: Option<crate::config::CompactorOptions>,
     ) -> crate::config::Settings {
         crate::config::Settings {
+            l0_compaction_trigger: None,
             l0_max_sst_size: None,
             blob_min_value_size: None,
             blob_target_pack_size: 32 * 1024 * 1024,

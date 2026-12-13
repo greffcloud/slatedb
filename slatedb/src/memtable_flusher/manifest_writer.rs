@@ -1119,6 +1119,9 @@ impl ManifestWriterHandler {
                 distinct_ssts.insert(view.sst.id);
             }
         }
+        if let Some(wake) = self.db.l0_wake.get() {
+            wake.observe(segment_max_l0_ssts);
+        }
         self.db.db_stats.l0_sst_count.set(l0_ssts as i64);
         self.db
             .db_stats

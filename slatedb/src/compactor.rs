@@ -283,6 +283,7 @@ pub(crate) enum CompactorMessage {
     /// Ticker-triggered message to refresh the manifest and schedule compactions.
     PollManifest,
     Wake,
+    L0Pressure,
     CheckExternalState,
     QuietFinished(Ulid, Result<SortedRun, SlateDBError>),
     /// Fast ticker to commit any `Compacted` entries written by workers without
@@ -567,6 +568,33 @@ impl Compactor {
     }
 }
 
+/// Coalesce writer notifications. Only the local coordinator consumes them.
+pub(crate) struct L0Wake {
+    trigger: usize,
+    depth: std::sync::atomic::AtomicUsize,
+    queued: std::sync::atomic::AtomicBool,
+    tx: async_channel::Sender<CompactorMessage>,
+}
+
+impl L0Wake {
+    pub(crate) fn new(trigger: usize, tx: async_channel::Sender<CompactorMessage>) -> Self {
+        Self {
+            trigger,
+            depth: Default::default(),
+            queued: Default::default(),
+            tx,
+        }
+    }
+
+    pub(crate) fn observe(&self, depth: usize) {
+        use std::sync::atomic::Ordering::AcqRel;
+        let old = self.depth.swap(depth, AcqRel);
+        if depth >= self.trigger && depth > old && !self.queued.swap(true, AcqRel) {
+            let _ = self.tx.try_send(CompactorMessage::L0Pressure);
+        }
+    }
+}
+
 mod quiet;
 use quiet::LocalJob;
 pub(crate) use quiet::{ManifestUpdates, EXTERNAL_POLL_INTERVAL};
@@ -651,6 +679,15 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     }
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
+        if matches!(&message, CompactorMessage::L0Pressure) {
+            if let Some(db) = self.quiet.as_ref().and_then(|q| q.local_writer.upgrade()) {
+                if let Some(signal) = db.l0_wake.get() {
+                    signal
+                        .queued
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let gate = self.handoff_gate.clone();
         let _handoff_guard = if let Some(gate) = gate.as_ref() {
             match gate.try_enter().await {
@@ -669,7 +706,20 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
             self.finish_local(id, result).await?;
         }
         match message {
-            CompactorMessage::QuietFinished(id, result) => self.finish_local(id, result).await?,
+            CompactorMessage::QuietFinished(id, result) => {
+                let success = result.is_ok();
+                self.finish_local(id, result).await?;
+                // A busy worker can consume the last wake before it has a free slot.
+                if success && self.under_pressure() {
+                    self.handle_ticker().await?;
+                }
+            }
+            CompactorMessage::L0Pressure => {
+                // Keep the normal admin poll cadence. Do not probe the bucket on every flush.
+                if self.under_pressure() {
+                    self.handle_ticker().await?;
+                }
+            }
             CompactorMessage::LogStats => self.handle_log_ticker(),
             CompactorMessage::Wake => {
                 self.last_admin_poll = None;
@@ -1035,6 +1085,16 @@ impl CompactorEventHandler {
             .try_fold(l0_bytes, |total, id| {
                 Some(total + srs_by_id.get(&id)?.estimate_visible_size())
             })
+    }
+
+    fn under_pressure(&self) -> bool {
+        let Some(writer) = self.quiet.as_ref().and_then(|q| q.local_writer.upgrade()) else {
+            return false;
+        };
+        writer
+            .l0_wake
+            .get()
+            .is_some_and(|s| s.depth.load(std::sync::atomic::Ordering::Acquire) >= s.trigger)
     }
 
     /// Handles a polling tick by refreshing compactions and the manifest, then possibly scheduling compactions.

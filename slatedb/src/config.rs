@@ -1011,6 +1011,11 @@ pub struct Settings {
     /// set generously in that case (e.g. `l0_max_ssts_per_key * expected_max_shards`).
     pub l0_max_ssts: usize,
 
+    /// Wake the quiet embedded scheduler when a tree reaches this many L0 files.
+    /// The existing file and overlap limits remain hard stops. None keeps timer scheduling.
+    #[serde(default)]
+    pub l0_compaction_trigger: Option<usize>,
+
     /// Defines the max number of L0 SSTs whose effective ranges cover any single key.
     /// Memtables will not be flushed if dispatching a new L0 upload would cause any point
     /// in the key space to be covered by more L0 SSTs than this value.
@@ -1123,6 +1128,15 @@ impl Settings {
     /// Returns an [`crate::Error`] with [`crate::ErrorKind::Invalid`] describing
     /// the first invalid setting or combination encountered.
     pub fn validate(&self) -> Result<(), crate::Error> {
+        if self
+            .l0_compaction_trigger
+            .is_some_and(|n| n == 0 || n > self.l0_max_ssts.min(self.l0_max_ssts_per_key))
+        {
+            return Err(SlateDBError::InvalidConfiguration(
+                "l0_compaction_trigger must be positive and within both L0 limits".into(),
+            )
+            .into());
+        }
         if self.l0_flush_parallelism == 0 {
             return Err(SlateDBError::InvalidConfiguration(
                 "l0_flush_parallelism must be at least 1".into(),
@@ -1331,6 +1345,7 @@ impl Default for Settings {
             l0_sst_size_bytes: 64 * 1024 * 1024,
             max_wal_flushes_before_l0_flush: 4096,
             l0_max_ssts: 8,
+            l0_compaction_trigger: None,
             l0_max_ssts_per_key: 8,
             l0_max_sst_size: None,
             blob_min_value_size: None,
