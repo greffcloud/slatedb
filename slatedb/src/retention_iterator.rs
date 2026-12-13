@@ -33,6 +33,8 @@ pub(crate) struct RetentionIterator<T: RowEntryIterator> {
     /// The min sequence number to retain. It's taken from the minimum sequence number of the
     /// active snapshots.
     retention_min_seq: Option<u64>,
+    pub(crate) scopes: Option<Arc<crate::snapshot_manager::Scopes>>,
+    scope_cursor: usize,
     /// Buffer for collecting and processing multiple versions of the same key
     buffer: RetentionBuffer,
     /// Whether to filter out tombstones
@@ -60,6 +62,8 @@ impl<T: RowEntryIterator> RetentionIterator<T> {
             filter_tombstone,
             compaction_start_ts,
             metrics,
+            scopes: None,
+            scope_cursor: 0,
             buffer: RetentionBuffer::new(),
         })
     }
@@ -207,6 +211,12 @@ impl<T: RowEntryIterator> RowEntryIterator for RetentionIterator<T> {
                     let retention_min_seq = self.retention_min_seq;
                     let metrics = self.metrics.clone();
                     self.buffer.process_retention(|versions| {
+                        let retention_min_seq = match &self.scopes {
+                            Some(scopes) => versions.first_key_value().map(|(_, entry)| {
+                                scopes.boundary(&entry.key, &mut self.scope_cursor)
+                            }),
+                            None => retention_min_seq,
+                        };
                         Self::apply_retention_filter(
                             versions,
                             compaction_start_ts,
@@ -225,6 +235,7 @@ impl<T: RowEntryIterator> RowEntryIterator for RetentionIterator<T> {
     /// Clears the internal buffer and resets the iterator state to begin processing
     /// from the specified key position.
     async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
+        self.scope_cursor = 0;
         self.buffer.clear();
         self.inner.seek(next_key).await?;
         Ok(())

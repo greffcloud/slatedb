@@ -263,6 +263,7 @@ impl CompactionExecuteBench {
         let id = rand.rng().gen_ulid(system_clock.as_ref());
         let compaction_id = rand.rng().gen_ulid(system_clock.as_ref());
         Ok(StartCompactionJobArgs {
+            scopes: None,
             id,
             compaction_id,
             segment: Bytes::new(),
@@ -304,6 +305,7 @@ impl CompactionExecuteBench {
         info!("loaded compaction job");
 
         StartCompactionJobArgs {
+            scopes: None,
             id: rand.rng().gen_ulid(system_clock.as_ref()),
             compaction_id: job.id(),
             segment: spec.segment().clone(),

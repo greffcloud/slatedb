@@ -202,14 +202,14 @@ impl UploadHandler {
         // Read the retention boundary once, before the first attempt
         // below. Every retry reuses this same value, so every attempt
         // keeps the same entries.
-        let min_retention_seq = self.db.compute_flush_retention_seq(last_seq);
+        let retention = self.db.flush_retention(last_seq);
 
         let segments = loop {
             match self
                 .db
                 .stream_imm_ssts(
                     job.imm_memtable.table(),
-                    min_retention_seq,
+                    retention.clone(),
                     &job.segment_sst_ids,
                     &self.upload_slots,
                     job.shard_limit,

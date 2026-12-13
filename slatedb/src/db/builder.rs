@@ -1066,6 +1066,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 builder = builder.with_merge_operator(operator);
             }
             builder = builder.with_fp_registry(self.fp_registry.clone());
+            builder.local_writer = Arc::downgrade(&inner);
 
             let compactor_main_object_store = wrap_object_store(
                 builder.main_object_store.clone(),
@@ -1582,6 +1583,7 @@ pub(crate) struct CompactorHandlers {
 ///
 /// This provides a fluent API for configuring a Compactor object.
 pub struct CompactorBuilder<P: Into<Path>> {
+    local_writer: std::sync::Weak<DbInner>,
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     compaction_runtime: Handle,
@@ -1609,6 +1611,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             path,
             main_object_store,
             compaction_runtime: Handle::current(),
+            local_writer: std::sync::Weak::new(),
             options: CompactorOptions::default(),
             scheduler_supplier: None,
             expected_epoch: None,
@@ -1629,6 +1632,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
 
     pub fn into_path_builder(self) -> CompactorBuilder<Path> {
         CompactorBuilder {
+            local_writer: self.local_writer,
             path: self.path.into(),
             main_object_store: self.main_object_store,
             compaction_runtime: self.compaction_runtime,
@@ -1861,6 +1865,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             compaction_filter_supplier: self.compaction_filter_supplier.clone(),
         });
         Some(Arc::new(crate::compactor::QuietExecutor {
+            local_writer: self.local_writer.clone(),
             executor,
             poll_worker: Arc::new(false.into()),
             tx: coordinator,

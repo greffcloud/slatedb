@@ -58,6 +58,7 @@ use ulid::Ulid;
 /// metadata for progress reporting, retention, and resume logic.
 #[derive(Clone, PartialEq)]
 pub(crate) struct StartCompactionJobArgs {
+    pub(crate) scopes: Option<Arc<crate::snapshot_manager::Scopes>>,
     /// Job id. Unique per job.
     pub(crate) id: Ulid,
     /// Canonical compaction job id this job belongs to.
@@ -152,6 +153,7 @@ fn splice_parts(mut inputs: Vec<Occupied<'_>>) -> Option<Vec<SplicePart>> {
 }
 
 struct SubcompactionArgs {
+    scopes: Option<Arc<crate::snapshot_manager::Scopes>>,
     // index in to ctx.subcompactions()
     index: usize,
     segment: Bytes,
@@ -531,6 +533,7 @@ impl TokioCompactionExecutorInner {
                     })
                     .collect();
                 let sub = SubcompactionArgs {
+                    scopes: args.scopes.clone(),
                     index,
                     range,
                     destination: args.destination,
@@ -641,6 +644,7 @@ impl TokioCompactionExecutorInner {
             Some(self.stats.retention_metrics()),
         )
         .await?;
+        retention_iter.scopes = job_args.scopes.clone();
         retention_iter.init().await?;
 
         // Apply compaction filter if configured
@@ -728,6 +732,7 @@ impl TokioCompactionExecutorInner {
             .iter()
             .enumerate()
             .map(|(index, s)| SubcompactionArgs {
+                scopes: args.scopes.clone(),
                 index,
                 segment: args.segment.clone(),
                 range: s.range().clone(),
@@ -1821,6 +1826,7 @@ mod tests {
         // Build subcompaction args that resume from the output SST starting point and
         // expect the iterator to continue at the correct next row.
         let subcompaction_args = SubcompactionArgs {
+            scopes: None,
             index: 0,
             segment: Bytes::new(),
             range: BytesRange::unbounded(),
@@ -1986,6 +1992,7 @@ mod tests {
                 let full_run = executor
                     .inner
                     .plan_and_execute_compaction_job(StartCompactionJobArgs {
+                        scopes: None,
                         id: Ulid::new(),
                         compaction_id: Ulid::new(),
                         segment: Bytes::new(),
@@ -2038,6 +2045,7 @@ mod tests {
                     let resumed_run = executor
                         .inner
                         .plan_and_execute_compaction_job(StartCompactionJobArgs {
+                            scopes: None,
                             id: Ulid::new(),
                             compaction_id: Ulid::new(),
                             segment: Bytes::new(),
@@ -2485,6 +2493,7 @@ mod tests {
         subcompactions: Vec<Subcompaction>,
     ) -> StartCompactionJobArgs {
         StartCompactionJobArgs {
+            scopes: None,
             id: Ulid::new(),
             compaction_id: Ulid::new(),
             segment: Bytes::new(),
@@ -3085,6 +3094,7 @@ mod tests {
         // given: an executor and a fresh job with no persisted plan.
         let ctx = TestContextBuilder::new("testdb-no-replan").build().await;
         let args = StartCompactionJobArgs {
+            scopes: None,
             id: Ulid::new(),
             compaction_id: Ulid::new(),
             segment: Bytes::new(),
@@ -3178,6 +3188,7 @@ mod tests {
         // given: a fresh job (no resume context) whose total input far exceeds
         // the per-source floor (the largest input SST's worth of bytes).
         let args = StartCompactionJobArgs {
+            scopes: None,
             id: Ulid::new(),
             compaction_id: Ulid::new(),
             segment: Bytes::new(),
@@ -3272,6 +3283,7 @@ mod tests {
         // when: the first job runs and reaches a blocked output flush.
         let stopped_id = Ulid::new();
         executor.start_compaction_job(StartCompactionJobArgs {
+            scopes: None,
             id: stopped_id,
             compaction_id: stopped_id,
             segment: Bytes::new(),
@@ -3304,6 +3316,7 @@ mod tests {
         gated.put_opts_gate.release();
         let second_id = Ulid::new();
         executor.start_compaction_job(StartCompactionJobArgs {
+            scopes: None,
             id: second_id,
             compaction_id: second_id,
             segment: Bytes::new(),
@@ -3407,6 +3420,7 @@ mod tests {
 
         // when: the compaction job runs.
         executor.start_compaction_job(StartCompactionJobArgs {
+            scopes: None,
             id: Ulid::new(),
             compaction_id: Ulid::new(),
             segment: Bytes::new(),
@@ -3594,6 +3608,7 @@ mod tests {
             embedded: bool,
         ) -> Result<SortedRun, SlateDBError> {
             let compaction = StartCompactionJobArgs {
+                scopes: None,
                 id: Ulid::new(),
                 compaction_id: Ulid::new(),
                 segment: Bytes::new(),
@@ -3700,6 +3715,7 @@ mod tests {
         let retention_min_seq = Some(manifest.core.recent_snapshot_min_seq);
         let result = ctx
             .run_job(StartCompactionJobArgs {
+                scopes: None,
                 id: Ulid::new(),
                 compaction_id: Ulid::new(),
                 segment: Bytes::new(),

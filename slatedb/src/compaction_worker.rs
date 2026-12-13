@@ -507,6 +507,7 @@ impl CompactionWorkerHandler {
         };
 
         Ok(StartCompactionJobArgs {
+            scopes: None,
             // Use compaction_id as job id so completion messages line up with
             // the entry in `.compactions`. (One-job-per-Compaction in phase 2.)
             id: compaction.id(),

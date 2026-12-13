@@ -573,6 +573,7 @@ pub(crate) use quiet::{ManifestUpdates, EXTERNAL_POLL_INTERVAL};
 
 /// Execute local jobs and enable worker polling for durable submissions.
 pub(crate) struct QuietExecutor {
+    pub(crate) local_writer: std::sync::Weak<crate::db::DbInner>,
     pub(crate) tx: async_channel::Sender<CompactorMessage>,
     pub(crate) updates: ManifestUpdates,
     pub(crate) executor: crate::compactor_executor::TokioCompactionExecutor,
@@ -5763,6 +5764,7 @@ mod tests {
                     None => false,
                 };
                 let args = StartCompactionJobArgs {
+                    scopes: None,
                     id: compaction.id(),
                     compaction_id: compaction.id(),
                     segment: compaction.spec().segment().clone(),

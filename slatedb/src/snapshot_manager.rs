@@ -71,6 +71,8 @@ pub(crate) struct SnapshotManager {
 struct SnapshotManagerInner {
     /// Map of snapshot id to sequence number.
     active_snapshots: HashMap<Uuid, u64>,
+    // Allocate only for active tenant snapshots. Leave ordinary pin sizes unchanged.
+    tenants: HashMap<Uuid, (crate::TenantId, u64)>,
     /// The oracle for tracking the last committed sequence number.
     oracle: Arc<DbOracle>,
 }
@@ -80,6 +82,7 @@ impl SnapshotManager {
         Self {
             inner: RwLock::new(SnapshotManagerInner {
                 active_snapshots: HashMap::new(),
+                tenants: HashMap::new(),
                 oracle,
             }),
             db_rand,
@@ -94,8 +97,24 @@ impl SnapshotManager {
         (snapshot_id, seq)
     }
 
+    pub(crate) fn new_tenant_snapshot(&self, tenant: crate::TenantId) -> (Uuid, u64) {
+        let id = self.db_rand.rng().gen_uuid();
+        let mut inner = self.inner.write();
+        let seq = inner.oracle.last_committed_seq();
+        inner.tenants.insert(id, (tenant, seq));
+        (id, seq)
+    }
+
     pub(crate) fn drop_snapshot(&self, snapshot_id: &Uuid) {
         let mut inner = self.inner.write();
+        if !inner.tenants.is_empty() && inner.tenants.remove(snapshot_id).is_some() {
+            if inner.tenants.is_empty() {
+                inner.tenants = HashMap::new();
+            } else if inner.tenants.capacity() > 4 * inner.tenants.len().max(32) {
+                inner.tenants.shrink_to_fit();
+            }
+            return;
+        }
         let removed = inner.active_snapshots.remove(snapshot_id);
         assert!(
             removed.is_some(),
@@ -112,7 +131,77 @@ impl SnapshotManager {
     /// before each manifest write.
     pub(crate) fn min_active_seq(&self) -> Option<u64> {
         let inner = self.inner.read();
-        inner.active_snapshots.values().copied().min()
+        inner
+            .active_snapshots
+            .values()
+            .copied()
+            .chain(inner.tenants.values().map(|(_, seq)| *seq))
+            .min()
+    }
+
+    /// Copy only the live pins. Never hold the registration lock over sorting or I/O.
+    pub(crate) fn retention(&self, bound: u64) -> Retention {
+        let inner = self.inner.read();
+        let global = inner
+            .active_snapshots
+            .values()
+            .copied()
+            .fold(bound, u64::min);
+        if inner.tenants.is_empty() {
+            return Some(global).into();
+        }
+        let mut pins: Vec<_> = inner
+            .tenants
+            .values()
+            .copied()
+            .filter(|(_, seq)| *seq < global)
+            .collect();
+        drop(inner);
+        let Some(min) = pins.iter().map(|p| p.1).min() else {
+            return Some(global).into();
+        };
+        pins.sort_unstable();
+        pins.dedup_by_key(|p| p.0);
+        Retention {
+            min: Some(min),
+            scopes: Some(Arc::new(Scopes { global, pins })),
+        }
+    }
+}
+
+/// All readers understand the conservative scalar. Only local jobs use the finer bounds.
+#[derive(Clone)]
+pub(crate) struct Retention {
+    pub(crate) min: Option<u64>,
+    pub(crate) scopes: Option<Arc<Scopes>>,
+}
+
+impl From<Option<u64>> for Retention {
+    fn from(min: Option<u64>) -> Self {
+        Self { min, scopes: None }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Scopes {
+    global: u64,
+    pins: Vec<(crate::TenantId, u64)>,
+}
+
+impl Scopes {
+    /// Sorted keys and sorted pins need only one forward pass per iterator.
+    pub(crate) fn boundary(&self, key: &[u8], cursor: &mut usize) -> u64 {
+        let Some(prefix) = key.first_chunk::<{ size_of::<crate::TenantId>() }>() else {
+            return self.global;
+        };
+        while let Some((id, seq)) = self.pins.get(*cursor) {
+            match id.cmp(prefix) {
+                std::cmp::Ordering::Less => *cursor += 1,
+                std::cmp::Ordering::Equal => return *seq,
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        self.global
     }
 }
 

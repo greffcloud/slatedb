@@ -207,11 +207,24 @@ impl CompactorEventHandler {
                 .write_quiet_floor(id.timestamp_ms())
                 .await?;
         }
-        let args = CompactionWorkerHandler::build_job_args(
+        let mut args = CompactionWorkerHandler::build_job_args(
             &job,
             self.state().db_state(),
             EMBEDDED_WORKER_ID,
         )?;
+        // Only this writer can refine its published lower bound. Limit the new
+        // boundary to the published input. New snapshots start at or above that point.
+        // External workers and resumable jobs always use the scalar in the manifest.
+        if let Some(writer) = quiet.local_writer.upgrade() {
+            let manifest = &self.state().manifest().value;
+            let epoch = writer.state.read().state().manifest.value.writer_epoch;
+            if epoch == manifest.writer_epoch && !self.has_merge_operator {
+                let plan = writer.retention_at(manifest.core.last_l0_seq);
+                if plan.min == args.retention_min_seq {
+                    args.scopes = plan.scopes;
+                }
+            }
+        }
         let inputs = args
             .l0_sst_views
             .iter()

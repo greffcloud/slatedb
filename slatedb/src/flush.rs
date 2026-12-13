@@ -10,6 +10,7 @@ use crate::oracle::Oracle;
 use crate::read_trace::ReadTrace;
 use crate::retention_iterator::RetentionIterator;
 use crate::retrying_object_store::RetryingObjectStore;
+use crate::snapshot_manager::Retention;
 use crate::tablestore::EncodedSsTableWriter;
 use bytes::Bytes;
 use log::warn;
@@ -189,7 +190,7 @@ impl DbInner {
     pub(crate) async fn stream_imm_ssts(
         &self,
         imm_table: Arc<KVTable>,
-        min_retention_seq: Option<u64>,
+        retention: impl Into<Retention>,
         segment_sst_ids: &BTreeMap<Bytes, Ulid>,
         upload_slots: &Arc<Semaphore>,
         shard_limit: usize,
@@ -208,7 +209,7 @@ impl DbInner {
             return Ok(Vec::new());
         };
         let mut entries = self
-            .iter_imm_table(imm_table.clone(), min_retention_seq)
+            .iter_imm_table(imm_table.clone(), retention.into())
             .await?;
         let mut uploads = PendingSstUploads::new(upload_slots);
         let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
@@ -405,10 +406,11 @@ impl DbInner {
     /// close between the reads of the three inputs. Taking the minimum
     /// still yields a safe boundary, so the race is acceptable.
     ///
-    /// Flushes of a memtable use [`DbInner::compute_flush_retention_seq`].
+    /// Flushes of a memtable use [`DbInner::flush_retention`].
     #[cfg(test)]
     pub(crate) fn compute_min_retention_seq(&self) -> Option<u64> {
-        self.min_retention_seq_above(self.oracle.last_remote_persisted_seq())
+        self.retention_at(self.oracle.last_remote_persisted_seq())
+            .min
     }
 
     /// Compute the retention boundary for a memtable ending at `last_seq`.
@@ -425,32 +427,35 @@ impl DbInner {
     ///
     /// Compute the boundary once per upload and reuse it across retries so
     /// each attempt retains the same entries.
-    pub(crate) fn compute_flush_retention_seq(&self, last_seq: u64) -> Option<u64> {
+    pub(crate) fn flush_retention(&self, last_seq: u64) -> Retention {
         let durable_seq = self.oracle.last_remote_persisted_seq();
         if self.wal_enabled {
-            self.min_retention_seq_above(durable_seq.max(last_seq))
+            self.retention_at(durable_seq.max(last_seq))
         } else {
-            self.min_retention_seq_above(durable_seq)
+            self.retention_at(durable_seq)
         }
     }
 
     /// The retention boundary with `durable_seq` as its durable input.
-    fn min_retention_seq_above(&self, durable_seq: u64) -> Option<u64> {
-        [
-            Some(durable_seq),
-            self.snapshot_manager.min_active_seq(),
-            self.txn_manager.min_active_seq(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+    pub(crate) fn retention_at(&self, durable_seq: u64) -> Retention {
+        let global = self
+            .txn_manager
+            .min_active_seq()
+            .map_or(durable_seq, |t| t.min(durable_seq));
+        self.snapshot_manager.retention(global)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compute_flush_retention_seq(&self, last_seq: u64) -> Option<u64> {
+        self.flush_retention(last_seq).min
     }
 
     async fn iter_imm_table(
         &self,
         imm_table: Arc<KVTable>,
-        min_retention_seq: Option<u64>,
+        retention: Retention,
     ) -> Result<RetentionIterator<Box<dyn RowEntryIterator>>, SlateDBError> {
+        let min_retention_seq = retention.min;
         let merge_iter = if let Some(merge_operator) = self.flush_merge_operator.clone() {
             Box::new(MergeOperatorIterator::new(
                 merge_operator,
@@ -471,6 +476,10 @@ impl DbInner {
             None,
         )
         .await?;
+        // A merge operator needs the same boundary as its retention iterator.
+        if self.flush_merge_operator.is_none() {
+            iter.scopes = retention.scopes;
+        }
         iter.init().await?;
         Ok(iter)
     }

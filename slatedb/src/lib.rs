@@ -168,6 +168,8 @@ mod retention_iterator;
 mod retrying_object_store;
 mod segment_iterator;
 mod snapshot_manager;
+mod tenant;
+pub use tenant::{Tenant, TenantId, TenantScan};
 mod sorted_run_iterator;
 mod sst_builder;
 mod sst_io;

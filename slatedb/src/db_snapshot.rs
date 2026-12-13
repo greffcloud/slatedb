@@ -31,6 +31,15 @@ impl DbSnapshot {
         })
     }
 
+    pub(crate) fn for_tenant(db_inner: Arc<DbInner>, id: crate::TenantId) -> Arc<Self> {
+        let (pin, started_seq) = db_inner.snapshot_manager.new_tenant_snapshot(id);
+        Arc::new(Self {
+            retention: RetentionPin::snapshot(db_inner.snapshot_manager.clone(), pin),
+            started_seq,
+            db_inner,
+        })
+    }
+
     /// Get the sequence number this snapshot was started at. This determines data visibility
     /// for reads in this snapshot.
     pub fn seq(&self) -> u64 {
