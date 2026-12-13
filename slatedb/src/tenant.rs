@@ -201,6 +201,81 @@ impl Tenant<Arc<DbSnapshot>> {
     }
 }
 
+/// A read-only manifest for a caller that retains the underlying files itself.
+/// It has one embedded checkpoint. The source database does not register or retain it.
+pub struct PublishedView {
+    manifest: crate::VersionedManifest,
+    checkpoint: CheckpointCreateResult,
+}
+
+impl PublishedView {
+    /// Use the file inventory to acquire independent holds before offering this view.
+    pub fn manifest(&self) -> &crate::VersionedManifest {
+        &self.manifest
+    }
+
+    /// The ID and manifest version in the exported store.
+    pub fn checkpoint(&self) -> &CheckpointCreateResult {
+        &self.checkpoint
+    }
+
+    /// Write these bytes only to an isolated, read-only store with the referenced SSTs.
+    pub fn encode(&self) -> Bytes {
+        use slatedb_txn_obj::ObjectCodec;
+        crate::flatbuffer_types::FlatBufferManifestCodec {}.encode(&self.manifest.manifest)
+    }
+}
+
+impl Tenant<&Db> {
+    /// Export a half-open range of relative keys from the current published tables.
+    /// Fail if those tables do not yet cover `through_seq`. A newer commit can be present.
+    /// This does no I/O. The caller must fence or recheck concurrent writes and acquire
+    /// the referenced files before GC removes them. Retry from a fresh view on a lost race.
+    /// Use [Self::checkpoint] when SlateDB must retain the files for you.
+    pub fn published_view(
+        &self,
+        keys: std::ops::Range<impl AsRef<[u8]>>,
+        through_seq: u64,
+    ) -> Result<PublishedView, Error> {
+        use crate::bytes_range::BytesRange;
+        use crate::utils::IdGenerator;
+        let db = self.inner;
+        db.inner.check_closed()?;
+        let start = keys.start.as_ref();
+        let end = keys.end.as_ref();
+        if start >= end {
+            return Err(Error::invalid("empty export range".into()));
+        }
+        let range = BytesRange::from_prefix_and_subrange(&self.id, start..end);
+        let source = db.manifest();
+        if source.last_l0_seq() < through_seq || !source.initialized() {
+            return Err(Error::invalid(
+                "published tables do not cover the requested sequence".into(),
+            ));
+        }
+        if !source.external_dbs().is_empty() {
+            return Err(Error::invalid(
+                "export requires locally owned tables".into(),
+            ));
+        }
+        let mut view = db.project_tables(&source.manifest, range)?;
+        let id = db.inner.rand.rng().gen_uuid();
+        let manifest_id = source.id();
+        view.core.recent_snapshot_min_seq = view.core.last_l0_seq;
+        view.core.checkpoints.push(crate::Checkpoint {
+            id,
+            manifest_id,
+            create_time: db.inner.system_clock.now(),
+            expire_time: None,
+            name: None,
+        });
+        Ok(PublishedView {
+            manifest: crate::VersionedManifest::from_manifest(manifest_id, view),
+            checkpoint: CheckpointCreateResult { id, manifest_id },
+        })
+    }
+}
+
 impl Tenant<&Db> {
     /// Write one value. Await the returned handle for durability.
     pub async fn put(&self, suffix: &[u8], value: Bytes) -> Result<WriteHandle, Error> {

@@ -432,3 +432,60 @@ async fn reverse_range_and_expiry_keep_neighbor_values_private() -> Result<(), E
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn exported_range_is_readable_without_a_source_checkpoint_or_a_neighbor_flush(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::object_store::{ObjectStore, ObjectStoreExt};
+    let store = Arc::new(InMemory::new());
+    let db = Db::open("source", store.clone()).await?;
+    let b = db.tenant(B);
+    let mut batch = WriteBatch::new();
+    for id in [A, B] {
+        for k in [0, 1, 2] {
+            batch.tenant(id).put(&[k], Bytes::from(vec![k]))?;
+        }
+    }
+    db.write(batch).await?;
+    let floor = db.last_committed_seq();
+    assert!(b.published_view([1]..[2], floor).is_err());
+    flush(&db).await?;
+    db.tenant(A).delete(&[1]).await?.await_durable().await?;
+    let before = db.current_manifest_id();
+    assert!(b.published_view([1]..[1], floor).is_err());
+    assert!(b.published_view([1]..[2], db.last_committed_seq()).is_err());
+    let view = b.published_view([1]..[2], floor)?;
+    assert_eq!(db.current_manifest_id(), before);
+    assert!(db.manifest().checkpoints().is_empty());
+    let manifest = view.manifest();
+    assert_eq!(
+        manifest.next_wal_sst_id(),
+        manifest.replay_after_wal_id() + 1
+    );
+    assert_eq!(manifest.last_l0_seq(), floor);
+    for table in manifest.all_sst_views() {
+        let id = table.sst.id.value();
+        store
+            .copy(
+                &format!("source/compacted/{id}.sst").into(),
+                &format!("export/compacted/{id}.sst").into(),
+            )
+            .await?;
+    }
+    store
+        .put(
+            &format!("export/manifest/{:020}.manifest", manifest.id()).into(),
+            view.encode().into(),
+        )
+        .await?;
+    let reader = DbReader::builder("export", store)
+        .with_reader_mode(DbReaderMode::Checkpoint(view.checkpoint().id))
+        .build()
+        .await?;
+    let mut rows = reader.scan(..).await?;
+    assert_eq!(rows.next().await?.unwrap().key.as_ref(), &key(&B, &[1])[..]);
+    assert!(rows.next().await?.is_none());
+    reader.close().await?;
+    db.close().await?;
+    Ok(())
+}

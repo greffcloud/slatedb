@@ -242,6 +242,28 @@ pub(crate) fn prefix_expiry(
 }
 
 impl Db {
+    pub(crate) fn project_tables(
+        &self,
+        full: &Manifest,
+        range: crate::bytes_range::BytesRange,
+    ) -> Result<Manifest, SlateDBError> {
+        use crate::manifest::ProjectionConfig;
+        let config = ProjectionConfig {
+            global_range: Some(range),
+            ..Default::default()
+        };
+        let mut view = Manifest::projected(full, &config, &self.inner.rand)?;
+        view.core.checkpoints.clear();
+        // The cut is the L0 sequence. Every earlier commit is in the
+        // tables. A later WAL can mix keys from any number of prefixes.
+        view.core.next_wal_sst_id = view
+            .core
+            .replay_after_wal_id
+            .checked_add(1)
+            .ok_or(SlateDBError::InvalidDBState)?;
+        Ok(view)
+    }
+
     /// Save the published contents of a single nonempty key prefix.
     ///
     /// This operation includes commits that completed before the call. It
@@ -265,7 +287,7 @@ impl Db {
     ) -> Result<CheckpointCreateResult, crate::Error> {
         use crate::bytes_range::BytesRange;
         use crate::config::{FlushOptions, FlushType};
-        use crate::manifest::{store::StoredManifest, ProjectionConfig};
+        use crate::manifest::store::StoredManifest;
 
         self.inner.check_closed()?;
         if prefix.is_empty() {
@@ -314,19 +336,7 @@ impl Db {
             .reserve_prefix_view(epoch, floor, reservation_id)
             .await?;
         let full = writer.manifest();
-        let config = ProjectionConfig {
-            global_range: Some(BytesRange::from_prefix(prefix)),
-            ..Default::default()
-        };
-        let mut view = Manifest::projected(full, &config, &self.inner.rand)?;
-        view.core.checkpoints.clear();
-        // The cut is the L0 sequence. Every earlier commit is in the
-        // tables. A later WAL can mix keys from any number of prefixes.
-        view.core.next_wal_sst_id = view
-            .core
-            .replay_after_wal_id
-            .checked_add(1)
-            .ok_or(SlateDBError::InvalidDBState)?;
+        let view = self.project_tables(full, BytesRange::from_prefix(prefix))?;
         let manifest_id = store
             .write_prefix_view(reservation.manifest_id, &view)
             .await?;
