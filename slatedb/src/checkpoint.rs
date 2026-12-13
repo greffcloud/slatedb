@@ -76,6 +76,13 @@ impl CheckpointManifests {
         let _ = self.store.set((path, store));
     }
 
+    pub(crate) fn source_path(&self) -> Result<&Path, SlateDBError> {
+        self.store
+            .get()
+            .map(|(path, _)| path)
+            .ok_or(SlateDBError::InvalidDBState)
+    }
+
     /// Records a manifest that was written with a new checkpoint.
     ///
     /// Stores the manifest as a reader decodes it from object storage. The codec drops some

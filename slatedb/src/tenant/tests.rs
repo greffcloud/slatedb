@@ -436,7 +436,7 @@ async fn reverse_range_and_expiry_keep_neighbor_values_private() -> Result<(), E
 #[tokio::test]
 async fn exported_range_is_readable_without_a_source_checkpoint_or_a_neighbor_flush(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::object_store::{ObjectStore, ObjectStoreExt};
+    use crate::object_store::ObjectStoreExt;
     let store = Arc::new(InMemory::new());
     let db = Db::open("source", store.clone()).await?;
     let b = db.tenant(B);
@@ -463,15 +463,9 @@ async fn exported_range_is_readable_without_a_source_checkpoint_or_a_neighbor_fl
         manifest.replay_after_wal_id() + 1
     );
     assert_eq!(manifest.last_l0_seq(), floor);
-    for table in manifest.all_sst_views() {
-        let id = table.sst.id.value();
-        store
-            .copy(
-                &format!("source/compacted/{id}.sst").into(),
-                &format!("export/compacted/{id}.sst").into(),
-            )
-            .await?;
-    }
+    assert_eq!(manifest.external_dbs().len(), 1);
+    assert_eq!(manifest.external_dbs()[0].path, "source");
+    assert_eq!(manifest.external_dbs()[0].final_checkpoint_id, None);
     store
         .put(
             &format!("export/manifest/{:020}.manifest", manifest.id()).into(),

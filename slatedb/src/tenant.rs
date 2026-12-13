@@ -219,7 +219,8 @@ impl PublishedView {
         &self.checkpoint
     }
 
-    /// Write these bytes only to an isolated, read-only store with the referenced SSTs.
+    /// Serve the manifest under a separate root via a checkpoint reader. SSTs keep
+    /// their original paths. Never use this manifest to open a writer or to clone a DB.
     pub fn encode(&self) -> Bytes {
         use slatedb_txn_obj::ObjectCodec;
         crate::flatbuffer_types::FlatBufferManifestCodec {}.encode(&self.manifest.manifest)
@@ -261,6 +262,14 @@ impl Tenant<&Db> {
         let mut view = db.project_tables(&source.manifest, range)?;
         let id = db.inner.rand.rng().gen_uuid();
         let manifest_id = source.id();
+        // Readers can mount the manifest anywhere. Its one checkpoint is local
+        // to the export and has no corresponding retention pin on the writer.
+        view.external_dbs.push(crate::manifest::ExternalDb {
+            path: db.inner.checkpoint_manifests.source_path()?.to_string(),
+            source_checkpoint_id: id,
+            final_checkpoint_id: None,
+            sst_ids: view.owned_ssts(),
+        });
         view.core.recent_snapshot_min_seq = view.core.last_l0_seq;
         view.core.checkpoints.push(crate::Checkpoint {
             id,
@@ -274,9 +283,7 @@ impl Tenant<&Db> {
             checkpoint: CheckpointCreateResult { id, manifest_id },
         })
     }
-}
 
-impl Tenant<&Db> {
     /// Write one value. Await the returned handle for durability.
     pub async fn put(&self, suffix: &[u8], value: Bytes) -> Result<WriteHandle, Error> {
         self.put_with_options(suffix, value, &PutOptions::default())
