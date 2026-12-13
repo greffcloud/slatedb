@@ -875,12 +875,11 @@ impl DbStateReader for DbStateView {
 /// incrementally via [`DbStatusManager::add_memtable_segments`] instead of
 /// calling this.
 ///
-/// The set is empty for a non-segmented database — one whose manifest records
-/// no segment extractor — so the caller need not gate the call itself.
+/// A database with one unsegmented tree has an empty set, including a single-segment cell.
 pub(crate) fn collect_touched_segments(
     reader: &dyn DbStateReader,
 ) -> std::collections::BTreeSet<Bytes> {
-    if reader.core().segment_extractor_name.is_none() {
+    if !reader.core().is_segmented() {
         return std::collections::BTreeSet::new();
     }
     let mut set = reader.memtable().touched_segments();

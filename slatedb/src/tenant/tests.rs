@@ -388,9 +388,9 @@ async fn retry_after_reopen_returns_the_first_cut_and_never_shares_tokens_betwee
 #[test]
 fn account_for_the_prefix_before_allocating() {
     let limit = u32::MAX as usize;
-    assert!(check_size(limit - 32, limit).is_ok());
-    assert!(check_size(limit - 31, 0).is_err());
-    assert!(check_size(usize::MAX, 0).is_err());
+    assert!(check_size(32, limit - 32, limit).is_ok());
+    assert!(check_size(32, limit - 31, 0).is_err());
+    assert!(check_size(32, usize::MAX, 0).is_err());
 }
 
 #[tokio::test]

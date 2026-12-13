@@ -705,10 +705,33 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Open a cell with a fixed key layout. Hand out only authorized namespace handles.
+    pub async fn build_cell(
+        self,
+        layout: crate::NamespaceLayout,
+    ) -> Result<crate::Cell<Db>, crate::Error> {
+        if self.segment_extractor.is_some() {
+            return Err(crate::Error::invalid(
+                "a cell controls segment routing".into(),
+            ));
+        }
+        let db = self
+            .with_segment_extractor(Arc::new(crate::namespace::Routing(layout)))
+            .build_inner()
+            .await?;
+        Ok(crate::Cell::new(db, layout))
+    }
+
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
+        crate::namespace::check_custom_extractor(self.segment_extractor.as_deref())?;
+        self.build_inner().await
+    }
+
+    async fn build_inner(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
-        if self.settings.spill.is_some() && self.segment_extractor.is_some() {
+        let routing = crate::namespace::runtime_extractor(self.segment_extractor.clone());
+        if self.settings.spill.is_some() && routing.is_some() {
             return Err(SlateDBError::InvalidConfiguration(
                 "spill requires one unsegmented tree".into(),
             )
@@ -728,7 +751,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 )
                 .into());
             }
-            if self.segment_extractor.is_some()
+            if routing.is_some()
                 && self
                     .compactor_builder
                     .as_ref()
@@ -1039,7 +1062,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 self.fp_registry.clone(),
                 self.merge_operator.clone(),
                 status_manager,
-                self.segment_extractor.clone(),
+                routing,
                 self.conflict_window_commits,
             )
             .await?,
@@ -2526,8 +2549,30 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self
     }
 
+    /// Open a cell with a fixed key layout. Hand out only authorized namespace handles.
+    pub async fn build_cell(
+        self,
+        layout: crate::NamespaceLayout,
+    ) -> Result<crate::Cell<DbReader>, crate::Error> {
+        if self.segment_extractor.is_some() {
+            return Err(crate::Error::invalid(
+                "a cell controls segment routing".into(),
+            ));
+        }
+        let db = self
+            .with_segment_extractor(Arc::new(crate::namespace::Routing(layout)))
+            .build_inner()
+            .await?;
+        Ok(crate::Cell::new(db, layout))
+    }
+
     /// Builds and returns a DbReader instance.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
+        crate::namespace::check_custom_extractor(self.segment_extractor.as_deref())?;
+        self.build_inner().await
+    }
+
+    async fn build_inner(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,

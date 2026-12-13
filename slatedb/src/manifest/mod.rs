@@ -578,6 +578,12 @@ impl ManifestCore {
         Ok(())
     }
 
+    pub(crate) fn is_segmented(&self) -> bool {
+        self.segment_extractor_name
+            .as_deref()
+            .is_some_and(|name| name != crate::namespace::SINGLE)
+    }
+
     /// RFC-0024 open-time reconciliation. Compares the configured
     /// extractor against the manifest's persisted state and rejects any
     /// reconfiguration that could route data inconsistently.
@@ -1532,7 +1538,7 @@ impl Manifest {
         let mut core = ManifestCore::new();
         core.segment_extractor_name = Self::ensure_consistent_segment_extractor(&sources)?;
 
-        if core.segment_extractor_name.is_none() {
+        if !core.is_segmented() {
             let all: Vec<BytesRange> = ranges.iter().map(|(_, r)| (*r).clone()).collect();
             Self::ensure_disjoint_ranges(None, &all)?;
             Self::build_unsegmented_lsm_state(&mut core, &ordered_sources)?;

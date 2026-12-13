@@ -1515,6 +1515,7 @@ impl DbReader {
             return Err(SlateDBError::InvalidDBState);
         }
         core.validate_extractor_configuration(segment_extractor.as_deref())?;
+        let segment_extractor = crate::namespace::runtime_extractor(segment_extractor);
 
         let inner = Arc::new(
             DbReaderInner::new_with_initial(

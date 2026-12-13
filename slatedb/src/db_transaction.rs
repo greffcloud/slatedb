@@ -148,7 +148,7 @@ impl DbTransaction {
         db_inner: Arc<DbInner>,
         txn_manager: Arc<TransactionManager>,
         isolation_level: IsolationLevel,
-        scope: Option<crate::TenantId>,
+        scope: Option<crate::snapshot_manager::Scope>,
     ) -> Self {
         let (txn_id, seq) = txn_manager.register(scope);
 

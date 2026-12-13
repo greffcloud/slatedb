@@ -8,7 +8,7 @@ use crate::db::Db;
 use crate::error::SlateDBError;
 use crate::flatbuffer_types::FlatBufferManifestCodec;
 use crate::manifest::store::ManifestStore;
-use crate::manifest::{Manifest, VersionedManifest};
+use crate::manifest::{Manifest, ProjectionConfig, VersionedManifest};
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
 use chrono::{DateTime, Utc};
@@ -262,12 +262,19 @@ impl Db {
         full: &Manifest,
         range: BytesRange,
     ) -> Result<Manifest, SlateDBError> {
-        use crate::manifest::ProjectionConfig;
         let config = ProjectionConfig {
             global_range: Some(range),
             ..Default::default()
         };
-        let mut view = Manifest::projected(full, &config, &self.inner.rand)?;
+        self.project_view(full, &config)
+    }
+
+    fn project_view(
+        &self,
+        full: &Manifest,
+        config: &ProjectionConfig,
+    ) -> Result<Manifest, SlateDBError> {
+        let mut view = Manifest::projected(full, config, &self.inner.rand)?;
         view.core.checkpoints.clear();
         // The cut is the L0 sequence. Every earlier commit is in the
         // tables. A later WAL can mix keys from any number of prefixes.
@@ -350,6 +357,49 @@ impl Db {
         retry_id: Option<Uuid>,
         independent: bool,
     ) -> Result<CheckpointCreateResult, crate::Error> {
+        let config = ProjectionConfig {
+            global_range: Some(range),
+            ..Default::default()
+        };
+        self.save_projection(config, options, retry_id, independent)
+            .await
+    }
+
+    /// All segment ranges use the same manifest and the same publication reservation.
+    pub(crate) async fn segmented_checkpoint(
+        &self,
+        namespace: u64,
+        lifetime: Option<std::time::Duration>,
+        retry_id: Option<Uuid>,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
+        let config = ProjectionConfig {
+            global_range: None,
+            segment_filter: Some(Arc::new(|prefix| !prefix.is_empty())),
+            segment_projection: Some(Arc::new(move |segment| {
+                let segment = u64::from_be_bytes(
+                    segment
+                        .try_into()
+                        .map_err(|_| SlateDBError::InvalidDBState)?,
+                );
+                let prefix = crate::namespace::NamespacePrefix::segmented(segment, namespace);
+                Ok(BytesRange::from_prefix(prefix.as_ref()))
+            })),
+        };
+        let options = CheckpointOptions {
+            lifetime,
+            ..Default::default()
+        };
+        self.save_projection(config, &options, retry_id, false)
+            .await
+    }
+
+    async fn save_projection(
+        &self,
+        config: ProjectionConfig,
+        options: &CheckpointOptions,
+        retry_id: Option<Uuid>,
+        independent: bool,
+    ) -> Result<CheckpointCreateResult, crate::Error> {
         use crate::config::{FlushOptions, FlushType};
         use crate::manifest::store::StoredManifest;
 
@@ -395,7 +445,15 @@ impl Db {
             }
         }
         let delta = independent
-            .then(|| Delta::capture(self, &range))
+            .then(|| {
+                Delta::capture(
+                    self,
+                    config
+                        .global_range
+                        .as_ref()
+                        .ok_or(SlateDBError::InvalidDBState)?,
+                )
+            })
             .transpose()?;
         let floor = delta.as_ref().map_or(floor, |d| d.base);
         if writer.db_state().last_l0_seq < floor {
@@ -420,7 +478,7 @@ impl Db {
         let reservation = writer
             .reserve_prefix_view(epoch, floor, reservation_id)
             .await?;
-        let mut view = self.project_tables(writer.manifest(), range)?;
+        let mut view = self.project_view(writer.manifest(), &config)?;
         if let Some(delta) = delta {
             delta.attach(self, &mut view, sst.into()).await?;
         }

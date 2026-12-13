@@ -419,7 +419,7 @@ impl TransactionManager {
         self.register(None)
     }
 
-    pub(crate) fn register(&self, tenant: Option<crate::TenantId>) -> (Uuid, u64) {
+    pub(crate) fn register(&self, tenant: Option<crate::snapshot_manager::Scope>) -> (Uuid, u64) {
         let txn_id = self.db_rand.rng().gen_uuid();
         let mut inner = self.inner.write();
         let seq = inner.oracle.last_committed_seq();

@@ -93,11 +93,7 @@ impl SnapshotManager {
         (snapshot_id, seq)
     }
 
-    pub(crate) fn new_tenant_snapshot(
-        &self,
-        tenant: crate::TenantId,
-        seq: Option<u64>,
-    ) -> (Uuid, u64) {
+    pub(crate) fn new_tenant_snapshot(&self, tenant: Scope, seq: Option<u64>) -> (Uuid, u64) {
         let id = self.db_rand.rng().gen_uuid();
         let mut inner = self.inner.write();
         let seq = seq.unwrap_or_else(|| inner.oracle.last_committed_seq());
@@ -130,15 +126,44 @@ impl SnapshotManager {
     }
 }
 
+/// The pin covers a logical namespace, including segments that the writer creates later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum Scope {
+    Tenant(crate::TenantId),
+    Single(u64),
+    Segmented(u64),
+}
+
+impl Scope {
+    // Only the private constructors of Scoped can supply a prefix.
+    pub(crate) fn from_prefix(prefix: &[u8]) -> Self {
+        match prefix.len() {
+            8 => Self::Single(u64::from_be_bytes(prefix.try_into().unwrap())),
+            16 => Self::Segmented(u64::from_be_bytes(prefix[8..].try_into().unwrap())),
+            _ => Self::Tenant(prefix.try_into().expect("fixed tenant prefix")),
+        }
+    }
+
+    fn for_row(&self, key: &[u8]) -> Option<Self> {
+        match self {
+            Self::Tenant(_) => Some(Self::Tenant(*key.first_chunk()?)),
+            Self::Single(_) => Some(Self::Single(u64::from_be_bytes(*key.first_chunk()?))),
+            Self::Segmented(_) => Some(Self::Segmented(u64::from_be_bytes(
+                *key.get(8..)?.first_chunk()?,
+            ))),
+        }
+    }
+}
+
 /// Keep common registrations compact. Each manager samples the sequence under its own lock.
 #[derive(Default)]
 pub(crate) struct ActivePins {
     global: HashMap<Uuid, u64>,
-    tenants: HashMap<Uuid, (crate::TenantId, u64)>,
+    tenants: HashMap<Uuid, (Scope, u64)>,
 }
 
 impl ActivePins {
-    pub(crate) fn insert(&mut self, id: Uuid, seq: u64, tenant: Option<crate::TenantId>) {
+    pub(crate) fn insert(&mut self, id: Uuid, seq: u64, tenant: Option<Scope>) {
         match tenant {
             Some(tenant) => {
                 self.tenants.insert(id, (tenant, seq));
@@ -184,7 +209,7 @@ impl ActivePins {
 
 pub(crate) struct PinPlan {
     pub(crate) global: u64,
-    pub(crate) pins: Vec<(crate::TenantId, u64)>,
+    pub(crate) pins: Vec<(Scope, u64)>,
 }
 
 impl PinPlan {
@@ -196,6 +221,10 @@ impl PinPlan {
             return Some(global).into();
         };
         pins.sort_unstable();
+        // A raw handle can add legacy pins to a cell. Retain all versions in that case.
+        if std::mem::discriminant(&pins[0].0) != std::mem::discriminant(&pins.last().unwrap().0) {
+            return Some(min).into();
+        }
         pins.dedup_by_key(|p| p.0);
         // A long upload can outlive thousands of scans of a single tenant.
         if pins.capacity() > 4 * pins.len().max(8) {
@@ -224,17 +253,20 @@ impl From<Option<u64>> for Retention {
 #[derive(PartialEq)]
 pub(crate) struct Scopes {
     global: u64,
-    pins: Vec<(crate::TenantId, u64)>,
+    pins: Vec<(Scope, u64)>,
 }
 
 impl Scopes {
-    /// Sorted keys and sorted pins need only one forward pass per iterator.
+    /// Keys advance in namespace order within each segment. A new segment can restart at zero.
     pub(crate) fn boundary(&self, key: &[u8], cursor: &mut usize) -> u64 {
-        let Some(prefix) = key.first_chunk::<{ size_of::<crate::TenantId>() }>() else {
+        let Some(prefix) = self.pins[0].0.for_row(key) else {
             return self.global;
         };
+        if *cursor > 0 && self.pins[*cursor - 1].0 >= prefix {
+            *cursor = self.pins.partition_point(|p| p.0 < prefix);
+        }
         while let Some((id, seq)) = self.pins.get(*cursor) {
-            match id.cmp(prefix) {
+            match id.cmp(&prefix) {
                 std::cmp::Ordering::Less => *cursor += 1,
                 std::cmp::Ordering::Equal => return *seq,
                 std::cmp::Ordering::Greater => break,

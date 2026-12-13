@@ -33,7 +33,7 @@ impl DbSnapshot {
 
     pub(crate) fn for_tenant(
         db_inner: Arc<DbInner>,
-        id: crate::TenantId,
+        id: crate::snapshot_manager::Scope,
         seq: Option<u64>,
     ) -> Arc<Self> {
         let (pin, started_seq) = db_inner.snapshot_manager.new_tenant_snapshot(id, seq);
@@ -63,7 +63,7 @@ impl DbSnapshot {
 
     pub(crate) fn tenant_at_seq(
         &self,
-        id: crate::TenantId,
+        id: crate::snapshot_manager::Scope,
         seq: u64,
     ) -> Result<Arc<Self>, crate::Error> {
         self.validate_seq(seq)?;
