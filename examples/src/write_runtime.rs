@@ -5,7 +5,7 @@
 
 use slatedb::config::{CheckpointOptions, CheckpointScope};
 use slatedb::object_store::local::LocalFileSystem;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
 

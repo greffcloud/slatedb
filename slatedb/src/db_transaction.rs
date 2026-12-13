@@ -66,7 +66,7 @@ pub type WriteRecompute = Arc<dyn Fn(&[u8]) -> Option<Bytes> + Send + Sync>;
 ///
 /// Committing a non-empty transaction returns a [`WriteHandle`] without
 /// waiting for durability. Call [`WriteHandle::await_durable`] on that handle
-/// to wait for that commit, or call [`crate::Db::flush`] to flush all pending
+/// to wait for that commit, or call [`crate::RawDb::flush`] to flush all pending
 /// writes.
 ///
 /// # Examples
@@ -76,7 +76,7 @@ pub type WriteRecompute = Arc<dyn Fn(&[u8]) -> Option<Bytes> + Send + Sync>;
 /// # async fn run() -> Result<(), slatedb::Error> {
 /// #     use std::sync::Arc;
 /// #     use slatedb::object_store::memory::InMemory;
-/// use slatedb::{Db, IsolationLevel};
+/// use slatedb::{RawDb as Db, IsolationLevel};
 ///
 /// #     let object_store = Arc::new(InMemory::new());
 /// #     let db = Db::open("path/to/db", object_store).await?;
@@ -168,7 +168,7 @@ impl DbTransaction {
     }
 
     /// A transaction that started at `started_seq`, an earlier sequence number than the
-    /// last committed one, that cannot read (see [`crate::Db::begin_commit_at_seq`]).
+    /// last committed one, that cannot read (see [`crate::RawDb::begin_commit_at_seq`]).
     pub(crate) fn new_commit_at_seq(
         db_inner: Arc<DbInner>,
         txn_manager: Arc<TransactionManager>,
@@ -554,7 +554,7 @@ impl DbTransaction {
     /// # async fn example() -> Result<(), slatedb::Error> {
     /// # use std::sync::Arc;
     /// # use slatedb::object_store::memory::InMemory;
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     ///
     /// # let object_store = Arc::new(InMemory::new());
     /// # let db = Db::open("test_path", object_store).await?;
@@ -594,7 +594,7 @@ impl DbTransaction {
     /// # async fn example() -> Result<(), slatedb::Error> {
     /// # use std::sync::Arc;
     /// # use slatedb::object_store::memory::InMemory;
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     ///
     /// # let object_store = Arc::new(InMemory::new());
     /// # let db = Db::open("test_path", object_store).await?;
@@ -642,7 +642,7 @@ impl DbTransaction {
     /// # async fn example() -> Result<(), slatedb::Error> {
     /// # use std::sync::Arc;
     /// # use slatedb::object_store::memory::InMemory;
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     ///
     /// # let object_store = Arc::new(InMemory::new());
     /// # let db = Db::open("test_path", object_store).await?;
@@ -706,7 +706,7 @@ impl DbTransaction {
     /// # async fn example() -> Result<(), slatedb::Error> {
     /// # use std::sync::Arc;
     /// # use slatedb::object_store::memory::InMemory;
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     ///
     /// # let object_store = Arc::new(InMemory::new());
     /// # let db = Db::open("test_path", object_store).await?;
@@ -734,7 +734,7 @@ impl DbTransaction {
     /// commits of the key made after both the start and `seq`. The caller promises that the
     /// value it writes for the key was computed from the version of the key committed at
     /// `seq` (its `KeyValue::seq`), and that this version was the newest committed one when
-    /// the caller read it, after the transaction began, as [`crate::Db::get_key_value`] with
+    /// the caller read it, after the transaction began, as [`crate::RawDb::get_key_value`] with
     /// default read options reads it. A commit of the key that this read did not see is newer than `seq` and still
     /// conflicts. A `seq` below the transaction's start changes nothing. A key given more than
     /// once keeps the smallest `seq`. Read-write checks, the checks of other keys, and keys
@@ -823,7 +823,7 @@ impl DbTransaction {
     /// # async fn example() -> Result<(), slatedb::Error> {
     /// # use std::sync::Arc;
     /// # use slatedb::object_store::memory::InMemory;
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     ///
     /// # let object_store = Arc::new(InMemory::new());
     /// # let db = Db::open("test_path", object_store).await?;
@@ -906,7 +906,7 @@ impl DbTransaction {
     ///
     /// A successful commit does not wait for durability in object storage.
     /// Call [`WriteHandle::await_durable`] on the returned handle when the
-    /// result is `Some`, or call [`crate::Db::flush`] to flush all pending
+    /// result is `Some`, or call [`crate::RawDb::flush`] to flush all pending
     /// writes.
     ///
     /// If the transaction's write batch is empty, this operation is a no-op and returns `Ok(())`
@@ -932,7 +932,7 @@ impl DbTransaction {
     ///
     /// A successful commit does not wait for durability in object storage.
     /// Call [`WriteHandle::await_durable`] on the returned handle when the
-    /// result is `Some`, or call [`crate::Db::flush`] to flush all pending
+    /// result is `Some`, or call [`crate::RawDb::flush`] to flush all pending
     /// writes.
     ///
     /// ## Arguments
@@ -1241,7 +1241,7 @@ mod tests {
     async fn test_txn_basic_visibility() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1264,7 +1264,7 @@ mod tests {
     async fn test_txn_write_visibility_in_txn() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
     #[case::custom_options(true)]
     #[tokio::test]
     async fn test_txn_put_bytes_shares_buffers(#[case] with_options: bool) {
-        let db = crate::Db::open("test_db", Arc::new(InMemory::new()))
+        let db = crate::RawDb::open("test_db", Arc::new(InMemory::new()))
             .await
             .unwrap();
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_txn_put_bytes_visibility_and_overwrite() {
-        let db = crate::Db::open("test_db", Arc::new(InMemory::new()))
+        let db = crate::RawDb::open("test_db", Arc::new(InMemory::new()))
             .await
             .unwrap();
         let txn = db.begin(IsolationLevel::Snapshot).unwrap();
@@ -1348,7 +1348,7 @@ mod tests {
         let clock = Arc::new(MockSystemClock::new());
         let mut settings = test_db_options(0, 1024, None);
         settings.default_ttl_millis = Some(1000);
-        let db = crate::Db::builder("test_db", Arc::new(InMemory::new()))
+        let db = crate::RawDb::builder("test_db", Arc::new(InMemory::new()))
             .with_settings(settings)
             .with_system_clock(clock.clone())
             .build()
@@ -1386,7 +1386,7 @@ mod tests {
     #[case::ssi(IsolationLevel::SerializableSnapshot)]
     #[tokio::test]
     async fn test_txn_put_bytes_commit_conflict(#[case] isolation_level: IsolationLevel) {
-        let db = crate::Db::open("test_db", Arc::new(InMemory::new()))
+        let db = crate::RawDb::open("test_db", Arc::new(InMemory::new()))
             .await
             .unwrap();
         let txn1 = db.begin(isolation_level).unwrap();
@@ -1410,7 +1410,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_txn_put_bytes_rollback() {
-        let db = crate::Db::open("test_db", Arc::new(InMemory::new()))
+        let db = crate::RawDb::open("test_db", Arc::new(InMemory::new()))
             .await
             .unwrap();
         db.put(b"existing", b"original").await.unwrap();
@@ -1440,7 +1440,7 @@ mod tests {
     async fn test_txn_si_commit_conflict() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1465,7 +1465,7 @@ mod tests {
     async fn test_txn_si_commit_conflict_with_db_writes() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1486,7 +1486,7 @@ mod tests {
     async fn test_txn_ssi_commit_conflict() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1515,7 +1515,7 @@ mod tests {
     async fn test_txn_ssi_commit_conflit_with_ranges() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data
         db.put(b"k1", b"v1").await.unwrap();
@@ -1560,7 +1560,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_txn_ssi_write_skew_via_empty_scans() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Seed a key well outside both scan ranges so neither scan sees it.
         db.put(b"~outside_both_ranges", b"v").await.unwrap();
@@ -1602,7 +1602,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_txn_ssi_phantom_outside_yielded_bbox() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         db.put(b"k_mid", b"seed").await.unwrap();
         db.flush().await.unwrap();
@@ -1635,7 +1635,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_txn_ssi_tombstone_resurrection_in_scan_range() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         db.put(b"k_deleted", b"v_orig").await.unwrap();
         db.flush().await.unwrap();
@@ -1668,7 +1668,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_txn_ssi_empty_scan_prefix_detects_concurrent_insert() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         db.put(b"sentinel", b"x").await.unwrap();
         db.flush().await.unwrap();
@@ -1694,7 +1694,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_txn_ssi_scan_prefix_subrange_tracks_composed_range() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         db.put(b"users/m_mallory", b"v").await.unwrap();
         db.flush().await.unwrap();
@@ -1745,7 +1745,7 @@ mod tests {
         // Setup database with failpoints to pause durable writes
         let fp_registry = Arc::new(FailPointRegistry::new());
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder("/tmp/test_txn_commit_returns_before_durable", object_store)
+        let db = crate::RawDb::builder("/tmp/test_txn_commit_returns_before_durable", object_store)
             .with_fp_registry(fp_registry.clone())
             .build()
             .await
@@ -1816,7 +1816,7 @@ mod tests {
     }
 
     async fn execute_transaction_test_ops(
-        db: crate::Db,
+        db: crate::RawDb,
         operations: Vec<TransactionTestOp>,
         initial_data: Vec<(Bytes, Bytes)>,
         isolation_level: IsolationLevel,
@@ -2285,7 +2285,9 @@ mod tests {
     #[tokio::test]
     async fn test_txn_table_driven(#[case] test_case: TransactionTestCase) {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open(test_case.name, object_store).await.unwrap();
+        let db = crate::RawDb::open(test_case.name, object_store)
+            .await
+            .unwrap();
 
         let initial_data_bytes: Vec<(Bytes, Bytes)> = test_case.initial_data.clone();
 
@@ -2314,7 +2316,7 @@ mod tests {
     async fn test_txn_scan_sees_concurrent_put_in_same_txn() {
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_db", object_store).await.unwrap();
+        let db = crate::RawDb::open("test_db", object_store).await.unwrap();
 
         // Put initial data: k1 and k3
         db.put(b"k1", b"v1").await.unwrap();
@@ -2378,7 +2380,7 @@ mod tests {
         // This test verifies that mark_read() behaves the same as get() in terms of conflict detection in SSI mode.
         // Setup database with initial data
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_mark_read_equivalent", object_store)
+        let db = crate::RawDb::open("test_mark_read_equivalent", object_store)
             .await
             .unwrap();
 
@@ -2421,7 +2423,7 @@ mod tests {
     async fn test_mark_read_multiple_keys_at_once() {
         // This test verifies that mark_read() can track multiple keys in one call
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_mark_read_multiple", object_store)
+        let db = crate::RawDb::open("test_mark_read_multiple", object_store)
             .await
             .unwrap();
 
@@ -2450,7 +2452,7 @@ mod tests {
     #[tokio::test]
     async fn test_unmark_write_ignores_write_write_conflicts() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_unmark_write_ww", object_store)
+        let db = crate::RawDb::open("test_unmark_write_ww", object_store)
             .await
             .unwrap();
 
@@ -2475,7 +2477,7 @@ mod tests {
     #[tokio::test]
     async fn test_unmark_write_only_excludes_selected_keys() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_unmark_write_partial", object_store)
+        let db = crate::RawDb::open("test_unmark_write_partial", object_store)
             .await
             .unwrap();
 
@@ -2499,7 +2501,7 @@ mod tests {
     #[tokio::test]
     async fn test_unmark_write_avoids_read_write_conflicts_for_others() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_unmark_write_rw", object_store)
+        let db = crate::RawDb::open("test_unmark_write_rw", object_store)
             .await
             .unwrap();
 
@@ -2529,7 +2531,7 @@ mod tests {
         const EXPECTED: u64 = (CONCURRENT_TXNS * ROUNDS) as u64;
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder("test_unmark_write_merge_counter", object_store)
+        let db = crate::RawDb::builder("test_unmark_write_merge_counter", object_store)
             .with_merge_operator(Arc::new(CounterMergeOperator))
             .build()
             .await
@@ -2564,7 +2566,7 @@ mod tests {
     #[tokio::test]
     async fn test_txn_merge_requires_merge_operator() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_txn_merge_requires_merge_operator", object_store)
+        let db = crate::RawDb::open("test_txn_merge_requires_merge_operator", object_store)
             .await
             .unwrap();
 
@@ -2581,7 +2583,7 @@ mod tests {
     #[tokio::test]
     async fn test_txn_commit_rejects_same_key_merge_different_ttls() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder(
+        let db = crate::RawDb::builder(
             "test_txn_commit_rejects_same_key_merge_different_ttls",
             object_store,
         )
@@ -2661,7 +2663,7 @@ mod tests {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_txn_commit_returns_write_handle";
         let clock = Arc::new(MockSystemClock::new());
-        let db = crate::Db::builder(path, object_store)
+        let db = crate::RawDb::builder(path, object_store)
             .with_settings(test_db_options(0, 1024, None))
             .with_system_clock(clock.clone())
             .build()
@@ -2717,7 +2719,7 @@ mod tests {
     #[tokio::test]
     async fn test_txn_commit_with_options_empty_batch_returns_none() {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::open("test_txn_commit_with_options_empty_batch", object_store)
+        let db = crate::RawDb::open("test_txn_commit_with_options_empty_batch", object_store)
             .await
             .unwrap();
 
@@ -2732,8 +2734,8 @@ mod tests {
         assert!(result.is_none());
     }
 
-    async fn open_mask_db(name: &str) -> crate::Db {
-        let db = crate::Db::open(
+    async fn open_mask_db(name: &str) -> crate::RawDb {
+        let db = crate::RawDb::open(
             format!("/tmp/test_conflict_masks_{name}"),
             Arc::new(InMemory::new()),
         )
@@ -3023,7 +3025,7 @@ mod tests {
     /// Adds `amount` to the counter "row" in `txn`, from its newest committed value read with
     /// `Db::get_key_value`, validated since the version read. Returns that version's sequence
     /// number.
-    async fn add_from_newest(db: &crate::Db, txn: &DbTransaction, amount: u64) -> u64 {
+    async fn add_from_newest(db: &crate::RawDb, txn: &DbTransaction, amount: u64) -> u64 {
         let newest = db.get_key_value(b"row").await.unwrap().unwrap();
         let value = counter(&newest.value) + amount;
         txn.put(b"row", value.to_le_bytes()).unwrap();
@@ -3144,7 +3146,7 @@ mod tests {
     /// that adds `amount`, a write mask of bit 1 and, if `mark`, the key's existence (bit 0)
     /// marked read. Returns the sequence number of the version read.
     async fn add_recomputed(
-        db: &crate::Db,
+        db: &crate::RawDb,
         txn: &DbTransaction,
         key: &[u8],
         amount: u64,
@@ -3162,7 +3164,7 @@ mod tests {
         newest.seq
     }
 
-    async fn stored(db: &crate::Db, key: &[u8]) -> u64 {
+    async fn stored(db: &crate::RawDb, key: &[u8]) -> u64 {
         counter(&db.get(key).await.unwrap().unwrap())
     }
 
@@ -3396,7 +3398,7 @@ mod tests {
     }
 
     /// Flushes the memtables to L0, so that nothing written so far is in memory.
-    async fn flush_memtables(db: &crate::Db) {
+    async fn flush_memtables(db: &crate::RawDb) {
         let flush = crate::config::FlushOptions {
             flush_type: crate::config::FlushType::MemTable,
         };
@@ -3446,7 +3448,7 @@ mod tests {
         let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
         settings.l0_max_ssts = 100_000;
         settings.l0_max_ssts_per_key = 100_000;
-        let db = crate::Db::builder("recompute_random", Arc::new(InMemory::new()))
+        let db = crate::RawDb::builder("recompute_random", Arc::new(InMemory::new()))
             .with_settings(settings)
             .build()
             .await
@@ -3547,8 +3549,8 @@ mod tests {
         path: &str,
         store: Arc<dyn object_store::ObjectStore>,
         window: usize,
-    ) -> crate::Db {
-        crate::Db::builder(path, store)
+    ) -> crate::RawDb {
+        crate::RawDb::builder(path, store)
             .with_conflict_window_commits(window)
             .build()
             .await
@@ -3757,7 +3759,7 @@ mod tests {
     #[case::dropped("drop")]
     #[tokio::test]
     async fn test_scan_keeps_transaction_registered_until_iterator_drops(#[case] end: &str) {
-        let db = crate::Db::open(
+        let db = crate::RawDb::open(
             format!("/tmp/test_scan_keeps_transaction_registered_{end}"),
             Arc::new(InMemory::new()),
         )

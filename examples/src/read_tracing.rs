@@ -1,5 +1,5 @@
 use slatedb::config::{ReadOptions, TracingOptions};
-use slatedb::{bytes::Bytes, object_store::memory::InMemory, Db};
+use slatedb::{bytes::Bytes, object_store::memory::InMemory, RawDb as Db};
 use std::sync::Arc;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::filter::LevelFilter;

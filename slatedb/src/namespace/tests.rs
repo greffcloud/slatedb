@@ -17,72 +17,72 @@ const NEW: Bytes = Bytes::from_static(b"new");
 #[tokio::test]
 async fn incompatible_layouts_never_reinterpret_data() -> TestResult {
     let store = Arc::new(InMemory::new());
-    let legacy = Db::open("legacy", store.clone()).await?;
+    let legacy = RawDb::open("legacy", store.clone()).await?;
     legacy.put([0; 8], b"raw").await?;
     legacy.close().await?;
-    assert!(Cell::open("legacy", store.clone()).await.is_err());
+    assert!(Db::open("legacy", store.clone()).await.is_err());
     let path = "days";
-    let cell = Cell::open(path, store.clone()).await?;
-    assert_eq!(cell.main().namespace_id(), 0);
-    assert_eq!(cell.namespace(42).id.as_ref().len(), 16);
+    let db = Db::open(path, store.clone()).await?;
+    assert_eq!(db.main().namespace_id(), 0);
+    assert_eq!(db.namespace(42).id.as_ref().len(), 16);
     assert_eq!(
-        cell.namespace(42).id.as_ref(),
-        cell.namespace(42).segment(0).id.as_ref()
+        db.namespace(42).id.as_ref(),
+        db.namespace(42).segment(0).id.as_ref()
     );
-    assert_ne!(cell.main().id.as_ref(), cell.main().segment(1).id.as_ref());
-    let mut b = cell.namespace(MAX).batch();
+    assert_ne!(db.main().id.as_ref(), db.main().segment(1).id.as_ref());
+    let mut b = db.namespace(MAX).batch();
     b.put(b"", OLD)?;
     b.put(&[255; 33], NEW)?;
     b.select_segment(MAX);
     b.put(b"", NEW)?;
     let h = b.commit().await?;
     // Treating another namespace's complete physical key as a suffix cannot escape main.
-    let forged = cell.namespace(MAX).id;
-    cell.main().put(forged.as_ref(), NEW).await?;
-    cell.flush().await?;
+    let forged = db.namespace(MAX).id;
+    db.main().put(forged.as_ref(), NEW).await?;
+    db.flush().await?;
     h.await_durable().await?;
-    assert!(cell
+    assert!(db
         .dangerously_get_raw_db_handle()
         .manifest()
         .all_sst_views()
         .next()
         .is_none());
-    cell.inner
+    db.inner
         .close_with_options(CloseOptions::default().with_flush_type(None))
         .await?;
-    assert!(Db::open(path, store.clone()).await.is_err());
-    assert!(DbReader::builder(path, store.clone())
+    assert!(RawDb::open(path, store.clone()).await.is_err());
+    assert!(RawDbReader::builder(path, store.clone())
         .build()
         .await
         .is_err());
-    assert!(Db::builder(path, store.clone())
+    assert!(RawDb::builder(path, store.clone())
         .with_segment_extractor(Arc::new(Routing))
         .build()
         .await
         .is_err());
-    let cell = Db::builder(path, store.clone()).build_cell().await?;
-    assert_eq!(cell.main().get(forged.as_ref()).await?, Some(NEW));
-    cell.main().delete(forged.as_ref()).await?;
-    assert!(cell.main().scan(..).await?.next().await?.is_none());
-    assert_eq!(cell.namespace(MAX).get(b"").await?, Some(OLD));
-    assert_eq!(cell.namespace(MAX).segment(MAX).get(b"").await?, Some(NEW));
-    cell.namespace(MAX).segment(255).put(b"", OLD).await?;
-    assert_eq!(cell.namespace(MAX).segment(255).get(b"").await?, Some(OLD));
+    let db = Db::builder(path, store.clone()).build().await?;
+    assert_eq!(db.main().get(forged.as_ref()).await?, Some(NEW));
+    db.main().delete(forged.as_ref()).await?;
+    assert!(db.main().scan(..).await?.next().await?.is_none());
+    assert_eq!(db.namespace(MAX).get(b"").await?, Some(OLD));
+    assert_eq!(db.namespace(MAX).segment(MAX).get(b"").await?, Some(NEW));
+    db.namespace(MAX).segment(255).put(b"", OLD).await?;
+    assert_eq!(db.namespace(MAX).segment(255).get(b"").await?, Some(OLD));
     let options = ScanOptions::default().with_order(IterationOrder::Descending);
-    let mut rows = cell.namespace(MAX).scan_with_options(.., &options).await?;
+    let mut rows = db.namespace(MAX).scan_with_options(.., &options).await?;
     assert_eq!(rows.next().await?.unwrap().key.as_ref(), &[255; 33]);
     assert!(rows.next().await?.unwrap().key.is_empty());
     assert!(rows.next().await?.is_none());
-    cell.close().await?;
+    db.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn all_segments_share_one_pin_and_transaction() -> TestResult {
-    let cell = Db::builder("pin", Arc::new(InMemory::new()))
-        .build_cell()
+    let db = Db::builder("pin", Arc::new(InMemory::new()))
+        .build()
         .await?;
-    let ns = cell.namespace(1);
+    let ns = db.namespace(1);
     let mut batch = ns.batch();
     for day in [0, 1, MAX] {
         batch.select_segment(day);
@@ -91,7 +91,7 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     batch.commit().await?;
     let mut snapshot = ns.snapshot()?;
     let mut tx = ns.begin(IsolationLevel::SerializableSnapshot)?;
-    let mut other = cell.namespace(2).begin(IsolationLevel::Snapshot)?;
+    let mut other = db.namespace(2).begin(IsolationLevel::Snapshot)?;
     let conflict = ns.segment(MAX).begin(IsolationLevel::Snapshot)?;
     for day in [0, 1, MAX] {
         tx.select_segment(day);
@@ -104,24 +104,24 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     tx.commit().await?;
     other.commit().await?;
     assert!(conflict.commit().await.is_err());
-    let last = cell.inner.last_committed_seq();
-    let scopes = cell.inner.inner.flush_retention(last).scopes.unwrap();
+    let last = db.inner.last_committed_seq();
+    let scopes = db.inner.inner.flush_retention(last).scopes.unwrap();
     let mut cursor = 0;
     for day in [0, 1, MAX] {
         for id in [0, 1, 2, MAX] {
-            let prefix = cell.namespace(id).segment(day).id;
+            let prefix = db.namespace(id).segment(day).id;
             assert_eq!(
                 scopes.boundary(prefix.as_ref(), &mut cursor),
                 if id == 1 { snapshot.seq() } else { last }
             );
         }
     }
-    cell.inner
+    db.inner
         .flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
         .await?;
-    let manifest = cell.inner.manifest();
+    let manifest = db.inner.manifest();
     assert!(manifest.l0().is_empty());
     assert_eq!(manifest.segments().len(), 3);
     for day in [0, 1, MAX] {
@@ -132,11 +132,11 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
     }
     let mut scan = snapshot.scan(..).await?;
     drop(snapshot);
-    assert!(cell.inner.inner.snapshot_manager.min_active_seq().is_some());
+    assert!(db.inner.inner.snapshot_manager.min_active_seq().is_some());
     assert_eq!(scan.next().await?.unwrap().value, OLD);
     drop(scan);
-    assert!(cell.inner.inner.snapshot_manager.min_active_seq().is_none());
-    cell.close().await?;
+    assert!(db.inner.inner.snapshot_manager.min_active_seq().is_none());
+    db.close().await?;
     Ok(())
 }
 
@@ -144,22 +144,22 @@ async fn all_segments_share_one_pin_and_transaction() -> TestResult {
 async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> TestResult {
     for days in [&[0][..], &[0, 7, 256, MAX][..]] {
         let store = Arc::new(InMemory::new());
-        let cell = Db::builder("src", store.clone()).build_cell().await?;
+        let db = Db::builder("src", store.clone()).build().await?;
         for &day in days {
             for id in [0, 1, MAX] {
-                cell.namespace(id).segment(day).put(b"", OLD).await?;
+                db.namespace(id).segment(day).put(b"", OLD).await?;
             }
         }
         let token = Uuid::new_v4();
-        let ns = cell.namespace(MAX);
+        let ns = db.namespace(MAX);
         let last_day = *days.last().unwrap();
         let cut = ns
             .segment(last_day)
             .checkpoint_with_token(token, None)
             .await?;
         assert_eq!(ns.checkpoint_id(token), cut.id);
-        assert_ne!(cell.main().checkpoint_id(token), cut.id);
-        assert_eq!(cell.inner.manifest().last_l0_seq(), 0);
+        assert_ne!(db.main().checkpoint_id(token), cut.id);
+        assert_eq!(db.inner.manifest().last_l0_seq(), 0);
         for &day in days {
             ns.segment(day).delete(b"").await?;
         }
@@ -167,7 +167,7 @@ async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> Test
         assert_eq!(cut.manifest_id, retry.manifest_id);
         let reader = DbReader::builder("src", store.clone())
             .with_reader_mode(DbReaderMode::Checkpoint(cut.id))
-            .build_cell()
+            .build()
             .await?;
         let mut snap = reader.namespace(MAX).snapshot().await?;
         for &day in days {
@@ -190,7 +190,7 @@ async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> Test
             .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint("src", cut.id))
             .build()
             .await?;
-        let fork = Db::builder("fork", store.clone()).build_cell().await?;
+        let fork = Db::builder("fork", store.clone()).build().await?;
         for &day in days {
             assert_eq!(fork.namespace(MAX).segment(day).get(b"").await?, Some(OLD));
             assert!(fork.main().segment(day).get(b"").await?.is_none());
@@ -198,7 +198,7 @@ async fn checkpoint_reader_and_writable_clone_cover_only_one_namespace() -> Test
             assert!(ns.segment(day).get(b"").await?.is_none());
         }
         fork.close().await?;
-        cell.close().await?;
+        db.close().await?;
     }
     Ok(())
 }
@@ -223,54 +223,54 @@ async fn mixed_spill_keeps_all_segments_and_drains_to_distinct_trees() -> TestRe
         ..Default::default()
     };
     let wal = Arc::new(InMemory::new());
-    let cell = Db::builder("flat", store.clone())
+    let db = Db::builder("flat", store.clone())
         .with_wal_object_store(wal.clone())
         .with_settings(settings.clone())
-        .build_cell()
+        .build()
         .await?;
     store.put_opts_gate.close();
-    cell.main().put(b"", OLD).await?;
-    let snapshot = cell.main().snapshot()?;
-    cell.main().put(b"", NEW).await?;
+    db.main().put(b"", OLD).await?;
+    let snapshot = db.main().snapshot()?;
+    db.main().put(b"", NEW).await?;
     timeout(Duration::from_secs(10), async {
         for i in 0..80u32 {
-            let h = cell
+            let h = db
                 .namespace(MAX)
                 .segment((i % 2) as u64)
                 .put(&i.to_be_bytes(), Bytes::from(vec![i as u8; 4096]))
                 .await?;
-            cell.flush().await?;
+            db.flush().await?;
             h.await_durable().await?;
         }
         Ok::<_, Error>(())
     })
     .await??;
-    assert!(cell.inner.spill_stats().unwrap().pending >= 3);
+    assert!(db.inner.spill_stats().unwrap().pending >= 3);
     assert_eq!(snapshot.get(b"").await?, Some(OLD));
-    assert_eq!(cell.main().get(b"").await?, Some(NEW));
+    assert_eq!(db.main().get(b"").await?, Some(NEW));
     assert_eq!(
-        cell.namespace(MAX)
+        db.namespace(MAX)
             .segment(1)
             .get(1u32.to_be_bytes())
             .await?
             .unwrap()[0],
         1
     );
-    assert!(cell.main().get(1u32.to_be_bytes()).await?.is_none());
+    assert!(db.main().get(1u32.to_be_bytes()).await?.is_none());
     store.put_opts_gate.release();
-    cell.inner
+    db.inner
         .flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
         .await?;
-    assert_eq!(cell.inner.spill_stats().unwrap().pending, 0);
+    assert_eq!(db.inner.spill_stats().unwrap().pending, 0);
     assert_eq!(snapshot.get(b"").await?, Some(OLD));
     drop(snapshot);
-    cell.close().await?;
+    db.close().await?;
     let reopened = Db::builder("flat", store)
         .with_wal_object_store(wal)
         .with_settings(settings)
-        .build_cell()
+        .build()
         .await?;
     assert_eq!(reopened.inner.manifest().segments().len(), 2);
     for i in 0..80u32 {
@@ -289,7 +289,7 @@ async fn mixed_spill_keeps_all_segments_and_drains_to_distinct_trees() -> TestRe
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
     let store = Arc::new(InMemory::new());
-    let cell = Db::builder("compact", store.clone())
+    let db = Db::builder("compact", store.clone())
         .with_settings(Settings {
             compactor_options: Some(crate::config::CompactorOptions {
                 quiet_embedded: true,
@@ -298,12 +298,12 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
             }),
             ..Default::default()
         })
-        .build_cell()
+        .build()
         .await?;
     let mut pin = None;
     for round in 0..4 {
         for id in [0, 1, MAX] {
-            let mut batch = cell.namespace(id).batch();
+            let mut batch = db.namespace(id).batch();
             for day in [0, 1, MAX] {
                 batch.select_segment(day);
                 batch.put(b"k", Bytes::from(vec![round; 4096]))?;
@@ -311,9 +311,9 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
             batch.commit().await?;
         }
         if round == 0 {
-            pin = Some(cell.namespace(1).snapshot()?);
+            pin = Some(db.namespace(1).snapshot()?);
         }
-        cell.inner
+        db.inner
             .flush_with_options(FlushOptions {
                 flush_type: FlushType::MemTable,
             })
@@ -335,23 +335,20 @@ async fn one_snapshot_survives_compaction_in_each_segment() -> TestResult {
         Ok::<(), Box<dyn std::error::Error>>(())
     })
     .await??;
-    cell.inner.refresh_manifest().await?;
+    db.inner.refresh_manifest().await?;
     let mut pin = pin.unwrap();
     for day in [0, 1, MAX] {
         pin.select_segment(day);
         assert_eq!(pin.get(b"k").await?.unwrap()[0], 0);
-        assert_eq!(
-            cell.namespace(1).segment(day).get(b"k").await?.unwrap()[0],
-            3
-        );
+        assert_eq!(db.namespace(1).segment(day).get(b"k").await?.unwrap()[0], 3);
     }
     drop(pin);
-    cell.close().await?;
+    db.close().await?;
     Ok(())
 }
 
 #[test]
-fn cell_keys_start_with_two_big_endian_u64s() {
+fn namespace_keys_start_with_two_big_endian_u64s() {
     let namespace = 0x0102_0304_0506_0708;
     let mut id = NamespacePrefix::new(namespace);
     let mut previous = None;
@@ -398,12 +395,12 @@ fn cell_keys_start_with_two_big_endian_u64s() {
 }
 
 #[tokio::test]
-async fn readers_and_writers_reject_variable_width_cells_before_replay() -> TestResult {
+async fn readers_and_writers_reject_variable_width_databases_before_replay() -> TestResult {
     use crate::manifest::store::{ManifestStore, StoredManifest};
     use crate::manifest::ManifestCore;
     use slatedb_common::clock::DefaultSystemClock;
 
-    // An old cell can have only WAL entries and no segment boundaries to check.
+    // An old database can have only WAL entries and no segment boundaries to check.
     let store = Arc::new(InMemory::new());
     let path = Path::from("variable");
     let manifests = Arc::new(ManifestStore::new(&path, store.clone()));
@@ -412,12 +409,14 @@ async fn readers_and_writers_reject_variable_width_cells_before_replay() -> Test
     StoredManifest::create_new_db(manifests, core, Arc::new(DefaultSystemClock::new())).await?;
     for result in [
         DbReader::builder(path.clone(), store.clone())
-            .build_cell()
+            .build()
             .await
             .err(),
-        Cell::open(path, store).await.err(),
+        Db::open(path, store).await.err(),
     ] {
-        let error = result.expect("opened a variable-width cell").to_string();
+        let error = result
+            .expect("opened a variable-width database")
+            .to_string();
         assert!(error.contains("slatedb.namespace.v2"), "{error}");
         assert!(error.contains("slatedb.namespace.v3"), "{error}");
     }
@@ -429,7 +428,7 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
     let store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
         InMemory::new(),
     )));
-    let cell = Db::builder("race", store.clone())
+    let db = Db::builder("race", store.clone())
         .with_settings(Settings {
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(600),
@@ -437,19 +436,19 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
             garbage_collector_options: None,
             ..Default::default()
         })
-        .build_cell()
+        .build()
         .await?;
-    let ns = cell.namespace(7);
+    let ns = db.namespace(7);
     for day in [0, 255] {
         ns.segment(day).put(b"key", NEW).await?;
-        cell.main().segment(day).put(b"key", NEW).await?;
+        db.main().segment(day).put(b"key", NEW).await?;
     }
-    cell.inner
+    db.inner
         .flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
         .await?;
-    let base = cell.inner.manifest().last_l0_seq();
+    let base = db.inner.manifest().last_l0_seq();
     let write = async |v: Bytes| -> Result<(), Error> {
         let mut b = ns.batch();
         for day in [0, 255, 256, MAX] {
@@ -460,8 +459,8 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
         Ok(())
     };
     write(OLD).await?;
-    cell.main().segment(33).put(b"key", NEW).await?;
-    cell.flush().await?;
+    db.main().segment(33).put(b"key", NEW).await?;
+    db.flush().await?;
     let gate = &store.put_opts_gate;
     let n = gate.arrivals();
     gate.close();
@@ -476,14 +475,14 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
     })
     .await?;
     changed?;
-    assert_eq!(cell.inner.manifest().last_l0_seq(), base);
+    assert_eq!(db.inner.manifest().last_l0_seq(), base);
     let cut = cut?;
-    let view = cell.inner.checkpoint_state(cut.id).await?;
+    let view = db.inner.checkpoint_state(cut.id).await?;
     assert_eq!(view.manifest().segments().len(), 4);
-    assert_eq!(cell.inner.manifest().checkpoints().len(), 1);
+    assert_eq!(db.inner.manifest().checkpoints().len(), 1);
     let reader = DbReader::builder("race", store)
         .with_reader_mode(DbReaderMode::Checkpoint(cut.id))
-        .build_cell()
+        .build()
         .await?;
     for day in [0, 255, 256, MAX] {
         assert_eq!(
@@ -494,7 +493,7 @@ async fn checkpoint_spans_published_and_pending_trees_at_one_sequence() -> TestR
         assert_eq!(ns.segment(day).get(b"key").await?, Some(NEW));
     }
     reader.close().await?;
-    cell.close().await?;
+    db.close().await?;
     Ok(())
 }
 
@@ -511,7 +510,7 @@ async fn parallel_uploads_share_slots_and_publish_only_complete_checkpoints() ->
             garbage_collector_options: None,
             ..Default::default()
         })
-        .build_cell()
+        .build()
         .await?;
     let ns = db.namespace(1);
     for segment in [0, 1, 2, MAX] {
@@ -551,7 +550,7 @@ async fn parallel_uploads_share_slots_and_publish_only_complete_checkpoints() ->
     .await??;
     let reader = DbReader::builder("parallel", store)
         .with_reader_mode(DbReaderMode::Checkpoint(saved.id))
-        .build_cell()
+        .build()
         .await?;
     for segment in [0, 1, 2, MAX] {
         assert_eq!(

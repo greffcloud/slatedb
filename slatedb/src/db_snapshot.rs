@@ -53,7 +53,7 @@ impl DbSnapshot {
     /// Creates a snapshot at `seq`, retained by this snapshot.
     ///
     /// `seq` must be at or above [`Self::seq`] and at or below
-    /// [`Db::last_committed_seq`](crate::Db::last_committed_seq). Because this snapshot retains
+    /// [`Db::last_committed_seq`](crate::RawDb::last_committed_seq). Because this snapshot retains
     /// versions at or above [`Self::seq`], the derived snapshot retains `seq` after this snapshot
     /// drops.
     pub fn at_seq(&self, seq: u64) -> Result<Arc<Self>, crate::Error> {
@@ -307,7 +307,7 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::object_store::ObjectStore;
     use crate::oracle::Oracle;
-    use crate::{Db, Error};
+    use crate::{Error, RawDb as Db};
     use bytes::Bytes;
     use fail_parallel::FailPointRegistry;
     use std::future::Future;

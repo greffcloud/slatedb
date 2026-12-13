@@ -21,7 +21,7 @@ use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{
     CompactorOptions, DurabilityLevel, FlushOptions, FlushType, ScanOptions, Settings,
 };
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::Runtime;
 

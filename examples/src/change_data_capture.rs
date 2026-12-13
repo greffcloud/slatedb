@@ -1,7 +1,7 @@
 use slatedb::config::{FlushOptions, FlushType};
 use slatedb::object_store::{memory::InMemory, path::Path};
 use slatedb::wal::{SlateDbWalReaderBuilder, WalReader as _, WalRows};
-use slatedb::{Db, RowEntry, ValueDeletable};
+use slatedb::{RawDb as Db, RowEntry, ValueDeletable};
 use std::sync::Arc;
 
 #[tokio::main]

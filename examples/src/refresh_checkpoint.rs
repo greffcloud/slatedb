@@ -1,7 +1,7 @@
 use slatedb::admin::AdminBuilder;
 use slatedb::config::CheckpointOptions;
 use slatedb::object_store::memory::InMemory;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::{sync::Arc, time::Duration};
 
 #[tokio::main]

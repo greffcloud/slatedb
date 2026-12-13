@@ -4,7 +4,7 @@ use bytes::Bytes;
 use slatedb::{
     config::{FlushOptions, FlushType},
     object_store::memory::InMemory,
-    Db, Settings, WriteBatch,
+    Db, RawDb, Settings, WriteBatch,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -18,7 +18,7 @@ enum Layout {
 }
 
 async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Result<()> {
-    let builder = Db::builder("bench", Arc::new(InMemory::new())).with_settings(Settings {
+    let settings = Settings {
         compression_codec: None,
         flush_interval: None,
         compactor_options: None,
@@ -26,15 +26,22 @@ async fn trial(mode: Layout, namespaces: usize, size: usize, keys: usize) -> Res
         l0_sst_size_bytes: 128 << 20,
         max_unflushed_bytes: 256 << 20,
         ..Default::default()
-    });
+    };
+    let store = Arc::new(InMemory::new());
     let old;
-    let cell;
+    let scoped;
     let (db, owner) = if mode == Layout::Legacy {
-        old = builder.build().await?;
+        old = RawDb::builder("bench", store)
+            .with_settings(settings)
+            .build()
+            .await?;
         (&old, None)
     } else {
-        cell = builder.build_cell().await?;
-        (cell.dangerously_get_raw_db_handle(), Some(&cell))
+        scoped = Db::builder("bench", store)
+            .with_settings(settings)
+            .build()
+            .await?;
+        (scoped.dangerously_get_raw_db_handle(), Some(&scoped))
     };
     let ids = (0..namespaces as u64)
         .map(|id| {

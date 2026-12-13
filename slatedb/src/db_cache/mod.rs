@@ -99,7 +99,7 @@ impl CacheFetch {
 ///
 /// ```
 /// use async_trait::async_trait;
-/// use slatedb::{Db, Error};
+/// use slatedb::{RawDb as Db, Error};
 /// use slatedb::db_cache::{DbCache, CachedEntry, CachedKey};
 /// use slatedb::object_store::memory::InMemory;
 /// use std::collections::HashMap;

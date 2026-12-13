@@ -109,7 +109,7 @@ impl WriterManifest {
     }
 
     /// Whether this manifest was pre-claimed ahead of cutover via
-    /// [`crate::DbBuilder::with_preclaimed_manifest`].
+    /// [`crate::RawDbBuilder::with_preclaimed_manifest`].
     pub fn is_preclaimed(&self) -> bool {
         self.preclaimed
     }

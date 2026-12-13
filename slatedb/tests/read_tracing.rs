@@ -13,7 +13,7 @@ use slatedb::config::{
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
-use slatedb::{CompactorBuilder, Db, MergeOperator, MergeOperatorError};
+use slatedb::{CompactorBuilder, MergeOperator, MergeOperatorError, RawDb as Db};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};

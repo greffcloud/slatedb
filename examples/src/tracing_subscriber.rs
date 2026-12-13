@@ -1,4 +1,4 @@
-use slatedb::{bytes::Bytes, object_store::memory::InMemory, Db};
+use slatedb::{bytes::Bytes, object_store::memory::InMemory, RawDb as Db};
 use std::sync::Arc;
 
 #[tokio::main]

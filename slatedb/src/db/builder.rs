@@ -8,7 +8,7 @@
 //! Basic usage of the `DbBuilder` struct:
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;
 //!
@@ -25,7 +25,7 @@
 //! Example with custom settings:
 //!
 //! ```
-//! use slatedb::{Db, config::Settings, Error};
+//! use slatedb::{RawDb as Db, config::Settings, Error};
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;
 //!
@@ -46,7 +46,7 @@
 //! Example with a custom block cache:
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::db_cache::foyer::FoyerCache;
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;
@@ -65,7 +65,7 @@
 //! Example with a custom clock:
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::object_store::memory::InMemory;
 //! use slatedb_common::clock::DefaultSystemClock;
 //! use std::sync::Arc;
@@ -85,7 +85,7 @@
 //! Example with a custom SST block size:
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::config::SstBlockSize;
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;
@@ -271,7 +271,8 @@ impl PreparedWriterManifest {
 ///
 /// This builder provides a fluent API for configuring and opening a SlateDB database.
 /// It separates the concerns of configuration options (settings) and components.
-pub struct DbBuilder<P: Into<Path>> {
+pub struct DbBuilder<P: Into<Path>, Output> {
+    output: std::marker::PhantomData<fn() -> Output>,
     path: P,
     settings: Settings,
     main_object_store: Arc<dyn ObjectStore>,
@@ -305,7 +306,7 @@ pub struct DbBuilder<P: Into<Path>> {
     skip_post_replay_manifest_refresh: bool,
 }
 
-impl<P: Into<Path>> DbBuilder<P> {
+impl<P: Into<Path>, Output> DbBuilder<P, Output> {
     /// Creates a new builder for a database at the given path.
     ///
     /// `main_object_store` may be any [`ObjectStore`], including a wrapper
@@ -314,6 +315,7 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// raw backend to serve compacted SST reads from local disk.
     pub fn new(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
+            output: std::marker::PhantomData,
             path,
             main_object_store,
             settings: Settings::default(),
@@ -376,22 +378,6 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
-    /// Set the segment extractor (RFC-0024). When configured, every
-    /// write is routed through the extractor and the database tracks
-    /// per-segment LSM state. The extractor must be configured at
-    /// database creation time and remain configured thereafter. Its name
-    /// must remain stable; its implementation may evolve only if it preserves
-    /// routing for all existing key schemas and keeps segment prefixes across
-    /// schema versions an antichain (no prefix may be a proper prefix of
-    /// another).
-    pub fn with_segment_extractor(
-        mut self,
-        extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
-    ) -> Self {
-        self.segment_extractor = Some(extractor);
-        self
-    }
-
     /// Adjust the freeze threshold to leave room for writes during L0 uploads.
     ///
     /// This option defaults to false. Start with the smaller of the L0 target and a
@@ -440,7 +426,7 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// [`slatedb::db_cache::SplitCache`] is used by default.
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
-    /// multiple `Db`/`DbReader` instances, and [`Db::close`](crate::Db::close) will *not*
+    /// multiple `Db`/`DbReader` instances, and [`Db::close`](crate::RawDb::close) will *not*
     /// close it. Call [`DbCache::close`] yourself after closing every database that uses it.
     ///
     /// `db_cache_id` isolates this database's entries from any other `Db`/`DbReader` sharing
@@ -704,27 +690,43 @@ impl<P: Into<Path>> DbBuilder<P> {
         self.skip_post_replay_manifest_refresh = skip;
         self
     }
+}
 
-    /// Open a cell. Hand out only authorized namespace handles.
-    pub async fn build_cell(self) -> Result<crate::Cell<Db>, crate::Error> {
-        if self.segment_extractor.is_some() {
-            return Err(crate::Error::invalid(
-                "a cell controls segment routing".into(),
-            ));
-        }
-        let db = self
-            .with_segment_extractor(Arc::new(crate::namespace::Routing))
-            .build_inner()
-            .await?;
-        Ok(crate::Cell::new(db))
+impl<P: Into<Path>> DbBuilder<P, crate::Db> {
+    /// Open the database with fixed segment and namespace routing.
+    pub async fn build(mut self) -> Result<crate::Db, crate::Error> {
+        self.segment_extractor = Some(Arc::new(crate::namespace::Routing));
+        Ok(crate::Db {
+            inner: self.build_inner().await?,
+        })
+    }
+}
+
+impl<P: Into<Path>> DbBuilder<P, Db> {
+    /// Set the segment extractor (RFC-0024). When configured, every
+    /// write is routed through the extractor and the database tracks
+    /// per-segment LSM state. The extractor must be configured at
+    /// database creation time and remain configured thereafter. Its name
+    /// must remain stable; its implementation may evolve only if it preserves
+    /// routing for all existing key schemas and keeps segment prefixes across
+    /// schema versions an antichain (no prefix may be a proper prefix of
+    /// another).
+    pub fn with_segment_extractor(
+        mut self,
+        extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
+    ) -> Self {
+        self.segment_extractor = Some(extractor);
+        self
     }
 
-    /// Builds and opens the database.
+    /// Open the database with physical keys and optional custom routing.
     pub async fn build(self) -> Result<Db, crate::Error> {
         crate::namespace::check_custom_extractor(self.segment_extractor.as_deref())?;
         self.build_inner().await
     }
+}
 
+impl<P: Into<Path>, Output> DbBuilder<P, Output> {
     async fn build_inner(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
         let routing = self.segment_extractor.clone();
@@ -2303,7 +2305,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
 /// Basic usage:
 ///
 /// ```
-/// use slatedb::{Db, DbReader, Error};
+/// use slatedb::{RawDb as Db, RawDbReader as DbReader, Error};
 /// use slatedb::object_store::{ObjectStore, memory::InMemory};
 /// use std::sync::Arc;
 ///
@@ -2324,7 +2326,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
 /// With custom options:
 ///
 /// ```
-/// use slatedb::{Db, DbReader, config::DbReaderOptions, Error};
+/// use slatedb::{RawDb as Db, RawDbReader as DbReader, config::DbReaderOptions, Error};
 /// use slatedb::object_store::{ObjectStore, memory::InMemory};
 /// use std::sync::Arc;
 ///
@@ -2345,7 +2347,8 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
 ///     Ok(())
 /// }
 /// ```
-pub struct DbReaderBuilder<P: Into<Path>> {
+pub struct DbReaderBuilder<P: Into<Path>, Output> {
+    output: std::marker::PhantomData<fn() -> Output>,
     path: P,
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
@@ -2366,10 +2369,11 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     checkpoint_state: Option<crate::checkpoint::CheckpointState>,
 }
 
-impl<P: Into<Path>> DbReaderBuilder<P> {
+impl<P: Into<Path>, Output> DbReaderBuilder<P, Output> {
     /// Creates a new DbReaderBuilder with the given path and object store.
     pub fn new(path: P, object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
+            output: std::marker::PhantomData,
             path,
             object_store,
             wal_object_store: None,
@@ -2395,9 +2399,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self
     }
 
-    /// Opens the reader on a checkpoint that a [`crate::Db`] in this process holds in memory.
+    /// Opens the reader on a checkpoint that a [`crate::RawDb`] in this process holds in memory.
     ///
-    /// Get `state` from [`crate::Db::checkpoint_state`]. This call sets the reader mode to
+    /// Get `state` from [`crate::RawDb::checkpoint_state`]. This call sets the reader mode to
     /// [`DbReaderMode::Checkpoint`] for the checkpoint in `state`. [`Self::build`] then reads no
     /// manifest from object storage. If a later [`Self::with_reader_mode`] call selects another
     /// mode, `build` ignores `state`.
@@ -2429,18 +2433,6 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self
     }
 
-    /// Sets the segment extractor (RFC-0024). When configured, the reader
-    /// re-derives each WAL-replayed entry's segment prefix so that in-memory
-    /// segments are reported via [`DbReader::subscribe`]. Must match the
-    /// extractor the database was created with.
-    pub fn with_segment_extractor(
-        mut self,
-        extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
-    ) -> Self {
-        self.segment_extractor = Some(extractor);
-        self
-    }
-
     /// Sets the options to use for the reader.
     pub fn with_options(mut self, options: DbReaderOptions) -> Self {
         self.options = options;
@@ -2453,7 +2445,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     /// [`slatedb::db_cache::SplitCache`] is used by default.
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
-    /// multiple `Db`/`DbReader` instances, and [`DbReader::close`](crate::DbReader::close)
+    /// multiple `Db`/`DbReader` instances, and [`DbReader::close`](crate::RawDbReader::close)
     /// will *not* close it. Call [`DbCache::close`] yourself after closing every database
     /// that uses it.
     ///
@@ -2539,27 +2531,39 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self.write_observer = Some(observer);
         self
     }
+}
 
-    /// Open a cell. Hand out only authorized namespace handles.
-    pub async fn build_cell(self) -> Result<crate::Cell<DbReader>, crate::Error> {
-        if self.segment_extractor.is_some() {
-            return Err(crate::Error::invalid(
-                "a cell controls segment routing".into(),
-            ));
-        }
-        let db = self
-            .with_segment_extractor(Arc::new(crate::namespace::Routing))
-            .build_inner()
-            .await?;
-        Ok(crate::Cell::new(db))
+impl<P: Into<Path>> DbReaderBuilder<P, crate::DbReader> {
+    /// Open the database with fixed segment and namespace routing.
+    pub async fn build(mut self) -> Result<crate::DbReader, crate::Error> {
+        self.segment_extractor = Some(Arc::new(crate::namespace::Routing));
+        Ok(crate::DbReader {
+            inner: self.build_inner().await?,
+        })
+    }
+}
+
+impl<P: Into<Path>> DbReaderBuilder<P, DbReader> {
+    /// Sets the segment extractor (RFC-0024). When configured, the reader
+    /// re-derives each WAL-replayed entry's segment prefix so that in-memory
+    /// segments are reported via [`DbReader::subscribe`]. Must match the
+    /// extractor the database was created with.
+    pub fn with_segment_extractor(
+        mut self,
+        extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
+    ) -> Self {
+        self.segment_extractor = Some(extractor);
+        self
     }
 
-    /// Builds and returns a DbReader instance.
+    /// Open the database with physical keys and optional custom routing.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
         crate::namespace::check_custom_extractor(self.segment_extractor.as_deref())?;
         self.build_inner().await
     }
+}
 
+impl<P: Into<Path>, Output> DbReaderBuilder<P, Output> {
     async fn build_inner(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
@@ -3093,7 +3097,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_expected_writer_epoch_returns_closed_fenced() {
-        let result = crate::Db::builder("epoch-mismatch", Arc::new(InMemory::new()))
+        let result = crate::RawDb::builder("epoch-mismatch", Arc::new(InMemory::new()))
             .with_epoch_claim(EpochClaim::ExpectCurrent(1))
             .build()
             .await;
@@ -3110,7 +3114,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let open = |epoch: u64| {
-            crate::Db::builder(path, object_store.clone())
+            crate::RawDb::builder(path, object_store.clone())
                 .with_epoch_claim(EpochClaim::AssignIfGreater(epoch))
                 .build()
         };
@@ -3162,7 +3166,7 @@ mod tests {
     async fn test_failed_writer_epoch_claim_does_not_init_wal_writer() {
         let path = "test_failed_writer_epoch_claim_does_not_init_wal_writer";
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder(path, object_store.clone())
+        let db = crate::RawDb::builder(path, object_store.clone())
             .with_epoch_claim(EpochClaim::AssignIfGreater(7))
             .build()
             .await
@@ -3171,7 +3175,7 @@ mod tests {
         // A writer that does not own the epoch must not fence the WAL.
         for epoch in [0, 3, 7] {
             let called = Arc::new(AtomicBool::new(false));
-            let result = crate::Db::builder(path, object_store.clone())
+            let result = crate::RawDb::builder(path, object_store.clone())
                 .with_epoch_claim(EpochClaim::AssignIfGreater(epoch))
                 .with_wal_writer(Box::new(RecordingWriterInit {
                     called: Arc::clone(&called),
@@ -3198,7 +3202,7 @@ mod tests {
     #[tokio::test]
     async fn test_db_builder_uses_custom_wal_writer_init() {
         let called = Arc::new(AtomicBool::new(false));
-        let db = crate::Db::builder(
+        let db = crate::RawDb::builder(
             "test_db_builder_uses_custom_wal_writer_init",
             Arc::new(InMemory::new()),
         )
@@ -3221,7 +3225,7 @@ mod tests {
     #[tokio::test]
     async fn test_db_builder_starts_gc_by_default() {
         let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
-        let db = crate::Db::builder(
+        let db = crate::RawDb::builder(
             "test_db_builder_starts_gc_by_default",
             Arc::new(InMemory::new()),
         )
@@ -3241,7 +3245,7 @@ mod tests {
     #[tokio::test]
     async fn test_db_builder_disables_gc_when_gc_options_are_none() {
         let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
-        let db = crate::Db::builder(
+        let db = crate::RawDb::builder(
             "test_db_builder_disables_gc_when_gc_options_are_none",
             Arc::new(InMemory::new()),
         )
@@ -3264,7 +3268,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_db_builder_rejects_zero_l0_flush_parallelism() {
-        let result = crate::Db::builder(
+        let result = crate::RawDb::builder(
             "test_db_builder_rejects_zero_l0_flush_parallelism",
             Arc::new(InMemory::new()),
         )
@@ -3290,7 +3294,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_db_builder_rejects_low_max_wal_flushes_before_l0_flush() {
-        let result = crate::Db::builder(
+        let result = crate::RawDb::builder(
             "test_db_builder_rejects_low_max_wal_flushes_before_l0_flush",
             Arc::new(InMemory::new()),
         )
@@ -3360,7 +3364,7 @@ mod tests {
         let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
         let path = "test_shared_recorder_registers_object_store_metrics_for_db_gc_and_compactor";
         let object_store = Arc::new(InMemory::new());
-        let db = crate::Db::builder(path, object_store.clone())
+        let db = crate::RawDb::builder(path, object_store.clone())
             .with_settings(Settings {
                 compactor_options: None,
                 garbage_collector_options: None,
@@ -3417,7 +3421,7 @@ mod tests {
         // `list` calls fail transiently
         let path = "test_compaction_worker_builder_uses_instrumented_retrying_object_store";
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder(path, inner.clone())
+        let db = crate::RawDb::builder(path, inner.clone())
             .with_settings(Settings {
                 compactor_options: None,
                 garbage_collector_options: None,
@@ -3474,7 +3478,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let db = background
             .block_on(
-                crate::Db::builder(
+                crate::RawDb::builder(
                     Path::from("test_write_runtime_serves_writes_and_close"),
                     object_store,
                 )
@@ -3501,7 +3505,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_runtime_defaults_to_the_build_runtime() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder(
+        let db = crate::RawDb::builder(
             Path::from("test_write_runtime_defaults_to_the_build_runtime"),
             object_store,
         )
@@ -3551,7 +3555,7 @@ mod tests {
         }
     }
 
-    async fn put_and_flush_l0(db: &crate::Db, key: &[u8]) {
+    async fn put_and_flush_l0(db: &crate::RawDb, key: &[u8]) {
         db.put(key, key).await.expect("failed to put");
         db.flush_with_options(crate::config::FlushOptions {
             flush_type: crate::config::FlushType::MemTable,
@@ -3561,7 +3565,7 @@ mod tests {
     }
 
     async fn write_l0(path: &str, object_store: Arc<dyn ObjectStore>, key: &[u8]) {
-        let db = crate::Db::builder(path, object_store)
+        let db = crate::RawDb::builder(path, object_store)
             .with_settings(no_background_tasks())
             .build()
             .await
@@ -3618,7 +3622,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("{context} did not compact the borrowed L0s"));
     }
 
-    async fn assert_chain_keys_readable(db: &crate::Db) {
+    async fn assert_chain_keys_readable(db: &crate::RawDb) {
         for key in [b"a", b"b", b"c"] {
             assert_eq!(
                 db.get(key).await.expect("failed to get").as_deref(),
@@ -3659,7 +3663,7 @@ mod tests {
                 ..CompactorOptions::default()
             })
             .with_scheduler_supplier(compact_all_three_l0s());
-        let db = crate::Db::builder(CHAIN_C, object_store.clone())
+        let db = crate::RawDb::builder(CHAIN_C, object_store.clone())
             .with_settings(Settings {
                 garbage_collector_options: None,
                 ..Settings::default()
@@ -3692,7 +3696,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         build_clone_chain(object_store.clone()).await;
 
-        let db = crate::Db::builder(CHAIN_C, object_store.clone())
+        let db = crate::RawDb::builder(CHAIN_C, object_store.clone())
             .with_settings(no_background_tasks())
             .build()
             .await
@@ -4067,7 +4071,7 @@ mod tests {
             manifest_poll_interval: Duration::from_secs(3600),
             ..Settings::default()
         };
-        let seed_db = crate::Db::builder(path, backing.clone())
+        let seed_db = crate::RawDb::builder(path, backing.clone())
             .with_settings(seed_settings.clone())
             .with_wal_writer(Box::new(RefreshingCustomWalInit))
             .build()
@@ -4085,7 +4089,7 @@ mod tests {
                 .with_current_caller(),
         );
         let t0 = tokio::time::Instant::now();
-        let baseline_db = crate::Db::builder(path, baseline_store.clone())
+        let baseline_db = crate::RawDb::builder(path, baseline_store.clone())
             .with_settings(seed_settings.clone())
             .with_wal_writer(Box::new(RefreshingCustomWalInit))
             .build()
@@ -4109,7 +4113,7 @@ mod tests {
         );
         fast_store.set_block_compactions(true);
         let t1 = tokio::time::Instant::now();
-        let fast_db = crate::Db::builder(path, fast_store.clone())
+        let fast_db = crate::RawDb::builder(path, fast_store.clone())
             .with_settings(seed_settings)
             .with_wal_writer(Box::new(RefreshingCustomWalInit))
             .with_deferred_compactor_init(true)
@@ -4190,7 +4194,7 @@ mod tests {
         };
 
         // 1. Fresh DB: open with deferred compactor init and close immediately.
-        let fresh_db = crate::Db::builder(path, backing.clone())
+        let fresh_db = crate::RawDb::builder(path, backing.clone())
             .with_settings(settings.clone())
             .with_deferred_compactor_init(true)
             .build()
@@ -4210,7 +4214,7 @@ mod tests {
 
         let db = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::Db::builder(path, gated_store.clone())
+            crate::RawDb::builder(path, gated_store.clone())
                 .with_settings(settings)
                 .with_deferred_compactor_init(true)
                 .build(),
@@ -4257,7 +4261,7 @@ mod tests {
         };
 
         // Seed an initial DB so `.manifest` and `.compactions` exist at compactor_epoch = 1.
-        let seed_db = crate::Db::builder(path, backing.clone())
+        let seed_db = crate::RawDb::builder(path, backing.clone())
             .with_settings(settings.clone())
             .build()
             .await
@@ -4273,7 +4277,7 @@ mod tests {
 
         let db = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::Db::builder(path, gated_store.clone())
+            crate::RawDb::builder(path, gated_store.clone())
                 .with_settings(settings)
                 .with_deferred_compactor_init(true)
                 .build(),
@@ -4368,7 +4372,7 @@ mod tests {
                 })),
             ));
 
-        let db = crate::Db::builder(path, backing.clone())
+        let db = crate::RawDb::builder(path, backing.clone())
             .with_settings(Settings {
                 garbage_collector_options: None,
                 ..Settings::default()
@@ -4404,7 +4408,7 @@ mod tests {
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
         // 1. Fresh uninitialized DB with a hint falls back cleanly to create_new_db.
-        let db1 = crate::Db::builder(path, backing.clone())
+        let db1 = crate::RawDb::builder(path, backing.clone())
             .with_settings(no_background_tasks())
             .with_manifest_id_hint(7)
             .build()
@@ -4423,7 +4427,7 @@ mod tests {
 
         // 2. Exact hint opens with parallel GET + empty list_with_offset (zero plain LISTs).
         let counting = Arc::new(CountingGatedStore::new(backing.clone()).with_current_caller());
-        let db2 = crate::Db::builder(path, counting.clone())
+        let db2 = crate::RawDb::builder(path, counting.clone())
             .with_settings(no_background_tasks())
             .with_manifest_id_hint(exact_hint)
             .build()
@@ -4493,7 +4497,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let db3 = crate::Db::builder(path, backing.clone())
+        let db3 = crate::RawDb::builder(path, backing.clone())
             .with_settings(no_background_tasks())
             .with_manifest_id_hint(stale_pinned_id)
             .build()
@@ -4518,7 +4522,7 @@ mod tests {
         let latest_id = db3.current_manifest_id();
 
         // 4. Future/missing hint falls back cleanly to standard try_load.
-        let db4 = crate::Db::builder(path, backing)
+        let db4 = crate::RawDb::builder(path, backing)
             .with_settings(no_background_tasks())
             .with_manifest_id_hint(latest_id + 500)
             .build()
@@ -4553,7 +4557,7 @@ mod tests {
             ..Settings::default()
         };
 
-        let db1 = crate::Db::builder(path, backing.clone())
+        let db1 = crate::RawDb::builder(path, backing.clone())
             .with_settings(settings.clone())
             .build()
             .await
@@ -4563,7 +4567,7 @@ mod tests {
             .unwrap();
 
         let counting = Arc::new(CountingGatedStore::new(backing.clone()));
-        let db2 = crate::Db::builder(path, counting.clone())
+        let db2 = crate::RawDb::builder(path, counting.clone())
             .with_settings(settings)
             .build()
             .await
@@ -4600,7 +4604,7 @@ mod tests {
             ..Settings::default()
         };
 
-        let db = crate::Db::builder(path, backing.clone())
+        let db = crate::RawDb::builder(path, backing.clone())
             .with_settings(settings)
             .build()
             .await
@@ -4669,7 +4673,7 @@ mod tests {
         // 1. Open `blue` with a separate WAL store (standing in for Quorum-WAL)
         //    and write pre-handoff keys.
         let blue_store = Arc::new(CountingGatedStore::new(main_backing.clone()));
-        let blue = crate::Db::builder(path, blue_store.clone())
+        let blue = crate::RawDb::builder(path, blue_store.clone())
             .with_wal_object_store(wal_backing.clone())
             .with_settings(settings.clone())
             .with_deferred_compactor_init(true)
@@ -4741,7 +4745,7 @@ mod tests {
         //    deferred compactor init, and skip_post_replay_manifest_refresh:
         //    ZERO manifest/compactions calls on the caller task during build!
         let green_store = Arc::new(CountingGatedStore::new(main_backing.clone()));
-        let green = crate::Db::builder(path, green_store.clone())
+        let green = crate::RawDb::builder(path, green_store.clone())
             .with_wal_object_store(wal_backing.clone())
             .with_settings(settings)
             .with_preclaimed_manifest(preclaimed)
@@ -4798,7 +4802,7 @@ mod tests {
 
         let path = "resume-aborted-handoff";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = crate::Db::builder(path, backing.clone())
+        let db = crate::RawDb::builder(path, backing.clone())
             .with_settings(Settings {
                 manifest_poll_interval: Duration::from_millis(20),
                 ..Settings::default()
@@ -4837,7 +4841,7 @@ mod tests {
 
         let path = "preclaimed-rogue-fence";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let blue = crate::Db::builder(path, backing.clone())
+        let blue = crate::RawDb::builder(path, backing.clone())
             .with_settings(Settings {
                 manifest_poll_interval: Duration::from_millis(20),
                 ..Settings::default()
@@ -4863,7 +4867,7 @@ mod tests {
         assert_eq!(preclaimed.writer_epoch(), 2);
 
         // Rogue writer steals epoch 3!
-        let rogue = crate::Db::builder(path, backing.clone())
+        let rogue = crate::RawDb::builder(path, backing.clone())
             .build()
             .await
             .unwrap();
@@ -4873,7 +4877,7 @@ mod tests {
         // If green opens with skip_post_replay_manifest_refresh=false, replay
         // immediately detects fencing; even with skip=true, refresh_manifest()
         // detects fencing immediately.
-        let green = crate::Db::builder(path, backing.clone())
+        let green = crate::RawDb::builder(path, backing.clone())
             .with_preclaimed_manifest(preclaimed)
             .with_skip_post_replay_manifest_refresh(true)
             .with_deferred_compactor_init(true)

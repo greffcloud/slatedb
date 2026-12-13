@@ -13,7 +13,7 @@
 //! ## Examples
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::db_cache::moka::MokaCache;
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;

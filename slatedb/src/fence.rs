@@ -181,7 +181,7 @@ mod tests {
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::utils::WatchableOnceCell;
     use crate::wal::slatedb::store::{WalFileId, WalTableStore};
-    use crate::{CloseReason, Db, ErrorKind, Settings};
+    use crate::{CloseReason, ErrorKind, RawDb as Db, Settings};
     use bytes::Bytes;
     use fail_parallel::{fail_point_channel, FailGuard, FailPointRegistry};
     use object_store::memory::InMemory;

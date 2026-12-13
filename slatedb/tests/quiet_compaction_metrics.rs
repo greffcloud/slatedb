@@ -8,7 +8,7 @@ use object_store::memory::InMemory;
 use parking_lot::Mutex;
 use slatedb::compactor::stats::{COMPACTOR_EPOCH, SSTS_WRITTEN, WORKER_ID_LABEL};
 use slatedb::config::{CompactorOptions, MetricLevel, Settings};
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use slatedb_common::metrics::{lookup_metric, DefaultMetricsRecorder};
 use slatedb_common::{utils::timeout, DefaultSystemClock};
 

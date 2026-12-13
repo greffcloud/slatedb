@@ -12,11 +12,11 @@ use slatedb::DbCacheManagerOps;
 /// Read-only database handle opened by [`crate::DbReaderBuilder`].
 #[derive(uniffi::Object)]
 pub struct DbReader {
-    inner: slatedb::DbReader,
+    inner: slatedb::RawDbReader,
 }
 
 impl DbReader {
-    pub(crate) fn new(inner: slatedb::DbReader) -> Self {
+    pub(crate) fn new(inner: slatedb::RawDbReader) -> Self {
         Self { inner }
     }
 }

@@ -1,6 +1,6 @@
 use slatedb::config::Settings;
 use slatedb::object_store::local::LocalFileSystem;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::sync::Arc;
 
 #[tokio::main]

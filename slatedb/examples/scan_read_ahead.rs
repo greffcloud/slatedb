@@ -61,7 +61,7 @@ use slatedb::object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
 };
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
-use slatedb::{CompactorBuilder, Db, IterationOrder, WriteBatch};
+use slatedb::{CompactorBuilder, IterationOrder, RawDb as Db, WriteBatch};
 
 /// The trees: a one-byte prefix and a row count. A row is an 11-byte key and a 200-byte value
 /// of which half compresses, so the trees hold about 1, 10 and 100 MiB.

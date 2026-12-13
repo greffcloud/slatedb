@@ -3,7 +3,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rand::{Rng, RngExt};
 use slatedb::config::DbReaderOptions;
-use slatedb::{DbReadOps, DbReader, Error};
+use slatedb::{DbReadOps, Error, RawDbReader as DbReader};
 use tracing::{debug, info, instrument};
 
 use crate::{Actor, ActorCtx};

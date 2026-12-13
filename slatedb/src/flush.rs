@@ -449,7 +449,7 @@ impl DbInner {
     /// Compute the retention boundary for a memtable ending at `last_seq`.
     ///
     /// With the WAL enabled, the L0 is published only after the WAL is
-    /// durable through `last_seq` (#1255). A [`crate::DbReader`] also raises
+    /// durable through `last_seq` (#1255). A [`crate::RawDbReader`] also raises
     /// its durable watermark to the manifest's `last_l0_seq`. A reader
     /// cannot therefore see this L0 with a durable watermark below `last_seq`.
     /// Use the greater of `last_seq` and the current durable watermark as
@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(db.manifest().l0()[0].sst.format_version, 2);
         assert_eq!(snapshot.get(b"a").await.unwrap().unwrap(), large);
         drop(snapshot);
-        let reader = crate::DbReader::builder(root, backing.clone())
+        let reader = crate::RawDbReader::builder(root, backing.clone())
             .build()
             .await
             .unwrap();

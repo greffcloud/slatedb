@@ -29,7 +29,7 @@ use std::ops::RangeBounds;
 /// # async fn run() -> Result<(), slatedb::Error> {
 /// #     use std::sync::Arc;
 /// #     use slatedb::object_store::memory::InMemory;
-///     use slatedb::Db;
+///     use slatedb::RawDb as Db;
 ///     use slatedb::WriteBatch;
 ///
 ///     let object_store = Arc::new(InMemory::new());

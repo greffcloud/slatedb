@@ -15,8 +15,8 @@ use slatedb::object_store::ObjectStore;
 use slatedb::prefix_extractor::{PrefixExtractor, PrefixTarget};
 use slatedb::write_observer::{KeyRange, WriteObserver};
 use slatedb::{
-    CompactorBuilder, Db, DbReader, DbReaderMode, ErrorKind, IsolationLevel, MergeOperator,
-    MergeOperatorError, RowEntry, ValueDeletable, WriteBatch,
+    CompactorBuilder, DbReaderMode, ErrorKind, IsolationLevel, MergeOperator, MergeOperatorError,
+    RawDb as Db, RawDbReader as DbReader, RowEntry, ValueDeletable, WriteBatch,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

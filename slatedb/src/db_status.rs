@@ -22,7 +22,7 @@ pub struct SegmentPrefix {
     pub prefix: Bytes,
 }
 
-/// Current status of the database, exposed via [`crate::Db::subscribe`].
+/// Current status of the database, exposed via [`crate::RawDb::subscribe`].
 ///
 /// Subscribers receive a [`tokio::sync::watch::Receiver<DbStatus>`] which
 /// always reflects the latest state. When the database is dropped the watch

@@ -2,7 +2,9 @@ use crate::admin::AdminBuilder;
 use crate::config::{CheckpointOptions, FlushOptions, FlushType, PutOptions, Ttl};
 use crate::object_store::{local::LocalFileSystem, memory::InMemory, ObjectStore};
 use crate::test_utils::{GatedObjectStore, StringConcatMergeOperator};
-use crate::{CloneSourceSpec, Db, DbReader, DbReaderMode, Settings, WriteBatch};
+use crate::{
+    CloneSourceSpec, DbReaderMode, RawDb as Db, RawDbReader as DbReader, Settings, WriteBatch,
+};
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;

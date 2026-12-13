@@ -396,7 +396,7 @@ impl Reader {
         .await
     }
 
-    /// See [`crate::Db::scan_prefix_by_recency`].
+    /// See [`crate::RawDb::scan_prefix_by_recency`].
     ///
     /// Builds a flat chain of per-source iterators newest-first so the
     /// outer [`RecencyIterator`] can drain them in order, lazily
@@ -2925,7 +2925,7 @@ mod tests {
     async fn point_reads_progress_without_block_task_executor() {
         use crate::config::{FlushOptions, FlushType};
         use crate::db_cache::test_utils::TestCache;
-        let db = crate::Db::builder("point-inline-get", Arc::new(InMemory::new()))
+        let db = crate::RawDb::builder("point-inline-get", Arc::new(InMemory::new()))
             .with_db_cache(Arc::new(TestCache::new()), 1)
             .build()
             .await

@@ -5,7 +5,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use object_store::memory::InMemory;
 use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{PutOptions, WriteOptions};
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 

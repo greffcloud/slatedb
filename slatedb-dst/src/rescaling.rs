@@ -44,7 +44,7 @@ use object_store::ObjectStore;
 use rand::Rng;
 use slatedb::admin::{AdminBuilder, CloneSourceSpec};
 use slatedb::config::DurabilityLevel;
-use slatedb::{Db, DbRand, DbReader};
+use slatedb::{DbRand, RawDb as Db, RawDbReader as DbReader};
 use slatedb_common::clock::{MockSystemClock, SystemClock};
 use tempfile::TempDir;
 use tokio::runtime::RngSeed;

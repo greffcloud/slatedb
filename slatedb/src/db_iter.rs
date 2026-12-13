@@ -492,7 +492,7 @@ where
     }
 }
 
-/// See [`crate::Db::scan_prefix_by_recency`] for the full contract.
+/// See [`crate::RawDb::scan_prefix_by_recency`] for the full contract.
 pub struct DbRecencyIterator {
     /// Sources not yet drained, from most recent to least recent.
     sources: VecDeque<RecencySource>,
@@ -525,7 +525,7 @@ impl DbRecencyIterator {
 
     /// Returns the next raw [`RowEntry`] in recency order, advancing to the
     /// next source when the current one is exhausted. Tombstones and merge
-    /// operands are not filtered. See [`crate::Db::scan_prefix_by_recency`]
+    /// operands are not filtered. See [`crate::RawDb::scan_prefix_by_recency`]
     /// for the full contract.
     pub async fn next_entry(&mut self) -> Result<Option<RowEntry>, crate::Error> {
         let read_span = self.read_span.clone();

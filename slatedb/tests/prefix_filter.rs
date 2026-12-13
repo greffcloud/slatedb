@@ -25,7 +25,7 @@ mod composite_filters {
     };
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::ObjectStore;
-    use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
+    use slatedb::{BloomFilterPolicy, FilterPolicy, PrefixExtractor, PrefixTarget, RawDb as Db};
 
     const SAMPLE_USERS: &[&[u8]] = &[
         b"u:alice", b"u:bob", b"u:carol", b"u:dave", b"u:eve", b"u:frank",
@@ -229,7 +229,7 @@ mod subrange {
     use slatedb::config::{FlushOptions, FlushType, PutOptions, Settings, WriteOptions};
     use slatedb::db_stats::{FILTER_KIND_LABEL, FILTER_KIND_PREFIX, SST_FILTER_NEGATIVE_COUNT};
     use slatedb::object_store::memory::InMemory;
-    use slatedb::{BloomFilterPolicy, Db, PrefixExtractor, PrefixTarget};
+    use slatedb::{BloomFilterPolicy, PrefixExtractor, PrefixTarget, RawDb as Db};
     use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
 
     const PREFIX_LEN: usize = 3;
@@ -387,7 +387,7 @@ mod empty_prefix_filter {
     };
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::ObjectStore;
-    use slatedb::{BloomFilterPolicy, Db, PrefixExtractor, PrefixTarget};
+    use slatedb::{BloomFilterPolicy, PrefixExtractor, PrefixTarget, RawDb as Db};
     use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
 
     const PREFIX_LEN: usize = 4;
@@ -518,7 +518,8 @@ mod prop_test {
     use slatedb::config::{PutOptions, ScanOptions, Settings, WriteOptions};
     use slatedb::object_store::memory::InMemory;
     use slatedb::{
-        BloomFilterPolicy, ByteRangeBounds, Db, FilterPolicy, PrefixExtractor, PrefixTarget,
+        BloomFilterPolicy, ByteRangeBounds, FilterPolicy, PrefixExtractor, PrefixTarget,
+        RawDb as Db,
     };
     use tokio::runtime::Runtime;
 

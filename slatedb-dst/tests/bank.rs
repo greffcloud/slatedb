@@ -9,7 +9,7 @@ use object_store::path::Path;
 use object_store::ObjectStore;
 use rand::{Rng, RngExt};
 use rstest::rstest;
-use slatedb::{Db, DbRand, Error};
+use slatedb::{DbRand, Error, RawDb as Db};
 use slatedb_common::clock::MockSystemClock;
 use slatedb_dst::{
     actors::{

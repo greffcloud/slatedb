@@ -6,7 +6,7 @@ use super::{
         GarbageCollectorOptions,
     },
     object_store::{memory::InMemory, ObjectStore},
-    CloneSourceSpec, Db, DbReader, DbReaderMode,
+    CloneSourceSpec, DbReaderMode, RawDb as Db, RawDbReader as DbReader,
 };
 use std::{sync::Arc, time::Duration};
 

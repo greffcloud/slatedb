@@ -27,7 +27,7 @@ use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{FlushOptions, FlushType, PutOptions, ScanOptions, Settings, WriteOptions};
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::db_cache::SplitCache;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use tokio::runtime::Runtime;
 
 const NUM_PREFIXES: usize = 1_000;

@@ -1,8 +1,8 @@
 //! Synchronous write and lifecycle observer for external caches and wrappers.
 //!
 //! Attach a [`WriteObserver`] with
-//! [`DbBuilder::with_write_observer`](crate::DbBuilder::with_write_observer) or
-//! [`DbReaderBuilder::with_write_observer`](crate::DbReaderBuilder::with_write_observer). SlateDB
+//! [`DbBuilder::with_write_observer`](crate::RawDbBuilder::with_write_observer) or
+//! [`DbReaderBuilder::with_write_observer`](crate::RawDbReaderBuilder::with_write_observer). SlateDB
 //! owns the observer and invokes it in ascending sequence order on a single task before readers
 //! observe the new sequence number.
 //!
@@ -13,7 +13,7 @@
 //!
 //! use slatedb::object_store::memory::InMemory;
 //! use slatedb::write_observer::WriteObserver;
-//! use slatedb::{Db, Error, RowEntry};
+//! use slatedb::{RawDb as Db, Error, RowEntry};
 //!
 //! struct SeqLog(Arc<Mutex<Vec<(u64, usize)>>>);
 //!
@@ -42,22 +42,22 @@
 //!   [`WriteObserver::write`]) run sequentially on the `build()` caller task before `build()`
 //!   returns.
 //! - Live callbacks ([`WriteObserver::write`] and [`WriteObserver::mark_changed`]) run
-//!   sequentially on one task: the batch writer on [`Db`](crate::Db), or the manifest poller on
-//!   [`DbReader`](crate::DbReader).
+//!   sequentially on one task: the batch writer on [`Db`](crate::RawDb), or the manifest poller on
+//!   [`DbReader`](crate::RawDbReader).
 //! - SlateDB drops the observer when the database or reader stops (close, fence, or background
-//!   task error), even while [`Db`](crate::Db), [`DbReader`](crate::DbReader), or snapshot handles
+//!   task error), even while [`Db`](crate::RawDb), [`DbReader`](crate::RawDbReader), or snapshot handles
 //!   remain alive. Implement [`Drop`] on the observer if you need a close hook.
 //! - Sequence numbers advance monotonically across `open`, `write`, and `mark_changed`. Store any
 //!   observer-local state (such as the previous watermark) directly on `self`.
-//! - On [`Db`](crate::Db), [`WriteObserver::write`] runs after memtable insertion and strictly
-//!   before [`Db::last_committed_seq`](crate::Db::last_committed_seq) advances to `seq`.
-//! - On [`DbReader`](crate::DbReader), [`WriteObserver::mark_changed`] and
+//! - On [`Db`](crate::RawDb), [`WriteObserver::write`] runs after memtable insertion and strictly
+//!   before [`Db::last_committed_seq`](crate::RawDb::last_committed_seq) advances to `seq`.
+//! - On [`DbReader`](crate::RawDbReader), [`WriteObserver::mark_changed`] and
 //!   [`WriteObserver::write`] run strictly before the reader's state and
-//!   [`DbReader::last_committed_seq`](crate::DbReader::last_committed_seq) advance.
+//!   [`DbReader::last_committed_seq`](crate::RawDbReader::last_committed_seq) advance.
 //! - Do not combine a [`WriteObserver`] with compaction filters or segment drains unless the
 //!   caller ensures the observer never serves or caches keys that the filter drops or modifies.
 //!   Compaction filters and segment drains drop or modify rows outside the write path without
-//!   advancing sequence numbers. [`DbBuilder::build`](crate::DbBuilder::build) rejects configuring
+//!   advancing sequence numbers. [`DbBuilder::build`](crate::RawDbBuilder::build) rejects configuring
 //!   an embedded compaction filter with a [`WriteObserver`] by default (unless opted in via
 //!   `DbBuilder::with_allow_compaction_filter_with_write_observer(true)`), and rejects combining
 //!   both a segment extractor and an embedded custom compaction scheduler with a
@@ -65,8 +65,8 @@
 //!   segment drains against an observed database unless the same invariant holds. A caller that
 //!   submits segment drains itself
 //!   (through [`Admin::submit_compaction`](crate::admin::Admin::submit_compaction)) must
-//!   invalidate the drained segments in its observer on [`Db`](crate::Db) once they are gone;
-//!   [`DbReader`](crate::DbReader) reports them through [`WriteObserver::mark_changed`].
+//!   invalidate the drained segments in its observer on [`Db`](crate::RawDb) once they are gone;
+//!   [`DbReader`](crate::RawDbReader) reports them through [`WriteObserver::mark_changed`].
 
 use std::ops::{Bound, RangeBounds};
 
@@ -74,14 +74,14 @@ use crate::bytes_range::{ByteRangeBounds, BytesRange};
 use crate::mem_table::KVTable;
 use crate::types::RowEntry;
 
-/// Synchronous write and lifecycle observer owned by a [`Db`](crate::Db) or
-/// [`DbReader`](crate::DbReader).
+/// Synchronous write and lifecycle observer owned by a [`Db`](crate::RawDb) or
+/// [`DbReader`](crate::RawDbReader).
 ///
 /// Implement [`Self::write`]; other methods provide no-op defaults. SlateDB drops the observer
 /// when the writer or reader stops. See the [module documentation](self) for ordering and
 /// threading guarantees.
 pub trait WriteObserver: Send + 'static {
-    /// Notifies the observer when a [`Db`](crate::Db) or [`DbReader`](crate::DbReader) opens.
+    /// Notifies the observer when a [`Db`](crate::RawDb) or [`DbReader`](crate::RawDbReader) opens.
     ///
     /// Runs on the `build()` caller task after loading the manifest and before startup WAL
     /// replay feeds entries above `last_l0_seq`. A persistent cache whose saved watermark is
@@ -94,7 +94,7 @@ pub trait WriteObserver: Send + 'static {
     /// when `seq` advances with no row changes.
     fn write(&mut self, _seq: u64, _entries: &[RowEntry]);
 
-    /// Marks key `ranges` as changed up to `seq` on [`DbReader`](crate::DbReader) when a new state
+    /// Marks key `ranges` as changed up to `seq` on [`DbReader`](crate::RawDbReader) when a new state
     /// includes L0 writes that the reader did not replay from WAL, or drops the keys of segments
     /// that a drain emptied (RFC 0024).
     ///

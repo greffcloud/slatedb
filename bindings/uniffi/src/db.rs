@@ -18,11 +18,11 @@ use slatedb::DbCacheManagerOps;
 /// A writable SlateDB handle.
 #[derive(uniffi::Object)]
 pub struct Db {
-    inner: slatedb::Db,
+    inner: slatedb::RawDb,
 }
 
 impl Db {
-    pub(crate) fn new(inner: slatedb::Db) -> Self {
+    pub(crate) fn new(inner: slatedb::RawDb) -> Self {
         Self { inner }
     }
 }

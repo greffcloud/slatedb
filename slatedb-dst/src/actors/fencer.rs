@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use log::info;
-use slatedb::{CloseReason, Db, Error, ErrorKind};
+use slatedb::{CloseReason, Error, ErrorKind, RawDb as Db};
 use tracing::instrument;
 
 use crate::{Actor, ActorCtx};

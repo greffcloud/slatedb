@@ -21,7 +21,7 @@ use slatedb::compactor::{
     CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView, SourceId,
 };
 use slatedb::config::*;
-use slatedb::{BlockCachePolicy, CacheTarget, CompactorBuilder, Db, WriteBatch};
+use slatedb::{BlockCachePolicy, CacheTarget, CompactorBuilder, RawDb as Db, WriteBatch};
 use store::{Metrics, Store};
 
 const TENANTS: usize = 40;

@@ -21,7 +21,7 @@ use slatedb::admin::{AdminBuilder, CloneSourceSpec};
 use slatedb::bytes::Bytes;
 use slatedb::config::{CheckpointOptions, CheckpointScope, FlushOptions, FlushType};
 use slatedb::object_store::memory::InMemory;
-use slatedb::{CheckpointCreateResult, Db, Error, PrefixExtractor, PrefixTarget};
+use slatedb::{CheckpointCreateResult, Error, PrefixExtractor, PrefixTarget, RawDb as Db};
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 

@@ -26,7 +26,7 @@ use slatedb::config::{
 use slatedb::object_store::{memory::InMemory, ObjectStore};
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
 use slatedb::{
-    CompactorBuilder, Db, IterationOrder, MergeOperator, MergeOperatorError, SstBlockSize,
+    CompactorBuilder, IterationOrder, MergeOperator, MergeOperatorError, RawDb as Db, SstBlockSize,
 };
 use tokio::runtime::Runtime;
 

@@ -139,7 +139,7 @@ impl Scope {
         if let Ok(tenant) = prefix.try_into() {
             return Self::Tenant(tenant);
         }
-        Self::Namespace(crate::namespace::namespace_of(prefix).expect("cell prefix"))
+        Self::Namespace(crate::namespace::namespace_of(prefix).expect("namespace prefix"))
     }
 
     fn for_row(&self, key: &[u8]) -> Option<Self> {
@@ -216,7 +216,7 @@ impl PinPlan {
             return Some(global).into();
         };
         pins.sort_unstable();
-        // A raw handle can add legacy pins to a cell. Retain all versions in that case.
+        // A raw handle can add legacy pins to a database with namespaces. Retain all versions in that case.
         if std::mem::discriminant(&pins[0].0) != std::mem::discriminant(&pins.last().unwrap().0) {
             return Some(min).into();
         }

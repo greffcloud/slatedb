@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use fail_parallel::FailPointRegistry;
 use slatedb::compactor::Compactor;
-use slatedb::{Db, DbRand, Error, MergeOperator, PrefixExtractor};
+use slatedb::{DbRand, Error, MergeOperator, PrefixExtractor, RawDb as Db};
 use slatedb_common::clock::SystemClock;
 use slatedb_common::MockSystemClock;
 

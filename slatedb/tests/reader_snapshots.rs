@@ -25,7 +25,8 @@ use slatedb::config::{
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use slatedb::{
-    Db, DbIterator, DbReader, DbReaderMode, DbReaderSnapshot, ErrorKind, KeyValue, WriteBatch,
+    DbIterator, DbReaderMode, DbReaderSnapshot, ErrorKind, KeyValue, RawDb as Db,
+    RawDbReader as DbReader, WriteBatch,
 };
 
 const PATH: &str = "reader_snapshots";

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use slatedb::{
     config::CompactorOptions,
     object_store::{memory::InMemory, ObjectStore},
-    Db, DbReader, DbReaderMode, Settings, WriteBatch,
+    DbReaderMode, RawDb as Db, RawDbReader as DbReader, Settings, WriteBatch,
 };
 use std::{
     sync::Arc,

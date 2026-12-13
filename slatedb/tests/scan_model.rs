@@ -21,7 +21,7 @@ use slatedb::config::{
 };
 use slatedb::object_store::{memory::InMemory, ObjectStore};
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
-use slatedb::{CompactorBuilder, Db, IterationOrder, SstBlockSize};
+use slatedb::{CompactorBuilder, IterationOrder, RawDb as Db, SstBlockSize};
 use tokio::runtime::Runtime;
 
 /// The alphabet writes draw keys from. Deliberately tiny, so a short op

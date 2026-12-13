@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use slatedb::{
     object_store::{memory::InMemory, throttle::ThrottledStore},
-    Db, Settings, WriteBatch,
+    RawDb as Db, Settings, WriteBatch,
 };
 use std::{
     sync::Arc,

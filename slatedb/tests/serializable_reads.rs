@@ -13,7 +13,7 @@ use bytes::Bytes;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use slatedb::object_store::memory::InMemory;
-use slatedb::{Db, ErrorKind, IsolationLevel};
+use slatedb::{ErrorKind, IsolationLevel, RawDb as Db};
 
 async fn open() -> Db {
     Db::builder("db", Arc::new(InMemory::new()))

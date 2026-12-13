@@ -3,7 +3,7 @@ mod transfer;
 
 use bytes::Bytes;
 use slatedb::config::{PutOptions, WriteOptions};
-use slatedb::{Db, DbTransaction, Error, MergeOperator, MergeOperatorError};
+use slatedb::{DbTransaction, Error, MergeOperator, MergeOperatorError, RawDb as Db};
 
 pub use self::auditor::{AuditorActor, BankAuditView};
 pub use self::transfer::{TransferActor, TransferMode};

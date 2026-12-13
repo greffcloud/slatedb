@@ -144,7 +144,7 @@ async fn blocked_upload_spills_serves_snapshots_and_drains() -> Result<()> {
     store.put_opts_gate.release();
     let (cp, published) = tokio::join!(timeout(WAIT, &mut checkpoint), publish(&db));
     published?;
-    let reader = crate::DbReader::builder("db", store.clone())
+    let reader = crate::RawDbReader::builder("db", store.clone())
         .with_reader_mode(crate::DbReaderMode::Checkpoint(cp??.id))
         .build()
         .await?;

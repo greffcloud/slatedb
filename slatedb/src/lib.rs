@@ -46,11 +46,18 @@ pub use compactor::CompactorBuilder;
 pub use compactor_state::VersionedCompactions;
 pub use config::{HandoffPrepInfo, Settings, SstBlockSize};
 pub use db::builder::{CloneSourceSpec, CompactionWorkerBuilder, PreparedWriterManifest};
-pub use db::{Db, DbBuilder, DbReaderBuilder, DbStatus, SegmentPrefix, WriteHandle};
+pub use db::{
+    Db as RawDb, DbBuilder as RawDbBuilder, DbReaderBuilder as RawDbReaderBuilder, DbStatus,
+    SegmentPrefix, WriteHandle,
+};
+/// Configure a writer with namespace routing.
+pub type DbBuilder<P> = db::builder::DbBuilder<P, Db>;
+/// Configure a reader with namespace routing.
+pub type DbReaderBuilder<P> = db::builder::DbReaderBuilder<P, DbReader>;
 pub use db_cache::stats as db_cache_stats;
 pub use db_cache::CacheTarget;
 pub use db_iter::{DbIterator, DbRecencyIterator};
-pub use db_reader::{DbReader, DbReaderMode};
+pub use db_reader::{DbReader as RawDbReader, DbReaderMode};
 pub use db_reader_snapshot::DbReaderSnapshot;
 pub use db_snapshot::DbSnapshot;
 pub use db_transaction::{DbTransaction, WriteRecompute};
@@ -68,7 +75,7 @@ pub use iter::IterationOrder;
 pub use manifest::VersionedManifest;
 pub use merge_operator::{MergeOperator, MergeOperatorError};
 pub use mirror_policy::{SlateDbMirrorPolicy, SlateDbMirrorPolicyBuilder};
-pub use namespace::{Cell, Namespace, NamespaceBatch, NamespaceScan};
+pub use namespace::{Db, DbReader, Namespace, NamespaceBatch, NamespaceScan};
 pub use ops::{DbCacheManagerOps, DbMetadataOps, DbReadOps, DbTransactionOps, DbWriteOps};
 pub use paths::PathResolver;
 pub use prefix_extractor::{PrefixExtractor, PrefixTarget};

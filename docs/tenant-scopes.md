@@ -2,6 +2,7 @@
 
 This page covers the legacy 32-byte layout. For new databases, see [namespaces](namespaces.md).
 
+Open the writer with `RawDb` and readers with `RawDbReader`.
 Use one database per group of volumes that share a writer, WAL, cache and compactor.
 Authorize each tenant before you call `db.tenant(id)`. The handle adds no worker or registry.
 It prepends a 32-byte ID to every key. The suffix can be empty. Keep this encoding stable.

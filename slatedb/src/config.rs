@@ -720,9 +720,9 @@ impl CloseOptions {
     }
 }
 
-/// Snapshot of durable manifest coordinates returned by [`crate::Db::prepare_handoff`].
+/// Snapshot of durable manifest coordinates returned by [`crate::RawDb::prepare_handoff`].
 ///
-/// After [`crate::Db::prepare_handoff`] succeeds, the database has flushed its
+/// After [`crate::RawDb::prepare_handoff`] succeeds, the database has flushed its
 /// memtables to L0, updated the remote manifest's `replay_after_wal_id`, and
 /// paused background object-store tasks (L0 uploads, periodic manifest polls,
 /// embedded compaction, and GC) while continuing to serve live reads and WAL
@@ -1495,7 +1495,7 @@ pub struct CompactorOptions {
     /// External submissions and experimental incremental compaction use the distributed protocol.
     /// The coordinator checks for submissions at the poll interval, limited to 1 through 30 seconds.
     /// Use the same or a newer GC version when running a separate collector with this mode.
-    /// Call [`Db::wake_compactor`](crate::Db::wake_compactor) for immediate discovery.
+    /// Call [`Db::wake_compactor`](crate::RawDb::wake_compactor) for immediate discovery.
     /// Handoff waits for active local jobs. A restart plans local work from the manifest.
     #[serde(default)]
     pub quiet_embedded: bool,

@@ -1,4 +1,4 @@
-//! Snapshots of a [`DbReader`](crate::DbReader).
+//! Snapshots of a [`DbReader`](crate::RawDbReader).
 //!
 //! A [`DbReaderSnapshot`] keeps the reader state that was current when it was taken: the manifest,
 //! the tables that WAL replay built, and the sequence number of that state. Its reads see that
@@ -35,9 +35,9 @@ use crate::reader::DbStateReader;
 use crate::types::KeyValue;
 use crate::{Checkpoint, DbReadOps};
 
-/// A consistent, read-only view of a [`DbReader`](crate::DbReader) at one sequence number.
+/// A consistent, read-only view of a [`DbReader`](crate::RawDbReader) at one sequence number.
 ///
-/// Get one with [`DbReader::snapshot`](crate::DbReader::snapshot). Its reads see the reader
+/// Get one with [`DbReader::snapshot`](crate::RawDbReader::snapshot). Its reads see the reader
 /// state that was current when it was taken, at that state's sequence number, while the reader
 /// goes on following the database. The API is the same as the one of
 /// [`DbSnapshot`](crate::DbSnapshot) on the writer.
@@ -695,7 +695,7 @@ mod tests {
     #[tokio::test]
     async fn check_readable_should_report_lapse_and_close() {
         use crate::config::Settings;
-        use crate::{Db, DbReader, ErrorKind};
+        use crate::{ErrorKind, RawDb as Db, RawDbReader as DbReader};
         use object_store::{memory::InMemory, path::Path, ObjectStore};
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

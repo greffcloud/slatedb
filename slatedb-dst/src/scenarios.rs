@@ -35,7 +35,7 @@ use object_store::path::Path;
 use object_store::ObjectStore;
 use rand::{Rng, RngExt};
 use slatedb::config::DurabilityLevel;
-use slatedb::{Db, DbRand};
+use slatedb::{DbRand, RawDb as Db};
 use slatedb_common::clock::{MockSystemClock, SystemClock};
 use tempfile::TempDir;
 use tracing::instrument;

@@ -1,4 +1,4 @@
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::sync::Arc;
 
 #[tokio::main]

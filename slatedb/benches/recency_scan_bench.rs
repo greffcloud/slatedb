@@ -40,7 +40,7 @@ use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{CompactorOptions, FlushOptions, FlushType, ScanOptions, Settings};
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::db_cache::SplitCache;
-use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
+use slatedb::{BloomFilterPolicy, FilterPolicy, PrefixExtractor, PrefixTarget, RawDb as Db};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::Runtime;
 

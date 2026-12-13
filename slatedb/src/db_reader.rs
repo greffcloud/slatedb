@@ -1423,7 +1423,7 @@ impl DbReader {
     /// use {
     ///     slatedb::{
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -1442,8 +1442,8 @@ impl DbReader {
     pub fn builder<P: Into<Path>>(
         path: P,
         object_store: Arc<dyn ObjectStore>,
-    ) -> crate::db::builder::DbReaderBuilder<P> {
-        crate::db::builder::DbReaderBuilder::new(path, object_store)
+    ) -> crate::db::DbReaderBuilder<P> {
+        crate::db::DbReaderBuilder::new(path, object_store)
     }
 
     pub(crate) async fn open_internal(
@@ -1589,7 +1589,7 @@ impl DbReader {
     ///     bytes::Bytes,
     ///     slatedb::{
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -1698,7 +1698,7 @@ impl DbReader {
     ///     slatedb::{
     ///         config::DbReaderOptions,
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, DbReaderMode, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, DbReaderMode, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -1752,7 +1752,7 @@ impl DbReader {
     ///     slatedb::{
     ///         config::{DbReaderOptions, ReadOptions},
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, DbReaderMode, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, DbReaderMode, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -1832,7 +1832,7 @@ impl DbReader {
     ///     slatedb::{
     ///         config::DbReaderOptions,
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, DbReaderMode, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, DbReaderMode, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -1885,7 +1885,7 @@ impl DbReader {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, DbReader, DbReaderMode, config::DbReaderOptions, config::ScanOptions, config::DurabilityLevel, Error};
+    /// use slatedb::{RawDb as Db, RawDbReader as DbReader, DbReaderMode, config::DbReaderOptions, config::ScanOptions, config::DurabilityLevel, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1999,7 +1999,7 @@ impl DbReader {
     ///     slatedb::{
     ///         config::DbReaderOptions,
     ///         object_store::{memory::InMemory, ObjectStore},
-    ///         Db, DbReader, DbReaderMode, Error,
+    ///         RawDb as Db, RawDbReader as DbReader, DbReaderMode, Error,
     ///     },
     ///     std::sync::Arc,
     /// };
@@ -2202,7 +2202,7 @@ mod tests {
                 slatedb::store::WalTableStore, WalError, WalFileRange, WalIterator,
                 WalReader as WalReaderTrait, WalRows,
             },
-            CloseReason, Db,
+            CloseReason, RawDb as Db,
         },
         bytes::Bytes,
         fail_parallel::FailPointRegistry,

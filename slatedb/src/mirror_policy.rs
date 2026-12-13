@@ -70,7 +70,7 @@ type SegmentPredicate = dyn Fn(&VersionedManifest, &[u8]) -> bool + Send + Sync;
 /// # use std::sync::Arc;
 /// # use object_store::memory::InMemory;
 /// # use object_store::ObjectStore;
-/// # use slatedb::{Db, SlateDbMirrorPolicy};
+/// # use slatedb::{RawDb as Db, SlateDbMirrorPolicy};
 /// # use slatedb_mirror::ObjectStoreMirror;
 /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// let remote: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -789,7 +789,7 @@ mod tests {
     use crate::manifest::{ExternalDb, LsmTreeState, ManifestCore, Segment};
     use crate::object_store_tag::TableStoreKind;
     use crate::subcompaction::Subcompaction;
-    use crate::{CloneSourceSpec, Db, DbReader, DbReaderMode, ErrorKind};
+    use crate::{CloneSourceSpec, DbReaderMode, ErrorKind, RawDb as Db, RawDbReader as DbReader};
 
     const ROOT: &str = "db";
 

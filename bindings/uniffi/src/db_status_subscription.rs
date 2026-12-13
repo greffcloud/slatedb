@@ -66,7 +66,7 @@ mod tests {
     use super::*;
 
     async fn channel() -> (watch::Sender<slatedb::DbStatus>, DbStatusSubscription) {
-        let db = slatedb::Db::builder("subscription", Arc::new(InMemory::new()))
+        let db = slatedb::RawDb::builder("subscription", Arc::new(InMemory::new()))
             .build()
             .await
             .unwrap();
@@ -127,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_subscription_observes_durable_writes_and_shutdown() {
-        let inner = slatedb::Db::builder("native-subscription", Arc::new(InMemory::new()))
+        let inner = slatedb::RawDb::builder("native-subscription", Arc::new(InMemory::new()))
             .build()
             .await
             .unwrap();

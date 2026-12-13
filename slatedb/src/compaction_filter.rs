@@ -160,7 +160,7 @@ pub enum CompactionFilterError {
 /// is async to allow I/O operations, frequent I/O will impact compaction throughput.
 ///
 /// If your filter requires expensive computation, configure a dedicated
-/// compaction runtime using [`crate::DbBuilder::with_compaction_runtime`] to
+/// compaction runtime using [`crate::RawDbBuilder::with_compaction_runtime`] to
 /// prevent blocking your application's main runtime.
 ///
 /// # Snapshot Consistency Warning

@@ -46,7 +46,7 @@ pub(crate) type CheckpointResult = Result<CheckpointCreateResult, SlateDBError>;
 /// The manifest that a checkpoint pins, held in memory.
 ///
 /// Get one from [`Db::checkpoint_state`] and pass it to
-/// [`crate::DbReaderBuilder::with_checkpoint_state`]. The reader then opens the checkpoint
+/// [`crate::RawDbReaderBuilder::with_checkpoint_state`]. The reader then opens the checkpoint
 /// without object-store reads for the manifest.
 #[derive(Clone, Debug)]
 pub struct CheckpointState {
@@ -124,7 +124,7 @@ impl Db {
     /// checkpoint recently, the call reads no objects. Otherwise it reads the checkpoint's
     /// manifest from object storage.
     ///
-    /// Pass the result to [`crate::DbReaderBuilder::with_checkpoint_state`] to open a reader on
+    /// Pass the result to [`crate::RawDbReaderBuilder::with_checkpoint_state`] to open a reader on
     /// the checkpoint without reading manifests from object storage.
     ///
     /// ## Errors

@@ -2,7 +2,7 @@ use rstest::rstest;
 use slatedb::config::SstBlockSize;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use std::sync::Arc;
 
 #[tokio::test]

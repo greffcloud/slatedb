@@ -784,7 +784,7 @@ mod tests {
     }
 
     async fn seed_reader_data(path: &str, object_store: Arc<dyn object_store::ObjectStore>) {
-        let db = slatedb::Db::builder(path.to_owned(), object_store)
+        let db = slatedb::RawDb::builder(path.to_owned(), object_store)
             .build()
             .await
             .expect("failed to build seed db");

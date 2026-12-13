@@ -15,7 +15,7 @@ use slatedb::config::{
 };
 use slatedb::object_store::{memory::InMemory, ObjectStore};
 use slatedb::size_tiered_compaction::SizeTieredCompactionSchedulerSupplier;
-use slatedb::{CompactorBuilder, Db};
+use slatedb::{CompactorBuilder, RawDb as Db};
 
 /// Counts the bytes that the process holds on the heap, and the most it held.
 struct CountingAllocator;

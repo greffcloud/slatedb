@@ -15,7 +15,7 @@ use slatedb::compactor::{
     CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView, SourceId,
 };
 use slatedb::config::*;
-use slatedb::{CompactorBuilder, Db, IsolationLevel, IterationOrder, WriteBatch};
+use slatedb::{CompactorBuilder, IsolationLevel, IterationOrder, RawDb as Db, WriteBatch};
 
 const ROOT: &str = "quiet-model";
 

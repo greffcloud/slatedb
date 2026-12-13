@@ -10,7 +10,7 @@
 //! ```
 //! use slatedb::config::{FlushOptions, FlushType, PutOptions, WriteOptions};
 //! use slatedb::object_store::memory::InMemory;
-//! use slatedb::{Db, SstReader};
+//! use slatedb::{RawDb as Db, SstReader};
 //! use std::sync::Arc;
 //!
 //! #[tokio::main]
@@ -347,7 +347,7 @@ mod tests {
     use crate::paths::PathResolver;
     use crate::test_utils::StringConcatMergeOperator;
     use crate::types::ValueDeletable;
-    use crate::Db;
+    use crate::RawDb as Db;
     use bytes::Bytes;
     use object_store::memory::InMemory;
 

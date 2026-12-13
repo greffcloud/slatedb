@@ -33,7 +33,7 @@ use slatedb::config::{
 use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::db_cache::{DbCache, SplitCache};
 use slatedb::prefix_extractor::{PrefixExtractor, PrefixTarget};
-use slatedb::{Db, DbReader, DbReaderMode};
+use slatedb::{DbReaderMode, RawDb as Db, RawDbReader as DbReader};
 
 const ROOT: &str = "fork-latency";
 const OP_LATENCY: Duration = Duration::from_millis(10);

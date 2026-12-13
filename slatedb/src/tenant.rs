@@ -6,7 +6,7 @@
 //! A checkpoint can keep entire shared files. Keep its ID until you delete or expire it.
 //!
 //! ```no_run
-//! # async fn example(db: &slatedb::Db, id: slatedb::TenantId) -> Result<(), slatedb::Error> {
+//! # async fn example(db: &slatedb::RawDb, id: slatedb::TenantId) -> Result<(), slatedb::Error> {
 //! use slatedb::{bytes::Bytes, IsolationLevel};
 //! let volume = db.tenant(id);
 //! let tx = volume.begin(IsolationLevel::Snapshot)?;
@@ -24,8 +24,8 @@ use crate::config::{PutOptions, ReadOptions, ScanOptions};
 use crate::snapshot_manager::Scope;
 use crate::DbReaderSnapshot;
 use crate::{
-    ByteRangeBounds, CheckpointCreateResult, Db, DbIterator, DbReader, DbSnapshot, DbTransaction,
-    Error, IsolationLevel, KeyValue, WriteBatch, WriteHandle,
+    ByteRangeBounds, CheckpointCreateResult, DbIterator, DbSnapshot, DbTransaction, Error,
+    IsolationLevel, KeyValue, RawDb as Db, RawDbReader as DbReader, WriteBatch, WriteHandle,
 };
 use bytes::Bytes;
 use smallvec::SmallVec;
@@ -348,7 +348,7 @@ impl<P: Copy + AsRef<[u8]>> Scoped<&Db, P> {
     }
 
     /// Save the entire namespace across all segments at one sequence.
-    /// With a WAL, a cell publishes only this namespace's pending rows.
+    /// With a WAL, the database publishes only this namespace's pending rows.
     pub async fn checkpoint(
         &self,
         lifetime: Option<Duration>,

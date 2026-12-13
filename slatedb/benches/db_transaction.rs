@@ -16,7 +16,7 @@ use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{
     MergeOptions, PutOptions, ReadOptions, ScanOptions, Settings, Ttl, WriteOptions,
 };
-use slatedb::{Db, DbTransaction, IsolationLevel, MergeOperator, MergeOperatorError};
+use slatedb::{DbTransaction, IsolationLevel, MergeOperator, MergeOperatorError, RawDb as Db};
 use tokio::runtime::Runtime;
 
 const VALUE_SIZE: usize = 128;

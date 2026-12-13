@@ -1,5 +1,5 @@
 use slatedb::config::Settings;
-use slatedb::{Db, Error};
+use slatedb::{Error, RawDb as Db};
 use std::sync::Arc;
 
 #[tokio::main]

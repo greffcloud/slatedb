@@ -18,7 +18,10 @@ use slatedb::wal::{
     WalReader, WalRows, WalStatus, WalStatusListener, WalWriter, WriterInit, WriterInitResult,
     WriterManifest,
 };
-use slatedb::{Db, DbReader, DbReaderMode, GarbageCollectorBuilder, RowEntry, VersionedManifest};
+use slatedb::{
+    Db, DbReader, DbReaderMode, GarbageCollectorBuilder, RawDb, RawDbReader, RowEntry,
+    VersionedManifest,
+};
 
 /// A deliberately small WAL implementation used to exercise the public pluggable-WAL API.
 /// Every call to `WalWriter::append` inserts one write batch under a new WAL file ID.
@@ -344,8 +347,8 @@ fn test_settings() -> Settings {
     }
 }
 
-async fn open_db(path: Path, object_store: Arc<dyn ObjectStore>, wal: BTreeMapWal) -> Db {
-    Db::builder(path, object_store)
+async fn open_db(path: Path, object_store: Arc<dyn ObjectStore>, wal: BTreeMapWal) -> RawDb {
+    RawDb::builder(path, object_store)
         .with_settings(test_settings())
         .with_wal_writer(Box::new(wal))
         .build()
@@ -353,7 +356,7 @@ async fn open_db(path: Path, object_store: Arc<dyn ObjectStore>, wal: BTreeMapWa
         .expect("failed to open database with custom WAL")
 }
 
-async fn close_without_memtable_flush(db: &Db) {
+async fn close_without_memtable_flush(db: &RawDb) {
     db.close_with_options(CloseOptions::default().with_flush_type(None))
         .await
         .expect("failed to close database")
@@ -403,7 +406,7 @@ async fn custom_wal_db_reader_serves_wal_data() {
         .await
         .expect("put failed");
 
-    let reader = DbReader::builder(path, object_store)
+    let reader = RawDbReader::builder(path, object_store)
         .with_reader_mode(DbReaderMode::FollowLatest)
         .with_options(DbReaderOptions {
             manifest_poll_interval: Duration::from_secs(60),
@@ -524,4 +527,58 @@ async fn custom_wal_clone_has_the_same_data() {
         Some(b"clone-value-2".as_slice())
     );
     close_without_memtable_flush(&clone_db).await;
+}
+
+#[tokio::test]
+async fn namespace_reader_and_writer_replay_the_same_custom_wal() -> Result<(), slatedb::Error> {
+    let store = Arc::new(InMemory::new());
+    let wal = BTreeMapWal::default();
+    let writer = || {
+        Db::builder("namespace-wal", store.clone())
+            .with_settings(test_settings())
+            .with_wal_writer(Box::new(wal.clone()))
+            .build()
+    };
+    let db = writer().await?;
+    let mut batch = db.namespace(42).batch();
+    batch.put(b"k", "main segment".into())?;
+    batch.select_segment(7);
+    batch.put(b"k", "another segment".into())?;
+    let handle = batch.commit().await?;
+    db.flush().await?;
+    handle.await_durable().await?;
+    let batches = wal.snapshot();
+    assert_eq!(batches.len(), 1);
+    let rows = &batches[&1];
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].seq, rows[1].seq);
+    for (row, segment) in rows.iter().zip([0u64, 7]) {
+        assert_eq!(&row.key[..8], &segment.to_be_bytes());
+        assert_eq!(&row.key[8..16], &42u64.to_be_bytes());
+        assert_eq!(&row.key[16..], b"k");
+    }
+
+    let reader = DbReader::builder("namespace-wal", store.clone())
+        .with_reader_mode(DbReaderMode::FollowLatest)
+        .with_wal_reader(Arc::new(wal.clone()))
+        .build()
+        .await?;
+    assert!(reader.main().get(b"k").await?.is_none());
+    assert_eq!(
+        reader.namespace(42).segment(7).get(b"k").await?,
+        Some("another segment".into())
+    );
+    reader.close().await?;
+    close_without_memtable_flush(db.dangerously_get_raw_db_handle()).await;
+    let reopened = writer().await?;
+    assert!(reopened.namespace(43).segment(7).get(b"k").await?.is_none());
+    assert_eq!(
+        reopened.namespace(42).get(b"k").await?,
+        Some("main segment".into())
+    );
+    assert_eq!(
+        reopened.namespace(42).segment(7).get(b"k").await?,
+        Some("another segment".into())
+    );
+    reopened.close().await
 }

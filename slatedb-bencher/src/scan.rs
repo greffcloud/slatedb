@@ -8,7 +8,7 @@ use std::time::Duration;
 use rand::{Rng, SeedableRng};
 use rand_xorshift::XorShiftRng;
 use slatedb::config::ScanOptions;
-use slatedb::Db;
+use slatedb::RawDb as Db;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::info;

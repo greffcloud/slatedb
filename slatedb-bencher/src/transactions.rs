@@ -27,7 +27,7 @@ use std::time::Duration;
 use rand::{Rng, RngExt};
 use rand_xorshift::XorShiftRng;
 use slatedb::config::WriteOptions;
-use slatedb::{Db, IsolationLevel, WriteBatch};
+use slatedb::{IsolationLevel, RawDb as Db, WriteBatch};
 use tokio::time::Instant;
 use tracing::{info, warn};
 

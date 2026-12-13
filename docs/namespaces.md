@@ -1,7 +1,8 @@
 # Namespaces and segments
 
-A cell owns one SlateDB writer or reader. Give each application a handle for its authorized
-namespace. `cell.main()` is exactly `cell.namespace(0)`. It has no extra access.
+Open a writer with `Db` or a reader with `DbReader`. Only trusted code should hold either owner.
+Pass each application a handle for its authorized namespace. The owner does no unscoped reads
+or writes. `db.main()` is exactly `db.namespace(0)`. It has no extra access.
 Use stable, unique `u64` IDs. Check for collisions if you derive IDs from longer names.
 
 ## One layout
@@ -11,8 +12,8 @@ many namespaces. A new segment needs no configuration. The first writes create i
 Use the default for volumes. A time series service can select a segment per day.
 
 ```rust
-let cell = Cell::open(path, store).await?;
-let metrics = cell.namespace(42);
+let db = Db::open(path, store).await?;
+let metrics = db.namespace(42);
 metrics.put(b"config", config).await?.await_durable().await?;
 metrics.segment(20261213).put(b"cpu", value).await?.await_durable().await?;
 
@@ -22,7 +23,7 @@ snapshot.select_segment(20261213);
 let today = snapshot.get(b"cpu").await?;
 ```
 
-Use `Db::builder(path, store).with_settings(settings).build_cell().await?` for custom settings.
+Use `Db::builder(path, store).with_settings(settings).build().await?` for custom settings.
 Each scan and seek stays in the selected segment and namespace. A batch or transaction can
 switch segments with `select_segment`. Its writes commit atomically within the original namespace.
 
@@ -61,7 +62,8 @@ An external WAL receives complete keys. It must preserve sequence order and batc
   The writer checks WAL durability once before it publishes the complete view.
   Each file has a temporary GC hold. Publication replaces the holds with one checkpoint.
   Concurrent flushes can advance the shared base. Without a WAL the writer flushes shared data.
-* Use `DbReaderMode::Checkpoint(id)` and `build_cell()` to read the saved version.
+* Set `mode` to `DbReaderMode::Checkpoint(id)`. Open the reader with
+  `DbReader::builder(path, store).with_reader_mode(mode).build().await?`.
   A writable clone keeps the original namespace ID and segment IDs. Shared SSTs can retain
   other namespaces' bytes until the last reference expires.
 * Keep the checkpoint alive until dependent operations finish. Delete it through `Admin`.
@@ -75,10 +77,14 @@ backpressure. No namespace gets its own worker. [Local spill](pressure-spill.md)
 rows from multiple segments in a single file until the uploader drains it.
 
 The manifest reserves `slatedb.namespace.v3` as the routing name. Both builders reject
-incompatible opens before WAL replay. The low-level `Db` API remains available for legacy
-databases. The experimental v1 and variable-width v2 cells require an offline copy.
+incompatible opens before WAL replay. Existing fixed-width v3 databases need no data migration.
+For the old unscoped API, use `RawDb`, `RawDbReader` and their builders. Only those builders
+accept custom segment extractors. Keep the original extractor when opening a legacy store.
+Legacy 32-byte tenant keys still work through `RawDb::tenant`.
+
+A move from legacy keys or the experimental v1 and variable-width v2 layouts requires a copy.
 Changing only the manifest name can misroute rows.
-Stop writers, open the source with its original API and create a separate cell. Copy relative
+Stop writers, open the source with its original API and create a separate database. Copy relative
 keys to the chosen namespaces and segments. Preserve any expiry metadata. Flush, reopen and
 verify the destination before switching clients.
 

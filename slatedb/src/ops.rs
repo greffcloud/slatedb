@@ -207,7 +207,7 @@ pub trait DbReadOps {
 
 /// Trait for write-side database operations.
 ///
-/// This trait defines the asynchronous write API exposed by [`Db`](crate::Db),
+/// This trait defines the asynchronous write API exposed by [`Db`](crate::RawDb),
 /// allowing consumers to write generic code or test doubles over the writer
 /// surface without depending on the concrete `Db` type.
 ///
@@ -577,7 +577,7 @@ pub trait DbTransactionOps: DbReadOps {
 /// Trait for database metadata operations.
 ///
 /// This trait provides access to database status and manifest information,
-/// implemented by [`Db`](crate::Db) and [`DbReader`](crate::DbReader) to
+/// implemented by [`Db`](crate::RawDb) and [`DbReader`](crate::RawDbReader) to
 /// provide a unified interface for metadata access.
 ///
 /// The trait is object-safe, allowing for dynamic dispatch when needed.
@@ -593,8 +593,8 @@ pub trait DbMetadataOps {
     /// Returns a [`tokio::sync::watch::Receiver<DbStatus>`] that always
     /// reflects the latest database status. The status includes the latest durable
     /// sequence number and the current manifest snapshot observed by this
-    /// handle. For [`Db`](crate::Db) is the current in-memory snapshot and
-    /// for [`DbReader`](crate::DbReader) it is the latest manifest polled from object storage.
+    /// handle. For [`Db`](crate::RawDb) is the current in-memory snapshot and
+    /// for [`DbReader`](crate::RawDbReader) it is the latest manifest polled from object storage.
     /// For example, you can wait for a specific sequence number to
     /// become durable:
     ///

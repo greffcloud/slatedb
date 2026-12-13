@@ -18,7 +18,7 @@
 //! use foyer::{
 //!     BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCacheBuilder, PsyncIoEngineConfig,
 //! };
-//! use slatedb::Db;
+//! use slatedb::RawDb as Db;
 //! use slatedb::db_cache::CachedEntry;
 //! use slatedb::db_cache::foyer_hybrid::FoyerHybridCache;
 //! use slatedb::object_store::memory::InMemory;

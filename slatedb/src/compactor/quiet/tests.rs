@@ -7,7 +7,7 @@ use crate::config::CompactionWorkerOptions;
 use crate::config::{FlushOptions, FlushType, GarbageCollectorOptions, Settings};
 #[cfg(feature = "compaction_filters")]
 use crate::RowEntry;
-use crate::{Db, PrefixExtractor, PrefixTarget};
+use crate::{PrefixExtractor, PrefixTarget, RawDb as Db};
 use object_store::memory::InMemory;
 use object_store::ObjectStoreExt;
 use parking_lot::Mutex;

@@ -69,8 +69,8 @@ mod tests {
 
     const ROWS: u32 = 6;
 
-    async fn seeded_db() -> slatedb::Db {
-        let db = slatedb::Db::builder("test", Arc::new(InMemory::new()))
+    async fn seeded_db() -> slatedb::RawDb {
+        let db = slatedb::RawDb::builder("test", Arc::new(InMemory::new()))
             .build()
             .await
             .expect("failed to open db");
@@ -82,7 +82,7 @@ mod tests {
         db
     }
 
-    async fn scan_all(db: &slatedb::Db) -> DbIterator {
+    async fn scan_all(db: &slatedb::RawDb) -> DbIterator {
         DbIterator::new(db.scan(..).await.expect("failed to scan"))
     }
 

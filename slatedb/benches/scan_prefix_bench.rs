@@ -26,7 +26,7 @@ use slatedb::config::{
 };
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::db_cache::SplitCache;
-use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
+use slatedb::{BloomFilterPolicy, FilterPolicy, PrefixExtractor, PrefixTarget, RawDb as Db};
 use tokio::runtime::Runtime;
 
 const NUM_PREFIXES: usize = 100;

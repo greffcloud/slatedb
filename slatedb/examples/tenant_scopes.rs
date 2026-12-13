@@ -5,8 +5,8 @@ use slatedb::{
     admin::AdminBuilder,
     config::{CompactorOptions, FlushOptions, FlushType},
     object_store::{memory::InMemory, ObjectStore},
-    Db, DbReader, DbReaderMode, IsolationLevel, PrefixExtractor, PrefixTarget, Settings,
-    WriteBatch,
+    DbReaderMode, IsolationLevel, PrefixExtractor, PrefixTarget, RawDb as Db,
+    RawDbReader as DbReader, Settings, WriteBatch,
 };
 use std::{
     sync::Arc,

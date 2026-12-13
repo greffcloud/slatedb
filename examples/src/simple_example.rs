@@ -7,9 +7,13 @@ async fn main() -> Result<(), Error> {
     let object_store = Arc::new(InMemory::new());
     let db = Db::open("/tmp/slatedb_simple_example", object_store).await?;
 
-    db.put(b"key", b"value").await?;
+    let main = db.main();
+    let write = main
+        .put(b"key", slatedb::bytes::Bytes::from_static(b"value"))
+        .await?;
+    write.await_durable().await?;
 
-    match db.get(b"key").await? {
+    match main.get(b"key").await? {
         Some(value) => println!("value: {value:?}"),
         None => println!("value not found"),
     }

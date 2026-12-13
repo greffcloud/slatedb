@@ -832,7 +832,7 @@ mod tests {
         compute_max_parallel, estimate_bytes_before_key, format_bytes_si, last_written_key_and_seq,
         panic_string, spawn_bg_task, BitReader, BitWriter, WatchableOnceCell,
     };
-    use crate::Db;
+    use crate::RawDb as Db;
     use bytes::{BufMut, Bytes, BytesMut};
     use object_store::memory::InMemory;
     use parking_lot::Mutex;

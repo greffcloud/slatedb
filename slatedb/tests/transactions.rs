@@ -29,7 +29,7 @@ async fn test_concurrent_bank_transfers() {
 
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = Arc::new(
-        slatedb::Db::open("test_concurrency_issue", object_store)
+        slatedb::RawDb::open("test_concurrency_issue", object_store)
             .await
             .unwrap(),
     );

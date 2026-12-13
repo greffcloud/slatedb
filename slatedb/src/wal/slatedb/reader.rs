@@ -291,7 +291,7 @@ mod tests {
     use crate::test_utils::StringConcatMergeOperator;
     use crate::types::ValueDeletable;
     use crate::wal::WalRows;
-    use crate::Db;
+    use crate::RawDb as Db;
     use object_store::memory::InMemory;
     use object_store::ObjectStoreExt;
     fn end_after(wal_id: u64) -> u64 {

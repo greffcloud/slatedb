@@ -21,7 +21,7 @@ use criterion::{criterion_group, criterion_main, BatchSize, Bencher, BenchmarkId
 use object_store::memory::InMemory;
 use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::Settings;
-use slatedb::{ByteRangeBounds, Db, WriteBatch};
+use slatedb::{ByteRangeBounds, RawDb as Db, WriteBatch};
 use tokio::runtime::Runtime;
 
 const SIZES: [usize; 4] = [10_000, 50_000, 100_000, 200_000];

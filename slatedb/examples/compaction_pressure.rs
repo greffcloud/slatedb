@@ -9,7 +9,7 @@ use slatedb::compactor::{
     SizeTieredCompactionSchedulerSupplier,
 };
 use slatedb::config::{CompactorOptions, FlushOptions, FlushType};
-use slatedb::{CompactorBuilder, Db, Settings, WriteBatch};
+use slatedb::{CompactorBuilder, RawDb as Db, Settings, WriteBatch};
 use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

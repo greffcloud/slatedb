@@ -43,7 +43,7 @@ mod tests {
 
     use async_trait::async_trait;
     use slatedb::config::Settings;
-    use slatedb::{CloseReason, Db, Error, ErrorKind};
+    use slatedb::{CloseReason, Error, ErrorKind, RawDb as Db};
 
     use super::SuppressErrorActor;
     use crate::{Actor, ActorCtx, Harness};

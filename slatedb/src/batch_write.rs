@@ -724,7 +724,7 @@ impl DbInner {
         &self,
         batch_prefixes: &BTreeSet<Bytes>,
     ) -> Result<(), SlateDBError> {
-        // All cell segment IDs span eight bytes, so two different IDs cannot nest.
+        // All namespace segment IDs span eight bytes, so two different IDs cannot nest.
         if batch_prefixes.is_empty()
             || self
                 .segment_extractor
@@ -825,7 +825,7 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{WalError, WalObserver, WalStatus};
-    use crate::Db;
+    use crate::RawDb as Db;
 
     enum FailingWalOperation {
         Append,

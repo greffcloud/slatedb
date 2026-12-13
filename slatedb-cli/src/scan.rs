@@ -6,7 +6,7 @@ use std::sync::Arc;
 use object_store::path::Path;
 use object_store::ObjectStore;
 use slatedb::config::ScanOptions;
-use slatedb::{DbReader, DbReaderMode};
+use slatedb::{DbReaderMode, RawDbReader as DbReader};
 use uuid::Uuid;
 
 type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);

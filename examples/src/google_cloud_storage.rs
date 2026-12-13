@@ -1,5 +1,5 @@
 use object_store::gcp::GoogleCloudStorageBuilder;
-use slatedb::{config::PutOptions, Db};
+use slatedb::{config::PutOptions, RawDb as Db};
 use std::sync::Arc;
 
 #[tokio::main]

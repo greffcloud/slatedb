@@ -36,7 +36,7 @@ use object_store::{
 use slatedb::config::{FlushOptions, FlushType, Settings, WriteOptions};
 use slatedb::db_cache::foyer_hybrid::FoyerHybridCache;
 use slatedb::db_cache::{CacheTarget, CachedEntry, DbCache};
-use slatedb::{BlockCachePolicy, Db, DbCacheManagerOps, DbReader};
+use slatedb::{BlockCachePolicy, DbCacheManagerOps, RawDb as Db, RawDbReader as DbReader};
 use tempfile::TempDir;
 
 /// Wraps an [`ObjectStore`] and counts `get_opts` calls against compacted SST

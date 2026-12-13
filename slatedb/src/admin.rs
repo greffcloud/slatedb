@@ -521,10 +521,10 @@ impl Admin {
     /// method does not flush writer memtables or WALs before creating the checkpoint. You will be
     /// responsible for refreshing checkpoints periodically.
     ///
-    /// If you have a [`crate::Db`] instance open, you can use the [`crate::Db::create_checkpoint`]
+    /// If you have a [`crate::RawDb`] instance open, you can use the [`crate::RawDb::create_checkpoint`]
     /// method instead. That method will flush the memtables and WALs before creating the checkpoint.
     ///
-    /// If you're using a [`crate::DbReader`], you might wish to use
+    /// If you're using a [`crate::RawDbReader`], you might wish to use
     /// [`crate::DbReaderMode::ManagedCheckpoint`]. The reader will create a checkpoint for you and
     /// periodically refresh it.
     ///
@@ -533,7 +533,7 @@ impl Admin {
     /// ```
     /// use slatedb::admin::{Admin, AdminBuilder};
     /// use slatedb::config::CheckpointOptions;
-    /// use slatedb::Db;
+    /// use slatedb::RawDb as Db;
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::error::Error;
     /// use std::sync::Arc;
@@ -834,7 +834,7 @@ impl Admin {
     ///
     /// ```
     /// use slatedb::admin::{Admin, AdminBuilder, CloneSourceSpec};
-    /// use slatedb::Db;
+    /// use slatedb::RawDb as Db;
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::error::Error;
     /// use std::sync::Arc;
@@ -1508,7 +1508,9 @@ mod tests {
         // by the RetryingObjectStore rather than failing the operation.
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/tmp/test_admin_create_detached_checkpoint_retries_transient_put");
-        let db = crate::Db::open(path.clone(), inner.clone()).await.unwrap();
+        let db = crate::RawDb::open(path.clone(), inner.clone())
+            .await
+            .unwrap();
         db.put(b"key", b"value").await.unwrap();
         db.close().await.unwrap();
 
@@ -1551,7 +1553,9 @@ mod tests {
         // that always fails with Precondition is such a terminal error.
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/tmp/test_admin_terminal_object_store_error_maps_to_unavailable");
-        let db = crate::Db::open(path.clone(), inner.clone()).await.unwrap();
+        let db = crate::RawDb::open(path.clone(), inner.clone())
+            .await
+            .unwrap();
         db.put(b"key", b"value").await.unwrap();
         db.close().await.unwrap();
 
@@ -1810,7 +1814,7 @@ mod tests {
     async fn test_create_clone_builder() {
         use crate::admin::CloneSourceSpec;
         use crate::manifest::store::ManifestStore;
-        use crate::Db;
+        use crate::RawDb as Db;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let parent_path = Path::from("/tmp/test_parent");
@@ -1838,7 +1842,7 @@ mod tests {
         use crate::admin::CloneSourceSpec;
         use crate::config::CheckpointOptions;
         use crate::manifest::store::{ManifestStore, StoredManifest};
-        use crate::Db;
+        use crate::RawDb as Db;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let system_clock = Arc::new(DefaultSystemClock::new());
@@ -1920,7 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_db_deletes_clone_after_parent_already_gone() {
         use crate::admin::CloneSourceSpec;
-        use crate::Db;
+        use crate::RawDb as Db;
         use futures::StreamExt;
         use object_store::ObjectStoreExt;
 
@@ -1965,7 +1969,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_db_deletes_own_objects_only_with_confirm() {
         use crate::admin::CloneSourceSpec;
-        use crate::Db;
+        use crate::RawDb as Db;
         use futures::StreamExt;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2032,7 +2036,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_db_finishes_partial_deletion_via_marker() {
         use crate::admin::CloneSourceSpec;
-        use crate::Db;
+        use crate::RawDb as Db;
         use futures::StreamExt;
         use object_store::ObjectStoreExt;
 
@@ -2123,7 +2127,7 @@ mod tests {
     async fn test_create_clone_with_multiple_sources() {
         use crate::config::{PutOptions, Settings, WriteOptions};
         use crate::manifest::store::ManifestStore;
-        use crate::{admin::CloneSourceSpec, Db};
+        use crate::{admin::CloneSourceSpec, RawDb as Db};
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let grandparent_path1 = Path::from("/tmp/test_grandparent1");
@@ -2206,7 +2210,7 @@ mod tests {
     async fn test_delete_db_removes_checkpoints_from_all_parents() {
         use crate::config::{PutOptions, Settings, WriteOptions};
         use crate::manifest::store::{ManifestStore, StoredManifest};
-        use crate::{admin::CloneSourceSpec, Db};
+        use crate::{admin::CloneSourceSpec, RawDb as Db};
         use uuid::Uuid;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

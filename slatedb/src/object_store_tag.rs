@@ -3,7 +3,7 @@
 //!
 //! This module is the contract between SlateDB and a caching
 //! [`ObjectStore`](object_store::ObjectStore) wrapper passed to
-//! [`Db::builder`](crate::Db::builder) as the object store, for example an
+//! [`Db::builder`](crate::RawDb::builder) as the object store, for example an
 //! `ObjectStoreMirror` with a [`SlateDbMirrorPolicy`](crate::SlateDbMirrorPolicy).
 //!
 //! SlateDB inserts an [`ObjectStoreCallTag`] into the

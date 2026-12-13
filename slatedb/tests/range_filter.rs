@@ -13,7 +13,9 @@ use slatedb::db_stats::{
 use slatedb::instrumented_object_store_stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use slatedb::{Db, Filter, FilterBuilder, FilterPolicy, FilterQuery, FilterTarget, RowEntry};
+use slatedb::{
+    Filter, FilterBuilder, FilterPolicy, FilterQuery, FilterTarget, RawDb as Db, RowEntry,
+};
 use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
 
 /// SSTs written per test, each holding [`KEYS_PER_SST`] keys.

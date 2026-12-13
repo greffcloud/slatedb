@@ -1,13 +1,13 @@
-//! A cell shares one WAL, memtable, cache and compactor across namespaces.
+//! A database shares one WAL, memtable, cache and compactor across namespaces.
 //!
-//! The cell owner authorizes namespace IDs. Pass a namespace handle to application code.
+//! The database owner authorizes namespace IDs. Pass a namespace handle to application code.
 //! The handle can select a segment but cannot change namespaces or access physical keys.
 //! Namespace zero follows the same rules as all other namespaces.
 //!
 //! ```no_run
-//! # async fn example(cell: &slatedb::Cell) -> Result<(), slatedb::Error> {
+//! # async fn example(db: &slatedb::Db) -> Result<(), slatedb::Error> {
 //! use slatedb::bytes::Bytes;
-//! let volume = cell.namespace(42);
+//! let volume = db.namespace(42);
 //! volume.put(b"k", Bytes::from_static(b"v")).await?.await_durable().await?;
 //! let snapshot = volume.snapshot()?;
 //! assert_eq!(snapshot.get(b"k").await?.unwrap(), b"v".as_slice());
@@ -18,23 +18,31 @@
 //! The compiler rejects access to the owner through a namespace.
 //!
 //! ```compile_fail,E0599
-//! # fn example(cell: &slatedb::Cell) {
-//! cell.main().dangerously_get_raw_db_handle();
+//! # fn example(db: &slatedb::Db) {
+//! db.main().dangerously_get_raw_db_handle();
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0599
-//! # fn example(cell: &slatedb::Cell) {
-//! cell.main().namespace(42);
+//! # fn example(db: &slatedb::Db) {
+//! db.main().namespace(42);
 //! # }
 //! ```
 //!
-//! Use [crate::DbBuilder::build_cell] or [crate::DbReaderBuilder::build_cell] to open a cell.
+//! Only the owner can bypass namespace boundaries.
+//!
+//! ```compile_fail,E0599
+//! # fn example(db: &slatedb::Db) {
+//! db.get(b"unscoped");
+//! # }
+//! ```
+//!
+//! [Db] and [DbReader] use namespace routing. [RawDb] supports legacy databases.
 //! Every namespace starts in segment zero. Select another segment only when needed.
 
 use crate::config::PutOptions;
 use crate::tenant::{Scoped, TenantScan};
-use crate::{Db, DbReader, Error, PrefixExtractor, PrefixTarget, WriteBatch, WriteHandle};
+use crate::{Error, PrefixExtractor, PrefixTarget, RawDb, RawDbReader, WriteBatch, WriteHandle};
 use bytes::Bytes;
 use object_store::{path::Path, ObjectStore};
 use std::sync::Arc;
@@ -65,60 +73,89 @@ impl PrefixExtractor for Routing {
 
 pub(crate) fn check_custom_extractor(extractor: Option<&dyn PrefixExtractor>) -> Result<(), Error> {
     if extractor.is_some_and(|e| e.name().starts_with("slatedb.namespace.")) {
-        return Err(Error::invalid("reserved cell layout name".into()));
+        return Err(Error::invalid("reserved namespace layout name".into()));
     }
     Ok(())
 }
 
-/// The trusted owner of a writer or a reader. Only this handle can issue namespace handles.
-pub struct Cell<T = Db> {
-    inner: T,
+/// A database writer. Give applications a [Namespace] for their authorized ID.
+/// Use [RawDb] to open a legacy database or choose a custom segment extractor.
+#[derive(Clone)]
+pub struct Db {
+    pub(crate) inner: RawDb,
 }
 
-impl<T> Cell<T> {
-    pub(crate) fn new(inner: T) -> Self {
-        Self { inner }
-    }
+/// A read-only database with the same namespace boundaries as [Db].
+pub struct DbReader {
+    pub(crate) inner: RawDbReader,
+}
 
-    /// Issue a handle for an authorized ID. Each handle starts in segment zero.
-    pub fn namespace(&self, id: u64) -> Namespace<&T> {
-        Scoped {
-            id: NamespacePrefix::new(id),
-            inner: &self.inner,
+macro_rules! namespace_owner {
+    ($owner:ty, $raw:ty, $builder:ident) => {
+        impl $owner {
+            /// Configure a database that uses the fixed segment and namespace layout.
+            pub fn builder<P: Into<Path>>(
+                path: P,
+                store: Arc<dyn ObjectStore>,
+            ) -> crate::$builder<P> {
+                crate::$builder::new(path, store)
+            }
+
+            /// Issue a handle for an authorized ID. Each handle starts in segment zero.
+            pub fn namespace(&self, id: u64) -> Namespace<&$raw> {
+                Scoped {
+                    id: NamespacePrefix::new(id),
+                    inner: &self.inner,
+                }
+            }
+
+            /// Issue a handle for namespace zero.
+            pub fn main(&self) -> Namespace<&$raw> {
+                self.namespace(0)
+            }
+
+            /// Bypass all namespace bounds for administration or migration.
+            /// Raw writes must preserve the key layout. Never give this handle to application code.
+            pub fn dangerously_get_raw_db_handle(&self) -> &$raw {
+                &self.inner
+            }
+
+            /// Close this database.
+            pub async fn close(&self) -> Result<(), Error> {
+                self.inner.close().await
+            }
         }
-    }
-
-    /// Issue a handle for namespace zero.
-    pub fn main(&self) -> Namespace<&T> {
-        self.namespace(0)
-    }
-
-    /// Bypass all namespace bounds for administration or migration.
-    /// Raw writes must preserve the key layout. Never give this handle to application code.
-    pub fn dangerously_get_raw_db_handle(&self) -> &T {
-        &self.inner
-    }
+    };
 }
 
-impl Cell {
-    /// Open a cell. Use the writer builder for custom settings.
+namespace_owner!(Db, RawDb, DbBuilder);
+namespace_owner!(DbReader, RawDbReader, DbReaderBuilder);
+
+impl Db {
+    /// Open a database with namespace routing. Use [Self::builder] to configure the writer.
     pub async fn open(path: impl Into<Path>, store: Arc<dyn ObjectStore>) -> Result<Self, Error> {
-        Db::builder(path, store).build_cell().await
+        Self::builder(path, store).build().await
     }
 
-    /// Flush the shared database with the configured durability policy.
+    /// Flush all namespaces with the configured durability policy.
     pub async fn flush(&self) -> Result<(), Error> {
         self.inner.flush().await
     }
-
-    pub async fn close(&self) -> Result<(), Error> {
-        self.inner.close().await
-    }
 }
 
-impl Cell<DbReader> {
-    pub async fn close(&self) -> Result<(), Error> {
-        self.inner.close().await
+impl DbReader {
+    /// Open a reader on the live database or a checkpoint.
+    pub async fn open(
+        path: impl Into<Path>,
+        store: Arc<dyn ObjectStore>,
+        mode: crate::DbReaderMode,
+        options: crate::config::DbReaderOptions,
+    ) -> Result<Self, Error> {
+        Self::builder(path, store)
+            .with_reader_mode(mode)
+            .with_options(options)
+            .build()
+            .await
     }
 }
 
@@ -167,7 +204,7 @@ impl AsRef<[u8]> for NamespacePrefix {
 
 impl<T> Namespace<T> {
     pub fn namespace_id(&self) -> u64 {
-        namespace_of(self.id.as_ref()).expect("cell prefix")
+        namespace_of(self.id.as_ref()).expect("namespace prefix")
     }
 
     /// Select a segment. Snapshots and transactions keep their original sequence and pin.
@@ -182,7 +219,7 @@ impl<T> Namespace<T> {
     }
 }
 
-impl<'a> Namespace<&'a Db> {
+impl<'a> Namespace<&'a RawDb> {
     /// Start an atomic batch bound to this database and namespace.
     pub fn batch(&self) -> NamespaceBatch<'a> {
         NamespaceBatch {
@@ -195,7 +232,7 @@ impl<'a> Namespace<&'a Db> {
 
 /// All writes use the originating namespace. Discard the batch on a construction error.
 pub struct NamespaceBatch<'a> {
-    db: &'a Db,
+    db: &'a RawDb,
     id: NamespacePrefix,
     batch: WriteBatch,
 }

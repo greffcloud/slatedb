@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use slatedb::{admin, Db};
+use slatedb::{admin, RawDb as Db};
 
 use crate::error::Error;
 use crate::object_store_builder::validate_url_config_key;

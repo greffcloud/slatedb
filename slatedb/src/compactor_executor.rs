@@ -1301,7 +1301,7 @@ mod tests {
     use crate::test_utils::StringConcatMergeOperator;
     use crate::test_utils::{build_row_entries, build_sorted_runs, write_ssts, GatedObjectStore};
     use crate::types::{RowEntry, ValueDeletable};
-    use crate::Db;
+    use crate::RawDb as Db;
     use bytes::Bytes;
     use object_store::memory::InMemory;
     use object_store::path::Path;

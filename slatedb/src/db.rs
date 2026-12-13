@@ -8,7 +8,7 @@
 //! Basic usage of the `Db` struct:
 //!
 //! ```
-//! use slatedb::{Db, Error};
+//! use slatedb::{RawDb as Db, Error};
 //! use slatedb::object_store::memory::InMemory;
 //! use std::sync::Arc;
 //!
@@ -81,8 +81,10 @@ use slatedb_txn_obj::DirtyObject;
 
 use crate::db_status::{ClosedResultWriter, DbStatusManager, DurabilityWaiter};
 use crate::wal::{WalEvent, WalIterator, WalObserver, WalStatus};
-pub use builder::DbBuilder;
-pub use builder::DbReaderBuilder;
+/// Configure a raw writer. Use this for legacy keys or custom segment routing.
+pub type DbBuilder<P> = builder::DbBuilder<P, Db>;
+/// Configure a raw reader for the same key layout as its writer.
+pub type DbReaderBuilder<P> = builder::DbReaderBuilder<P, crate::RawDbReader>;
 
 pub(crate) mod builder;
 
@@ -768,7 +770,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::memory::InMemory;
     /// use std::sync::Arc;
     ///
@@ -799,7 +801,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::memory::InMemory;
     /// use std::sync::Arc;
     ///
@@ -824,7 +826,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -992,7 +994,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     /// use bytes::Bytes;
@@ -1047,7 +1049,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1087,7 +1089,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, config::ReadOptions, Error};
+    /// use slatedb::{RawDb as Db, config::ReadOptions, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1179,7 +1181,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1215,7 +1217,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, config::ScanOptions, config::DurabilityLevel, Error};
+    /// use slatedb::{RawDb as Db, config::ScanOptions, config::DurabilityLevel, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1274,7 +1276,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1333,7 +1335,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::config::ScanOptions;
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
@@ -1449,7 +1451,7 @@ impl Db {
     /// want only the freshest value per key should dedupe.
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use slatedb::ValueDeletable;
     /// use std::sync::Arc;
@@ -1515,7 +1517,7 @@ impl Db {
     /// on.
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::config::ScanOptions;
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
@@ -1576,7 +1578,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1617,7 +1619,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, config::{PutOptions, WriteOptions}, Error};
+    /// use slatedb::{RawDb as Db, config::{PutOptions, WriteOptions}, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1694,7 +1696,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1729,7 +1731,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, config::WriteOptions, Error};
+    /// use slatedb::{RawDb as Db, config::WriteOptions, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1772,7 +1774,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error, MergeOperator, MergeOperatorError};
+    /// use slatedb::{RawDb as Db, Error, MergeOperator, MergeOperatorError};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     /// use bytes::Bytes;
@@ -1835,7 +1837,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error, MergeOperator, MergeOperatorError, config::{MergeOptions, WriteOptions}};
+    /// use slatedb::{RawDb as Db, Error, MergeOperator, MergeOperatorError, config::{MergeOptions, WriteOptions}};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     /// use bytes::Bytes;
@@ -1904,7 +1906,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{WriteBatch, Db, Error};
+    /// use slatedb::{WriteBatch, RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1946,7 +1948,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{WriteBatch, Db, config::WriteOptions, Error};
+    /// use slatedb::{WriteBatch, RawDb as Db, config::WriteOptions, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -1990,7 +1992,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
     ///
@@ -2033,7 +2035,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```
-    /// use slatedb::{Db, Error};
+    /// use slatedb::{RawDb as Db, Error};
     /// use slatedb::config::{FlushOptions, FlushType};
     /// use slatedb::object_store::{ObjectStore, memory::InMemory};
     /// use std::sync::Arc;
@@ -2101,7 +2103,7 @@ impl Db {
     /// ## Examples
     ///
     /// ```rust
-    /// use slatedb::{Db, IsolationLevel};
+    /// use slatedb::{RawDb as Db, IsolationLevel};
     /// use slatedb::object_store::memory::InMemory;
     /// use std::sync::Arc;
     ///
@@ -2148,7 +2150,7 @@ impl Db {
     /// - [`crate::ErrorKind::Invalid`] if `started_seq` is after the last committed
     ///   sequence number.
     ///
-    /// [`DbBuilder::with_conflict_window_commits`]: crate::DbBuilder::with_conflict_window_commits
+    /// [`DbBuilder::with_conflict_window_commits`]: crate::RawDbBuilder::with_conflict_window_commits
     pub fn begin_commit_at_seq(
         &self,
         isolation_level: IsolationLevel,
