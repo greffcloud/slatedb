@@ -2,6 +2,7 @@ use crate::bytes_range::BytesRange;
 use crate::db_transaction::ReadSet;
 use crate::error::SlateDBError;
 use crate::oracle::{DbOracle, Oracle};
+use crate::snapshot_manager::{ActivePins, PinPlan};
 use crate::utils::IdGenerator;
 use bytes::Bytes;
 use log::warn;
@@ -322,7 +323,7 @@ struct TransactionManagerInner {
     /// The started sequence numbers that flushes and compaction retain what they see of, by
     /// transaction id: a transaction's, from its start until it ends, or until the last
     /// iterator of its scans drops if one outlives it (see `RetentionPin`).
-    retained: HashMap<Uuid, u64>,
+    retained: ActivePins,
     /// The oracle for tracking the last committed sequence number.
     oracle: Arc<DbOracle>,
 }
@@ -348,7 +349,7 @@ impl TransactionManager {
                 window_sorted: true,
                 conflict_window_commits,
                 window_floor_seq: 0,
-                retained: HashMap::new(),
+                retained: ActivePins::default(),
                 oracle,
             })),
             db_rand,
@@ -413,7 +414,12 @@ impl TransactionManager {
     /// The started sequence is captured from the oracle while the transaction manager lock
     /// is held, so registration and sequence assignment happen atomically from the manager's
     /// perspective.
+    #[cfg(test)]
     pub(crate) fn new_transaction(&self) -> (Uuid, u64) {
+        self.register(None)
+    }
+
+    pub(crate) fn register(&self, tenant: Option<crate::TenantId>) -> (Uuid, u64) {
         let txn_id = self.db_rand.rng().gen_uuid();
         let mut inner = self.inner.write();
         let seq = inner.oracle.last_committed_seq();
@@ -429,7 +435,7 @@ impl TransactionManager {
                 read_ranges: Vec::new(),
             },
         );
-        inner.retained.insert(txn_id, seq);
+        inner.retained.insert(txn_id, seq, tenant);
         (txn_id, seq)
     }
 
@@ -449,7 +455,7 @@ impl TransactionManager {
         {
             let mut inner = self.inner.write();
             inner.active_txns.insert(txn_id, txn_state);
-            inner.retained.insert(txn_id, seq);
+            inner.retained.insert(txn_id, seq, None);
         }
 
         txn_id
@@ -703,7 +709,16 @@ impl TransactionManager {
     /// read, so compaction need not retain the versions visible at their start.
     pub(crate) fn min_active_seq(&self) -> Option<u64> {
         let inner = self.inner.read();
-        inner.retained.values().copied().min()
+        inner.retained.min()
+    }
+
+    pub(crate) fn retention_plan(&self, global: u64) -> PinPlan {
+        let mut plan = PinPlan {
+            global,
+            pins: Vec::new(),
+        };
+        self.inner.read().retained.collect(&mut plan);
+        plan
     }
 }
 

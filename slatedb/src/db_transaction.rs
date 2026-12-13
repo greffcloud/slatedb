@@ -141,7 +141,16 @@ impl DbTransaction {
         txn_manager: Arc<TransactionManager>,
         isolation_level: IsolationLevel,
     ) -> Self {
-        let (txn_id, seq) = txn_manager.new_transaction();
+        Self::new_scoped(db_inner, txn_manager, isolation_level, None)
+    }
+
+    pub(crate) fn new_scoped(
+        db_inner: Arc<DbInner>,
+        txn_manager: Arc<TransactionManager>,
+        isolation_level: IsolationLevel,
+        scope: Option<crate::TenantId>,
+    ) -> Self {
+        let (txn_id, seq) = txn_manager.register(scope);
 
         Self {
             txn_id,

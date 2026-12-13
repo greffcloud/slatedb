@@ -5,7 +5,8 @@ use slatedb::{
     admin::AdminBuilder,
     config::{CompactorOptions, FlushOptions, FlushType},
     object_store::{memory::InMemory, ObjectStore},
-    Db, DbReader, DbReaderMode, PrefixExtractor, PrefixTarget, Settings, WriteBatch,
+    Db, DbReader, DbReaderMode, IsolationLevel, PrefixExtractor, PrefixTarget, Settings,
+    WriteBatch,
 };
 use std::{
     sync::Arc,
@@ -44,6 +45,8 @@ enum Mode {
     Tenant,
     Shard,
     Segment,
+    RawTxn,
+    TenantTxn,
 }
 use Mode::*;
 
@@ -74,6 +77,9 @@ async fn run(
     }
     let db = builder.build().await?;
     let admin = AdminBuilder::new("db", store.clone()).build();
+    let mut raw_txns = Vec::new();
+    let mut tenant_txns = Vec::new();
+    let raw = matches!(mode, Raw | RawTxn);
     let mut global = None;
     let mut local = Vec::new();
     let rounds = if flushes == 0 { 128 } else { 16 };
@@ -88,10 +94,10 @@ async fn run(
         let mut batch = WriteBatch::new();
         for i in usize::from(idle && r > 0)..n {
             for k in 0..keys {
-                if mode == Raw {
+                if raw {
                     batch.put_bytes(Bytes::copy_from_slice(&raw_key(i, k)), value.clone());
                 } else {
-                    batch.tenant(id(i)).put(&k.to_be_bytes(), value.clone());
+                    batch.tenant(id(i)).put(&k.to_be_bytes(), value.clone())?;
                 }
             }
         }
@@ -100,11 +106,15 @@ async fn run(
         write += elapsed;
         samples.push(elapsed.as_nanos());
         if r == 0 && pins > 0 {
-            if mode == Raw {
-                global = Some(db.snapshot()?);
-            } else {
-                for i in 0..pins {
-                    local.push(db.tenant(id(i)).snapshot()?);
+            for i in 0..pins {
+                match mode {
+                    RawTxn => raw_txns.push(db.begin(IsolationLevel::Snapshot)?),
+                    TenantTxn => {
+                        tenant_txns.push(db.tenant(id(i)).begin(IsolationLevel::Snapshot)?)
+                    }
+                    Raw if i == 0 => global = Some(db.snapshot()?),
+                    Raw => (),
+                    _ => local.push(db.tenant(id(i)).snapshot()?),
                 }
             }
         }
@@ -136,9 +146,11 @@ async fn run(
         compact = start.elapsed();
     }
     for i in 0..pins {
-        let old = match &global {
-            Some(s) => s.get(raw_key(i, 0)).await?,
-            None => local[i].get(0u64.to_be_bytes()).await?,
+        let old = match mode {
+            RawTxn => raw_txns[i].get(raw_key(i, 0)).await?,
+            TenantTxn => tenant_txns[i].get(0u64.to_be_bytes()).await?,
+            Raw => global.as_ref().unwrap().get(raw_key(i, 0)).await?,
+            _ => local[i].get(0u64.to_be_bytes()).await?,
         };
         assert_eq!(old.unwrap().as_ref(), vec![0u8; size]);
     }
@@ -147,7 +159,7 @@ async fn run(
     let now = Instant::now();
     for j in 0..reads {
         let i = j.wrapping_mul(997) % n;
-        let got = if mode == Raw {
+        let got = if raw {
             db.get(raw_key(i, 0)).await?
         } else {
             db.tenant(id(i)).get(0u64.to_be_bytes()).await?
@@ -217,7 +229,7 @@ async fn run(
     println!("{mode:?},{n},{size},{pins},{flushes},{},{},{read_ns},{},{},{},{},{pinned},{cut_us},{open_us},{manifest_size},{idle}",
         write.as_nanos()/updates as u128,samples[rounds*95/100]/1000,
         publish.as_micros(),compact.as_micros(),m.all_sst_views().count(),bytes(&m));
-    drop((global, local));
+    drop((global, local, raw_txns, tenant_txns));
     db.close().await?;
     Ok(())
 }
@@ -240,6 +252,26 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     println!("mode,tenants,value_bytes,pins,flushes,write_ns_key,p95_batch_us,read_ns,flush_us,wait_compact_us,files,live_bytes,cut_bytes,cut_us,open_first_us,manifest_bytes,idle");
+    if std::env::args().nth(2).as_deref() == Some("transactions") {
+        for rep in 0..repeat {
+            for (n, size, pins, flushes) in [
+                (128, 4096, 1, 1),
+                (128, 4096, 16, 1),
+                (128, 4096, 128, 1),
+                (128, 4096, 1, 4),
+                (1024, 128, 1, 1),
+            ] {
+                let mut modes = [RawTxn, TenantTxn];
+                if rep % 2 != 0 {
+                    modes.reverse();
+                }
+                for mode in modes {
+                    run(mode, n, size, pins, flushes, false).await?;
+                }
+            }
+        }
+        return Ok(());
+    }
     for rep in 0..repeat {
         let mut modes = [Raw, Tenant, Shard, Segment];
         modes.rotate_left((rep / 2) % 4);
@@ -293,7 +325,7 @@ async fn attach(pages: u64, copy: bool) -> Result<()> {
     for page in 0..pages {
         batch
             .tenant(id(0))
-            .put(&page.to_be_bytes(), Bytes::from(vec![page as u8; 4096]));
+            .put(&page.to_be_bytes(), Bytes::from(vec![page as u8; 4096]))?;
     }
     src.write(batch).await?;
     let cut = src.tenant(id(0)).checkpoint(None).await?;
@@ -311,7 +343,7 @@ async fn attach(pages: u64, copy: bool) -> Result<()> {
         let mut batch = WriteBatch::new();
         let mut count = 0;
         while let Some(row) = scan.next().await? {
-            batch.tenant(id(0)).put(&row.key, row.value);
+            batch.tenant(id(0)).put(&row.key, row.value)?;
             count += 1;
             if count % 128 == 0 {
                 dest.write(std::mem::take(&mut batch)).await?;

@@ -22,8 +22,8 @@ async fn boundaries_transactions_and_checkpoint() -> Result<(), Error> {
     let b = db.tenant(B);
     let mut batch = WriteBatch::new();
     for id in [A, B] {
-        batch.tenant(id).put(b"", Bytes::from_static(b"metadata"));
-        batch.tenant(id).put(b"k", Bytes::copy_from_slice(&id));
+        batch.tenant(id).put(b"", Bytes::from_static(b"metadata"))?;
+        batch.tenant(id).put(b"k", Bytes::copy_from_slice(&id))?;
     }
     db.write(batch).await?;
     let txn = a.begin(IsolationLevel::SerializableSnapshot)?;
@@ -51,7 +51,12 @@ async fn boundaries_transactions_and_checkpoint() -> Result<(), Error> {
         .build()
         .await?;
     assert!(reader.tenant(A).scan(..).await?.next().await?.is_none());
-    let mut scan = reader.tenant(B).scan(..).await?;
+    let saved = reader.tenant(B).snapshot().await?;
+    assert_eq!(
+        saved.get_key_value(b"k").await?.unwrap().key,
+        b"k".as_slice()
+    );
+    let mut scan = saved.scan(..).await?;
     assert!(scan.next().await?.unwrap().key.is_empty());
     assert_eq!(scan.next().await?.unwrap().value, B.as_slice());
     assert!(scan.next().await?.is_none());
@@ -116,7 +121,7 @@ async fn shared_compaction_preserves_scoped_and_global_history(
         for n in 0..64 {
             batch
                 .tenant([n; 32])
-                .put(b"k", Bytes::from(vec![round; 4096]));
+                .put(b"k", Bytes::from(vec![round; 4096]))?;
         }
         db.write(batch).await?;
         if round == 0 || round == 1 {
@@ -232,5 +237,198 @@ async fn a_flush_retry_uses_the_original_pins_and_respects_global_transactions()
         .flush_retention(db.last_committed_seq())
         .scopes
         .is_none());
+    db.close().await
+}
+
+#[tokio::test]
+async fn transactions_keep_only_their_range_until_the_last_scan_drops() -> Result<(), Error> {
+    let db = Db::open("transactions", Arc::new(InMemory::new())).await?;
+    let a = db.tenant(A);
+    let b = db.tenant(B);
+    a.put(b"k", Bytes::from_static(b"old")).await?;
+    let reader = a.begin(IsolationLevel::SerializableSnapshot)?;
+    let seq = reader.seq();
+    let mut rows = reader.scan(..).await?;
+    reader.rollback();
+    let left = a.begin(IsolationLevel::Snapshot)?;
+    let right = b.begin(IsolationLevel::Snapshot)?;
+    let conflict = a.begin(IsolationLevel::Snapshot)?;
+    left.put(b"k", Bytes::from_static(b"new"))?;
+    right.put(b"k", Bytes::from_static(b"other"))?;
+    conflict.delete(b"k")?;
+    left.commit().await?;
+    right.commit().await?;
+    assert!(conflict.commit().await.is_err());
+    let last = db.last_committed_seq();
+    let scopes = db.inner.flush_retention(last).scopes.unwrap();
+    let mut cursor = 0;
+    assert_eq!(scopes.boundary(&A, &mut cursor), seq);
+    assert_eq!(scopes.boundary(&B, &mut cursor), last);
+    flush(&db).await?;
+    assert_eq!(rows.next().await?.unwrap().value, b"old".as_slice());
+    drop(rows);
+    assert_eq!(db.inner.txn_manager.min_active_seq(), None);
+    assert_eq!(a.get(b"k").await?.unwrap(), b"new".as_slice());
+    assert_eq!(b.get(b"k").await?.unwrap(), b"other".as_slice());
+    db.close().await
+}
+
+#[tokio::test]
+async fn derived_snapshot_checks_bounds_and_keeps_its_scope() -> Result<(), Error> {
+    let db = Db::open("derived", Arc::new(InMemory::new())).await?;
+    let b = db.tenant(B);
+    b.put(b"", Bytes::from_static(b"first")).await?;
+    let base = b.snapshot()?;
+    assert!(base.at_seq(base.seq() - 1).is_err());
+    assert!(base.at_seq(base.seq() + 1).is_err());
+    b.put_with_options(
+        &[255; 80],
+        Bytes::from_static(b"second"),
+        &PutOptions::default(),
+    )
+    .await?;
+    let seq = db.last_committed_seq();
+    let pin = base.at_seq(seq)?;
+    drop(base);
+    b.delete(&[255; 80]).await?;
+    flush(&db).await?;
+    assert_eq!(pin.seq(), seq);
+    assert_eq!(db.inner.snapshot_manager.min_active_seq(), Some(seq));
+    assert!(pin.at_seq(seq - 1).is_err());
+    assert_eq!(
+        pin.get_key_value([255; 80]).await?.unwrap().key.as_ref(),
+        &[255; 80]
+    );
+    assert_eq!(
+        pin.get_with_options(b"", &ReadOptions::default())
+            .await?
+            .unwrap(),
+        b"first".as_slice()
+    );
+    let mut rows = pin.scan_with_options(.., &ScanOptions::default()).await?;
+    drop(pin);
+    rows.seek([255; 80]).await?;
+    assert_eq!(rows.next().await?.unwrap().value, b"second".as_slice());
+    assert!(rows.next().await?.is_none());
+    drop(rows);
+    assert_eq!(db.inner.snapshot_manager.min_active_seq(), None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn retry_after_reopen_returns_the_first_cut_and_never_shares_tokens_between_tenants(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let objects = Arc::new(InMemory::new());
+    let admin = AdminBuilder::new("retries", objects.clone()).build();
+    let gated = Arc::new(crate::test_utils::GatedObjectStore::new(objects.clone()));
+    let db = Db::open("retries", gated.clone()).await?;
+    let a = db.tenant(A);
+    let token = Uuid::new_v4();
+    let id = a.checkpoint_id(token);
+    for ttl in [
+        Duration::ZERO,
+        Duration::MAX,
+        Duration::from_secs(u64::from(u32::MAX)),
+    ] {
+        assert!(a.checkpoint_with_token(token, Some(ttl)).await.is_err());
+    }
+    assert!(admin.list_checkpoints(None).await?.is_empty());
+    a.put(b"k", Bytes::from_static(b"before")).await?;
+    flush(&db).await?;
+    // Both attempts must pass the initial lookup before either can reserve a manifest.
+    let gate = &gated.put_opts_gate;
+    gate.close();
+    let both = gate.arrivals() + 2;
+    let (left, right, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            a.checkpoint_with_token(token, None),
+            a.checkpoint_with_token(token, None),
+            async {
+                gate.wait_for_arrivals(both).await;
+                gate.release();
+            }
+        )
+    })
+    .await?;
+    let (left, right) = (left?, right?);
+    assert_eq!(left.id, id);
+    assert_eq!(left.manifest_id, right.manifest_id);
+    assert_eq!(admin.list_checkpoints(None).await?.len(), 1);
+    a.put(b"k", Bytes::from_static(b"after")).await?;
+    db.close().await?;
+    let db = Db::open("retries", objects.clone()).await?;
+    let retry = db
+        .tenant(A)
+        .checkpoint_with_token(token, Some(Duration::from_secs(60)))
+        .await?;
+    assert_eq!(retry.manifest_id, left.manifest_id);
+    assert!(db
+        .checkpoint_state(id)
+        .await?
+        .checkpoint()
+        .expire_time
+        .is_none());
+    let independent = db.tenant(B).checkpoint_with_token(token, None).await?;
+    assert_ne!(independent.id, id);
+    assert_eq!(admin.list_checkpoints(None).await?.len(), 2);
+    let old = DbReader::builder("retries", objects)
+        .with_reader_mode(DbReaderMode::Checkpoint(id))
+        .build()
+        .await?;
+    assert_eq!(
+        old.tenant(A).get(b"k").await?.unwrap(),
+        b"before".as_slice()
+    );
+    assert_eq!(db.tenant(A).get(b"k").await?.unwrap(), b"after".as_slice());
+    old.close().await?;
+    db.close().await?;
+    Ok(())
+}
+
+#[test]
+fn account_for_the_prefix_before_allocating() {
+    let limit = u32::MAX as usize;
+    assert!(check_size(limit - 32, limit).is_ok());
+    assert!(check_size(limit - 31, 0).is_err());
+    assert!(check_size(usize::MAX, 0).is_err());
+}
+
+#[tokio::test]
+async fn reverse_range_and_expiry_keep_neighbor_values_private() -> Result<(), Error> {
+    use crate::config::Ttl;
+    let db = Db::open("reverse", Arc::new(InMemory::new())).await?;
+    let mut neighbor = A;
+    neighbor[31] = 1;
+    let a = db.tenant(A);
+    for suffix in [b"".as_slice(), b"key", &[255; 32], &[255; 33]] {
+        for id in [A, neighbor, B] {
+            db.tenant(id)
+                .put(suffix, Bytes::copy_from_slice(&id))
+                .await?;
+        }
+    }
+    a.put_with_options(
+        b"key",
+        Bytes::from_static(b"expired"),
+        &PutOptions {
+            ttl: Ttl::ExpireAtMillis(0),
+            ..Default::default()
+        },
+    )
+    .await?;
+    flush(&db).await?;
+    assert!(a.get(b"key").await?.is_none());
+    let options = ScanOptions::default().with_order(crate::IterationOrder::Descending);
+    let mut rows = a.scan_with_options(.., &options).await?;
+    for expected in [&[255; 33][..], &[255; 32], b""] {
+        let row = rows.next().await?.unwrap();
+        assert_eq!(row.key.as_ref(), expected);
+        assert_eq!(row.value.as_ref(), A.as_slice());
+    }
+    assert!(rows.next().await?.is_none());
+    assert_eq!(
+        db.tenant(neighbor).get(b"key").await?.unwrap().as_ref(),
+        &neighbor
+    );
     db.close().await
 }

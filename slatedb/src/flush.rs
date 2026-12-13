@@ -438,11 +438,9 @@ impl DbInner {
 
     /// The retention boundary with `durable_seq` as its durable input.
     pub(crate) fn retention_at(&self, durable_seq: u64) -> Retention {
-        let global = self
-            .txn_manager
-            .min_active_seq()
-            .map_or(durable_seq, |t| t.min(durable_seq));
-        self.snapshot_manager.retention(global)
+        // A transaction can hand its pin to a snapshot. Sample in the same order.
+        self.snapshot_manager
+            .retention(self.txn_manager.retention_plan(durable_seq))
     }
 
     #[cfg(test)]

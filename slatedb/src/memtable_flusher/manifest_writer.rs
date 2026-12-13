@@ -1019,8 +1019,8 @@ impl ManifestWriterHandler {
         attached_wal_boundary: Option<u64>,
     ) -> Result<DirtyObject<Manifest>, SlateDBError> {
         let min_active_snapshot_seq = [
-            self.db.snapshot_manager.min_active_seq(),
             self.db.txn_manager.min_active_seq(),
+            self.db.snapshot_manager.min_active_seq(),
         ]
         .into_iter()
         .flatten()

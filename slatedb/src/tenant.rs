@@ -1,5 +1,27 @@
-//! Logical tenant ranges in one database. Keep the physical layout of volume keys.
+//! Tenant keys in one database share the WAL, memtable, cache and compactor.
+//!
+//! The physical key contains a 32-byte tenant ID followed by a relative key.
+//! Only trusted code should hold the raw database. Authorize the ID before opening a handle.
+//! A snapshot or transaction pins versions in this tenant. Its scans hold the pin until drop.
+//! A checkpoint can keep entire shared files. Keep its ID until you delete or expire it.
+//!
+//! ```no_run
+//! # async fn example(db: &slatedb::Db, id: slatedb::TenantId) -> Result<(), slatedb::Error> {
+//! use slatedb::{bytes::Bytes, IsolationLevel};
+//! let volume = db.tenant(id);
+//! let tx = volume.begin(IsolationLevel::Snapshot)?;
+//! tx.put(b"page", Bytes::from_static(b"contents"))?;
+//! if let Some(write) = tx.commit().await? {
+//!     write.await_durable().await?;
+//! }
+//! let snapshot = volume.snapshot()?;
+//! assert_eq!(snapshot.get(b"page").await?.unwrap(), b"contents".as_slice());
+//! # Ok(())
+//! # }
+//! ```
 
+use crate::config::{PutOptions, ReadOptions, ScanOptions};
+use crate::DbReaderSnapshot;
 use crate::{
     ByteRangeBounds, CheckpointCreateResult, Db, DbIterator, DbReader, DbSnapshot, DbTransaction,
     Error, IsolationLevel, KeyValue, WriteBatch, WriteHandle,
@@ -7,12 +29,14 @@ use crate::{
 use bytes::Bytes;
 use smallvec::SmallVec;
 use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
 
 /// A fixed width prevents one tenant's prefix from containing another.
 pub type TenantId = [u8; 32];
 
 /// Keys in this handle are relative to the tenant. The raw database still has full access.
 /// Give untrusted callers only scoped operations. Reserve the tenant key space in the raw DB.
+#[derive(Clone, Copy)]
 pub struct Tenant<T> {
     id: TenantId,
     inner: T,
@@ -39,6 +63,16 @@ fn key(id: &TenantId, suffix: &[u8]) -> SmallVec<[u8; 64]> {
     bytes
 }
 
+// Validate before allocating the physical key. The raw batch API asserts these limits.
+fn check_size(suffix: usize, value: usize) -> Result<(), Error> {
+    if suffix > u32::MAX as usize - size_of::<TenantId>() || value > u32::MAX as usize {
+        return Err(Error::invalid(
+            "tenant key or value exceeds the database size limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn owned(id: &TenantId, suffix: &[u8]) -> Bytes {
     let mut bytes = Vec::with_capacity(id.len() + suffix.len());
     bytes.extend_from_slice(id);
@@ -52,16 +86,27 @@ pub struct TenantScan {
     rows: DbIterator,
 }
 
+fn relative(id: &TenantId, mut row: KeyValue) -> Result<KeyValue, Error> {
+    if !row.key.starts_with(id) {
+        return Err(Error::invalid("row outside tenant range".into()));
+    }
+    row.key = row.key.slice(id.len()..);
+    Ok(row)
+}
+
 impl TenantScan {
+    /// Seek inside this scan, using a tenant-relative key.
+    pub async fn seek(&mut self, suffix: impl AsRef<[u8]>) -> Result<(), Error> {
+        self.rows.seek(key(&self.id, suffix.as_ref())).await
+    }
+
+    /// Read the next row in the configured order.
     pub async fn next(&mut self) -> Result<Option<KeyValue>, Error> {
-        let Some(mut row) = self.rows.next().await? else {
-            return Ok(None);
-        };
-        if !row.key.starts_with(&self.id) {
-            return Err(Error::invalid("row outside tenant range".into()));
-        }
-        row.key = row.key.slice(self.id.len()..);
-        Ok(Some(row))
+        self.rows
+            .next()
+            .await?
+            .map(|row| relative(&self.id, row))
+            .transpose()
     }
 }
 
@@ -69,15 +114,52 @@ impl TenantScan {
 macro_rules! reads {
     ($source:ty) => {
         impl Tenant<$source> {
+            /// Look up a relative key. An empty key addresses the prefix itself.
             pub async fn get(&self, suffix: impl AsRef<[u8]>) -> Result<Option<Bytes>, Error> {
                 self.inner.get(key(&self.id, suffix.as_ref())).await
             }
 
+            /// Read a value with explicit durability and cache options.
+            pub async fn get_with_options(
+                &self,
+                suffix: impl AsRef<[u8]>,
+                options: &ReadOptions,
+            ) -> Result<Option<Bytes>, Error> {
+                self.inner
+                    .get_with_options(key(&self.id, suffix.as_ref()), options)
+                    .await
+            }
+
+            /// Read a row and its sequence. The returned key has no tenant prefix.
+            pub async fn get_key_value(
+                &self,
+                suffix: impl AsRef<[u8]>,
+            ) -> Result<Option<KeyValue>, Error> {
+                self.inner
+                    .get_key_value(key(&self.id, suffix.as_ref()))
+                    .await?
+                    .map(|row| relative(&self.id, row))
+                    .transpose()
+            }
+
+            /// Scan relative bounds. The iterator returns relative keys.
             pub async fn scan(
                 &self,
                 range: impl ByteRangeBounds + Send,
             ) -> Result<TenantScan, Error> {
-                let rows = self.inner.scan_prefix(self.id, range).await?;
+                self.scan_with_options(range, &ScanOptions::default()).await
+            }
+
+            /// Both bounds are relative. An open end stops at the tenant boundary.
+            pub async fn scan_with_options(
+                &self,
+                range: impl ByteRangeBounds + Send,
+                options: &ScanOptions,
+            ) -> Result<TenantScan, Error> {
+                let rows = self
+                    .inner
+                    .scan_prefix_with_options(self.id, range, options)
+                    .await?;
                 Ok(TenantScan { id: self.id, rows })
             }
         }
@@ -87,13 +169,60 @@ reads!(&Db);
 reads!(&DbReader);
 reads!(Arc<DbSnapshot>);
 reads!(DbTransaction);
+reads!(Arc<DbReaderSnapshot>);
+
+impl Tenant<&DbReader> {
+    /// Capture the reader's current state and keep the reader lease alive.
+    pub async fn snapshot(&self) -> Result<Tenant<Arc<DbReaderSnapshot>>, Error> {
+        Ok(Tenant {
+            id: self.id,
+            inner: self.inner.snapshot().await?,
+        })
+    }
+}
+
+impl Tenant<Arc<DbReaderSnapshot>> {
+    pub fn seq(&self) -> u64 {
+        self.inner.seq()
+    }
+}
+
+impl Tenant<Arc<DbSnapshot>> {
+    pub fn seq(&self) -> u64 {
+        self.inner.seq()
+    }
+
+    /// Derive a later read without widening the original retention pin.
+    pub fn at_seq(&self, seq: u64) -> Result<Self, Error> {
+        Ok(Self {
+            id: self.id,
+            inner: self.inner.tenant_at_seq(self.id, seq)?,
+        })
+    }
+}
 
 impl Tenant<&Db> {
+    /// Write one value. Await the returned handle for durability.
     pub async fn put(&self, suffix: &[u8], value: Bytes) -> Result<WriteHandle, Error> {
-        self.inner.put_bytes(owned(&self.id, suffix), value).await
+        self.put_with_options(suffix, value, &PutOptions::default())
+            .await
+    }
+
+    /// Set expiry without assigning a database-wide sequence.
+    pub async fn put_with_options(
+        &self,
+        suffix: &[u8],
+        value: Bytes,
+        options: &PutOptions,
+    ) -> Result<WriteHandle, Error> {
+        check_size(suffix.len(), value.len())?;
+        self.inner
+            .put_bytes_with_options(owned(&self.id, suffix), value, options, &Default::default())
+            .await
     }
 
     pub async fn delete(&self, suffix: &[u8]) -> Result<WriteHandle, Error> {
+        check_size(suffix.len(), 0)?;
         self.inner.delete(key(&self.id, suffix)).await
     }
 
@@ -102,7 +231,7 @@ impl Tenant<&Db> {
         self.inner.inner.check_closed()?;
         Ok(Tenant {
             id: self.id,
-            inner: DbSnapshot::for_tenant(self.inner.inner.clone(), self.id),
+            inner: DbSnapshot::for_tenant(self.inner.inner.clone(), self.id, None),
         })
     }
 
@@ -116,11 +245,43 @@ impl Tenant<&Db> {
             .await
     }
 
-    /// Transactions use the existing database-wide retention and conflict tracking.
+    /// Return the stable checkpoint ID for a caller-supplied operation token.
+    pub fn checkpoint_id(&self, token: Uuid) -> Uuid {
+        let mut hash = blake3::Hasher::new_derive_key("slatedb tenant checkpoint v1");
+        hash.update(&self.id);
+        hash.update(token.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    }
+
+    /// Persist the token before the first attempt. Retry with the same token after a timeout.
+    /// The first successful publication sets the sequence and lifetime. Never reuse a token
+    /// after deletion or expiry. The database stores no record of deleted checkpoints.
+    pub async fn checkpoint_with_token(
+        &self,
+        token: Uuid,
+        lifetime: Option<Duration>,
+    ) -> Result<CheckpointCreateResult, Error> {
+        self.inner
+            .prefix_checkpoint(&self.id, lifetime, Some(self.checkpoint_id(token)))
+            .await
+    }
+
+    /// Register a tenant read boundary. Conflict detection still uses the full physical keys.
     pub fn begin(&self, isolation: IsolationLevel) -> Result<Tenant<DbTransaction>, Error> {
         Ok(Tenant {
             id: self.id,
-            inner: self.inner.begin(isolation)?,
+            inner: {
+                let db = &self.inner.inner;
+                db.check_closed()?;
+                DbTransaction::new_scoped(
+                    db.clone(),
+                    db.txn_manager.clone(),
+                    isolation,
+                    Some(self.id),
+                )
+            },
         })
     }
 }
@@ -133,24 +294,57 @@ impl WriteBatch {
 }
 
 impl Tenant<&mut WriteBatch> {
-    pub fn put(&mut self, suffix: &[u8], value: Bytes) {
-        self.inner.put_bytes(owned(&self.id, suffix), value);
+    /// Add a value. Discard the batch on any error during construction.
+    pub fn put(&mut self, suffix: &[u8], value: Bytes) -> Result<(), Error> {
+        self.put_with_options(suffix, value, &PutOptions::default())
     }
 
-    pub fn delete(&mut self, suffix: &[u8]) {
+    pub fn put_with_options(
+        &mut self,
+        suffix: &[u8],
+        value: Bytes,
+        options: &PutOptions,
+    ) -> Result<(), Error> {
+        check_size(suffix.len(), value.len())?;
+        self.inner
+            .put_bytes_with_options(owned(&self.id, suffix), value, options);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, suffix: &[u8]) -> Result<(), Error> {
+        check_size(suffix.len(), 0)?;
         self.inner.delete(key(&self.id, suffix));
+        Ok(())
     }
 }
 
 impl Tenant<DbTransaction> {
+    /// The database sequence at the start of the transaction.
+    pub fn seq(&self) -> u64 {
+        self.inner.seqnum()
+    }
+
+    pub fn put_with_options(
+        &self,
+        suffix: &[u8],
+        value: Bytes,
+        options: &PutOptions,
+    ) -> Result<(), Error> {
+        check_size(suffix.len(), value.len())?;
+        self.inner
+            .put_bytes_with_options(owned(&self.id, suffix), value, options)
+    }
+
     pub fn put(&self, suffix: &[u8], value: Bytes) -> Result<(), Error> {
-        self.inner.put_bytes(owned(&self.id, suffix), value)
+        self.put_with_options(suffix, value, &PutOptions::default())
     }
 
     pub fn delete(&self, suffix: &[u8]) -> Result<(), Error> {
+        check_size(suffix.len(), 0)?;
         self.inner.delete(key(&self.id, suffix))
     }
 
+    /// Commit all writes atomically. Await the returned handle for durability.
     pub async fn commit(self) -> Result<Option<WriteHandle>, Error> {
         self.inner.commit().await
     }

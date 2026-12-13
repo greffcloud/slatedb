@@ -69,10 +69,7 @@ pub(crate) struct SnapshotManager {
 }
 
 struct SnapshotManagerInner {
-    /// Map of snapshot id to sequence number.
-    active_snapshots: HashMap<Uuid, u64>,
-    // Allocate only for active tenant snapshots. Leave ordinary pin sizes unchanged.
-    tenants: HashMap<Uuid, (crate::TenantId, u64)>,
+    pins: ActivePins,
     /// The oracle for tracking the last committed sequence number.
     oracle: Arc<DbOracle>,
 }
@@ -81,8 +78,7 @@ impl SnapshotManager {
     pub(crate) fn new(oracle: Arc<DbOracle>, db_rand: Arc<DbRand>) -> Self {
         Self {
             inner: RwLock::new(SnapshotManagerInner {
-                active_snapshots: HashMap::new(),
-                tenants: HashMap::new(),
+                pins: ActivePins::default(),
                 oracle,
             }),
             db_rand,
@@ -93,29 +89,24 @@ impl SnapshotManager {
         let snapshot_id = self.db_rand.rng().gen_uuid();
         let mut inner = self.inner.write();
         let seq = seq.unwrap_or_else(|| inner.oracle.last_committed_seq());
-        inner.active_snapshots.insert(snapshot_id, seq);
+        inner.pins.insert(snapshot_id, seq, None);
         (snapshot_id, seq)
     }
 
-    pub(crate) fn new_tenant_snapshot(&self, tenant: crate::TenantId) -> (Uuid, u64) {
+    pub(crate) fn new_tenant_snapshot(
+        &self,
+        tenant: crate::TenantId,
+        seq: Option<u64>,
+    ) -> (Uuid, u64) {
         let id = self.db_rand.rng().gen_uuid();
         let mut inner = self.inner.write();
-        let seq = inner.oracle.last_committed_seq();
-        inner.tenants.insert(id, (tenant, seq));
+        let seq = seq.unwrap_or_else(|| inner.oracle.last_committed_seq());
+        inner.pins.insert(id, seq, Some(tenant));
         (id, seq)
     }
 
     pub(crate) fn drop_snapshot(&self, snapshot_id: &Uuid) {
-        let mut inner = self.inner.write();
-        if !inner.tenants.is_empty() && inner.tenants.remove(snapshot_id).is_some() {
-            if inner.tenants.is_empty() {
-                inner.tenants = HashMap::new();
-            } else if inner.tenants.capacity() > 4 * inner.tenants.len().max(32) {
-                inner.tenants.shrink_to_fit();
-            }
-            return;
-        }
-        let removed = inner.active_snapshots.remove(snapshot_id);
+        let removed = self.inner.write().pins.remove(snapshot_id);
         assert!(
             removed.is_some(),
             "drop_snapshot called on snapshot_id that is not tracked"
@@ -130,38 +121,86 @@ impl SnapshotManager {
     /// The manifest writer samples this value for `recent_snapshot_min_seq`
     /// before each manifest write.
     pub(crate) fn min_active_seq(&self) -> Option<u64> {
-        let inner = self.inner.read();
-        inner
-            .active_snapshots
+        self.inner.read().pins.min()
+    }
+
+    pub(crate) fn retention(&self, mut plan: PinPlan) -> Retention {
+        self.inner.read().pins.collect(&mut plan);
+        plan.finish()
+    }
+}
+
+/// Keep common registrations compact. Each manager samples the sequence under its own lock.
+#[derive(Default)]
+pub(crate) struct ActivePins {
+    global: HashMap<Uuid, u64>,
+    tenants: HashMap<Uuid, (crate::TenantId, u64)>,
+}
+
+impl ActivePins {
+    pub(crate) fn insert(&mut self, id: Uuid, seq: u64, tenant: Option<crate::TenantId>) {
+        match tenant {
+            Some(tenant) => {
+                self.tenants.insert(id, (tenant, seq));
+            }
+            None => {
+                self.global.insert(id, seq);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &Uuid) -> Option<u64> {
+        if !self.tenants.is_empty() {
+            if let Some((_, seq)) = self.tenants.remove(id) {
+                // Reuse small allocations across successive transactions.
+                if self.tenants.capacity() > 4 * self.tenants.len().max(8) {
+                    self.tenants.shrink_to_fit();
+                }
+                return Some(seq);
+            }
+        }
+        self.global.remove(id)
+    }
+
+    pub(crate) fn min(&self) -> Option<u64> {
+        self.global
             .values()
             .copied()
-            .chain(inner.tenants.values().map(|(_, seq)| *seq))
+            .chain(self.tenants.values().map(|p| p.1))
             .min()
     }
 
-    /// Copy only the live pins. Never hold the registration lock over sorting or I/O.
-    pub(crate) fn retention(&self, bound: u64) -> Retention {
-        let inner = self.inner.read();
-        let global = inner
-            .active_snapshots
-            .values()
-            .copied()
-            .fold(bound, u64::min);
-        if inner.tenants.is_empty() {
-            return Some(global).into();
-        }
-        let mut pins: Vec<_> = inner
-            .tenants
-            .values()
-            .copied()
-            .filter(|(_, seq)| *seq < global)
-            .collect();
-        drop(inner);
+    pub(crate) fn collect(&self, plan: &mut PinPlan) {
+        plan.global = self.global.values().copied().fold(plan.global, u64::min);
+        let bound = plan.global;
+        plan.pins.extend(
+            self.tenants
+                .values()
+                .copied()
+                .filter(|(_, seq)| *seq < bound),
+        );
+    }
+}
+
+pub(crate) struct PinPlan {
+    pub(crate) global: u64,
+    pub(crate) pins: Vec<(crate::TenantId, u64)>,
+}
+
+impl PinPlan {
+    // Sort after releasing both registration locks. Keep the oldest pin for each tenant.
+    fn finish(self) -> Retention {
+        let Self { global, mut pins } = self;
+        pins.retain(|(_, seq)| *seq < global);
         let Some(min) = pins.iter().map(|p| p.1).min() else {
             return Some(global).into();
         };
         pins.sort_unstable();
         pins.dedup_by_key(|p| p.0);
+        // A long upload can outlive thousands of scans of a single tenant.
+        if pins.capacity() > 4 * pins.len().max(8) {
+            pins.shrink_to_fit();
+        }
         Retention {
             min: Some(min),
             scopes: Some(Arc::new(Scopes { global, pins })),

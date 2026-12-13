@@ -31,8 +31,12 @@ impl DbSnapshot {
         })
     }
 
-    pub(crate) fn for_tenant(db_inner: Arc<DbInner>, id: crate::TenantId) -> Arc<Self> {
-        let (pin, started_seq) = db_inner.snapshot_manager.new_tenant_snapshot(id);
+    pub(crate) fn for_tenant(
+        db_inner: Arc<DbInner>,
+        id: crate::TenantId,
+        seq: Option<u64>,
+    ) -> Arc<Self> {
+        let (pin, started_seq) = db_inner.snapshot_manager.new_tenant_snapshot(id, seq);
         Arc::new(Self {
             retention: RetentionPin::snapshot(db_inner.snapshot_manager.clone(), pin),
             started_seq,
@@ -53,6 +57,21 @@ impl DbSnapshot {
     /// versions at or above [`Self::seq`], the derived snapshot retains `seq` after this snapshot
     /// drops.
     pub fn at_seq(&self, seq: u64) -> Result<Arc<Self>, crate::Error> {
+        self.validate_seq(seq)?;
+        Ok(Self::new(Arc::clone(&self.db_inner), Some(seq)))
+    }
+
+    pub(crate) fn tenant_at_seq(
+        &self,
+        id: crate::TenantId,
+        seq: u64,
+    ) -> Result<Arc<Self>, crate::Error> {
+        self.validate_seq(seq)?;
+        // Hold the old pin through registration. Release its earlier history when it drops.
+        Ok(Self::for_tenant(self.db_inner.clone(), id, Some(seq)))
+    }
+
+    fn validate_seq(&self, seq: u64) -> Result<(), crate::Error> {
         self.db_inner.check_closed()?;
         let committed = self.db_inner.oracle.last_committed_seq();
         if seq < self.started_seq || seq > committed {
@@ -61,7 +80,7 @@ impl DbSnapshot {
                 self.started_seq
             )));
         }
-        Ok(Self::new(Arc::clone(&self.db_inner), Some(seq)))
+        Ok(())
     }
 
     /// Get a value from the snapshot with default read options.
