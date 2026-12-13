@@ -78,6 +78,7 @@ async fn no_io_on_healthy_flushes() -> Result<()> {
         fill(&db, 16).await?;
         publish(&db).await?;
     }
+    assert_eq!(db.spill_stats().unwrap().attempts, 0);
     assert_eq!(db.spill_stats().unwrap().tables, 0);
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
     db.close().await?;

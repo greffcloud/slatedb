@@ -71,6 +71,8 @@ impl SpillOptions {
 /// Per-writer spill activity. Counters start at zero on open.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpillStats {
+    /// Encodes started, including failed attempts and races won by remote uploads.
+    pub attempts: u64,
     /// Number of tables that replaced an in-memory table.
     pub tables: u64,
     /// Encoded bytes installed during this session.
@@ -88,6 +90,7 @@ impl Db {
     pub fn spill_stats(&self) -> Option<SpillStats> {
         let s = self.inner.spill.get()?;
         let mut stats = SpillStats {
+            attempts: s.attempts.load(Ordering::Relaxed),
             tables: s.tables.load(Ordering::Relaxed),
             bytes: s.bytes.load(Ordering::Relaxed),
             failures: s.failures.load(Ordering::Relaxed),
@@ -110,6 +113,7 @@ pub(crate) struct Controller {
     running: AtomicBool,
     urgent: Notify,
     pub(crate) changes: Notify,
+    attempts: AtomicU64,
     tables: AtomicU64,
     bytes: AtomicU64,
     failures: AtomicU64,
@@ -123,6 +127,7 @@ impl Controller {
             running: Default::default(),
             urgent: Default::default(),
             changes: Default::default(),
+            attempts: Default::default(),
             tables: Default::default(),
             bytes: Default::default(),
             failures: Default::default(),
@@ -136,7 +141,7 @@ impl Controller {
         let urgent = size >= limit / 10 * 9;
         if self.running.swap(true, Ordering::AcqRel) {
             if urgent {
-                self.urgent.notify_one();
+                self.urgent.notify_waiters();
             }
             return;
         }
@@ -149,7 +154,7 @@ impl Controller {
                     _=this.urgent.notified()=>{},
                 }
             }
-            tokio::time::sleep(Duration::from_millis(3)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
             this.drain().await;
             this.running.store(false, Ordering::Release);
             this.signal();
@@ -194,7 +199,17 @@ impl Controller {
                 needed = Arc::new(AtomicU64::new(0));
                 retry = Duration::from_millis(100);
             }
-            let result = encode(&db, table, retention, self.options.clone(), needed.clone()).await;
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            // An ordinary upload can win halfway through a large encode. Stop
+            // issuing local writes and release the partial reservation in that case.
+            let result = tokio::select! {
+                biased;
+                upload = imm.await_uploaded() => match upload {
+                    Ok(()) => continue,
+                    Err(_) => return,
+                },
+                result = encode(&db, table, retention, self.options.clone(), needed.clone()) => result,
+            };
             match result {
                 Ok(Some(local)) => {
                     let bytes = local.file.len() as u64;

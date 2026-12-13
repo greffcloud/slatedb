@@ -17,7 +17,7 @@ or encoding overhead can still exceed the budget. Leave room for several frozen 
 ## Pressure and recovery
 
 Write admission checks the existing memory estimate. At 70% a worker waits 20 ms for uploads
-to catch up. At 90% it skips that wait. Both paths allow a final 3 ms before checking again.
+to catch up. At 90% it skips that wait. Both paths allow a final 15 ms before checking again.
 If pressure persists, the worker encodes the oldest WAL-durable frozen tables down to 50%.
 The active table stays in memory. At 100% the writer waits for memory to become available.
 
@@ -45,7 +45,7 @@ Spill gives finite headroom. It does not compact local files or guarantee a late
 
 ## Verification
 
-`Db::spill_stats()` reports cumulative installations, bytes and failures, plus current pending
+`Db::spill_stats()` reports attempts, installations, bytes and failures, plus current pending
 tables and bytes. Pending counts exclude partial files and mappings that only old readers hold.
 
 - Run the `spill::tests` library tests. They gate remote uploads and exercise WAL recovery.
