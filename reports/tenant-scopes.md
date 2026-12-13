@@ -4,6 +4,34 @@ Keep a single tree. Use tenant keys to limit visibility and version retention.
 Use file size to control how much unrelated data each checkpoint can keep.
 Leave the file size configurable. A target cannot guarantee a maximum.
 
+See the [operating guide](../docs/tenant-scopes.md) for scope rules, recovery and rollout.
+
+## Scoped transactions
+
+The [transaction samples](tenant-transactions.csv) compare equal numbers of open transactions.
+Each round writes four keys per tenant, with 16 rounds and no compression. Start transactions
+after round one. Check key zero for each pin and each tenant after the last flush.
+Use the build below. Run `tenant_scopes 12 transactions` twice. Each run alternates the order
+of the two modes. These are medians of 24 trials on the same three cores. Host load varied.
+
+| Tenants | Value | Pinned | Global MB | Scoped MB | Global flush ms | Scoped flush ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 4096 B | 1 | 34.78 | 2.42 | 60.96 | 32.89 |
+| 128 | 4096 B | 16 | 34.78 | 6.25 | 60.46 | 32.85 |
+| 128 | 4096 B | 128 | 34.78 | 34.78 | 58.70 | 61.76 |
+| 1024 | 128 B | 1 | 10.30 | 0.69 | 60.79 | 39.19 |
+
+MB counts the bytes in live tables after a single flush. It excludes obsolete objects and
+process memory. With all tenants pinned, the median paired flush ratio was 1.001.
+The two runs disagreed on the direction of the time difference. Expect no space saving there.
+With one pin and four flushes, the median wait for shared compaction fell from 27.5 to 4.8 ms.
+That wait starts after the last flush and includes polling. It does not measure write stalls.
+
+For the first row, submitting a batch cost 593 vs 600 ns per key. In 16 separate runs without
+pins, submission cost 576 vs 575 ns for 128-byte values and 572 vs 568 ns for 4 KiB values.
+Peak RSS across the entire transaction suite was 231 to 233 MiB. Both modes ran in one process.
+These in-memory trials measure neither network latency nor the RSS of an individual tenant.
+
 ## What the prototype changes
 
 * A tenant handle adds a fixed 32-byte prefix to relative keys. This matches Offscript volumes.
@@ -20,7 +48,8 @@ Leave the file size configurable. A target cannot guarantee a maximum.
 * The manifest still records the conservative minimum. The embedded quiet compactor can use
   the local pins when the writer epoch and minimum agree. It caps the limit at the published
   sequence. External jobs, resumed jobs and merge operators keep the conservative rule.
-  Tenant transactions limit access but still retain history across the whole database.
+  Tenant transactions now use the same local retention rules as snapshots.
+  The writer still tracks conflicts across the database.
 * A durable checkpoint uses the earlier prefix prototype in 678a61d4. It can publish other
   tenants' pending data. It keeps whole intersecting files until the last reference goes away.
   A live snapshot controls which versions SlateDB keeps in a new file. These costs differ.
@@ -130,7 +159,26 @@ taskset -c 9,10,11 target/release/examples/tenant_scopes 16
 taskset -c 9,10,11 target/release/examples/tenant_scopes 16 attach
 ```
 
-## Checks
+## Checks after hardening
+
+At 9fc98974, 783 optimized library tests passed with Foyer. The selection included the
+readers, transaction manager, snapshots, flush, compaction, mirror, checkpoint and GC paths.
+Six race and recovery cases passed 30 additional runs each. The checkpoint test blocks
+both reservation writes until both callers have looked up the same token.
+The default library build check and the tenant documentation example passed.
+
+A separate local process test used one filesystem database for 20 cycles. Each cycle wrote
+two tenants, saved one tenant and then overwrote its value. Each value occupied 4096 bytes.
+After the new write reported durability, the parent sent SIGKILL to the writer. A new process
+retried with the saved token. It checked the original manifest ID, both live values, the old
+value and the absence of the neighbor in the checkpoint. All 20 cycles passed.
+
+The test used the quiet embedded compactor with a 50 ms poll interval. An initial control
+with compaction disabled filled the default eight L0 slots and stalled in cycle five.
+Keep compaction running. These checks cover process death on local disk. Power loss and
+remote object store failures need separate validation.
+
+## Original prototype checks
 
 All five tenant tests and five prefix checkpoint tests passed. The wider selection covered
 410 tests. With Foyer, the competing segment drain test sometimes reached its 10-second limit.
