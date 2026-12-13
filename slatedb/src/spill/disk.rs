@@ -141,7 +141,8 @@ impl Output {
         Ok(())
     }
 
-    pub(super) fn append(&mut self, chunks: Vec<Bytes>) -> io::Result<()> {
+    pub(super) fn append(&mut self, chunks: impl AsRef<[Bytes]>) -> io::Result<()> {
+        let chunks = chunks.as_ref();
         let end = chunks
             .iter()
             .try_fold(self.len, |n, b| n.checked_add(b.len() as u64))
@@ -150,8 +151,8 @@ impl Output {
             self.extend(end)?;
         }
         for b in chunks {
-            self.file.write_all(&b)?;
-            self.digest.update(&b);
+            self.file.write_all(b)?;
+            self.digest.update(b);
         }
         self.len = end;
         Ok(())

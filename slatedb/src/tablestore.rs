@@ -1436,6 +1436,10 @@ pub(crate) struct EncodedSsTableWriter {
 }
 
 impl EncodedSsTableWriter {
+    pub(crate) fn share_with_spill(&self, table: &Arc<crate::mem_table::KVTable>) {
+        self.upload_guard.share_with_spill(table);
+    }
+
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.

@@ -17,6 +17,7 @@ use crate::utils::spawn_with_optional_subscriber;
 struct UploadState {
     upload: Mutex<Option<Box<dyn MultipartUpload>>>,
     cancel: CancellationToken,
+    spill: std::sync::OnceLock<std::sync::Weak<crate::mem_table::KVTable>>,
 }
 
 impl UploadState {
@@ -43,6 +44,10 @@ impl SstUploadGuard {
             state: Arc::clone(&state),
         });
         (store, Self { state, armed: true })
+    }
+
+    pub(crate) fn share_with_spill(&self, table: &Arc<crate::mem_table::KVTable>) {
+        let _ = self.state.spill.set(Arc::downgrade(table));
     }
 
     pub(crate) async fn abort(&mut self) -> object_store::Result<()> {
@@ -128,6 +133,13 @@ impl ObjectStore for UploadTrackingStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        // BufWriter uses put_opts only for a complete single-part SST.
+        // Keep the payload available only until completion or cancellation.
+        let _shared = self
+            .state
+            .spill
+            .get()
+            .and_then(|weak| weak.upgrade().map(|table| table.upload.share(&payload)));
         self.inner.put_opts(path, payload, options).await
     }
 

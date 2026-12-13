@@ -93,6 +93,7 @@ impl<T: RangeBounds<Bytes>> From<T> for KVTableInternalKeyRange {
 
 pub(crate) struct KVTable {
     pub(crate) local: Option<Arc<crate::spill::Local>>,
+    pub(crate) upload: crate::spill::Upload,
     map: Arc<SkipMap<SequencedKey, RowEntry>>,
     durable: WatchableOnceCell<Result<(), SlateDBError>>,
     entries_size_in_bytes: AtomicUsize,
@@ -426,6 +427,7 @@ impl KVTable {
     pub(crate) fn new() -> Self {
         Self {
             local: None,
+            upload: Default::default(),
             map: Arc::new(SkipMap::new()),
             entries_size_in_bytes: AtomicUsize::new(0),
             durable: WatchableOnceCell::new(),

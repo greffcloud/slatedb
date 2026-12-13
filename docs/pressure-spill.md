@@ -18,8 +18,18 @@ or encoding overhead can still exceed the budget. Leave room for several frozen 
 
 Write admission checks the existing memory estimate. At 70% a worker waits 20 ms for uploads
 to catch up. At 90% it skips that wait. Both paths allow a final 15 ms before checking again.
-If pressure persists, the worker encodes the oldest WAL-durable frozen tables down to 50%.
-The active table stays in memory. At 100% the writer waits for memory to become available.
+The worker checks the oldest WAL-durable frozen table for upload progress. It tracks new
+encoded bytes in 256 KiB steps. Retrying the same prefix does not count. Each advance during
+a wait gives this uploader another 50 ms, up to four extensions. An upload that finishes
+ends the wait immediately. Once spilling starts, queued tables without progress skip the wait.
+The worker drains to 50%. The active table stays in memory. At 100% the writer waits for space.
+
+For an inline SST with no sharding, a pending single PUT already holds a complete encoded
+table. The worker can copy these buffers straight to a local file and read its footer.
+The table keeps a weak reference. The upload buffers expire on completion or cancellation
+unless a copy is in progress. Multipart uploads release earlier blocks as they stream.
+If such an upload stalls, the worker encodes the table again. It does the same for queued
+tables, shards and blob packs. This avoids keeping another table in RAM for every upload.
 
 All writers that use the directory count in-flight files and live read mappings. The defaults
 allow 256 files and leave 1 GiB free. The byte limit counts encoded data and reservations.
@@ -46,7 +56,8 @@ Spill gives finite headroom. It does not compact local files or guarantee a late
 ## Verification
 
 `Db::spill_stats()` reports attempts, installations, bytes and failures, plus current pending
-tables and bytes. Pending counts exclude partial files and mappings that only old readers hold.
+tables and bytes. The `reused` counter counts installations from single PUTs. Pending counts
+exclude partial files and mappings that only old readers hold.
 
 - Run the `spill::tests` library tests. They gate remote uploads and exercise WAL recovery.
 - Run the `spill_pressure` example with a delay in milliseconds. It uses a separate in-memory

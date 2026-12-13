@@ -232,6 +232,8 @@ impl DbInner {
         let mut packs = crate::blob_pack::PackWriter::default();
         let mut shard = 0usize;
         let mut shard_bytes = 0usize;
+        let report_progress = self.spill.get().is_some() && imm_table.local.is_none();
+        let mut encoded = 0usize;
         let mut previous_key = Bytes::new();
         let result = async {
             while let Some(mut entry) = entries.next().await? {
@@ -297,11 +299,17 @@ impl DbInner {
                         .ok_or(SlateDBError::InvalidDBState)?;
                     let id = Ulid(id.0 + shard as u128);
                     let permit = uploads.acquire().await?;
-                    active = Some((
-                        self.table_store
-                            .table_writer(SsTableId::from(id), Some(prefix.clone())),
-                        permit,
-                    ));
+                    let writer = self
+                        .table_store
+                        .table_writer(SsTableId::from(id), Some(prefix.clone()));
+                    // A shard or a table with blob references cannot stand in for the whole IMM.
+                    if report_progress
+                        && target.is_none()
+                        && self.settings.blob_min_value_size.is_none()
+                    {
+                        writer.share_with_spill(&imm_table);
+                    }
+                    active = Some((writer, permit));
                 }
                 let mut pack_id = None;
                 if let crate::types::ValueDeletable::Value(value) = &entry.value {
@@ -338,7 +346,10 @@ impl DbInner {
                     .0
                     .add_row(entry, pack_id)
                     .await?;
-                if finished_block.is_some() {
+                if let Some(bytes) = finished_block {
+                    if report_progress {
+                        imm_table.upload.advance(&mut encoded, bytes);
+                    }
                     uploads.collect_ready()?;
                 }
                 tokio::task::coop::consume_budget().await;

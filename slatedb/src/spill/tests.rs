@@ -358,6 +358,7 @@ async fn drain_honors_blob_packs_and_l0_shards() -> Result<()> {
         store.put_opts_gate.close();
         fill(&db, 64).await?;
         assert!(db.spill_stats().unwrap().pending >= 1);
+        assert_eq!(db.spill_stats().unwrap().reused, 0);
         assert_eq!(db.tenant(A).get(3u32.to_be_bytes()).await?.unwrap()[0], 3);
         store.put_opts_gate.release();
         publish(&db).await?;
@@ -416,6 +417,107 @@ async fn never_spill_before_wal_acknowledgement() -> Result<()> {
     .await?;
     store.put_opts_gate.release();
     publish(&db).await?;
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn spill_reuses_the_pending_single_put() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, store) = cell(settings(dir.path())).await?;
+    let gate = &store.put_opts_gate;
+    gate.close();
+    let next = gate.arrivals() + 1;
+    fill(&db, 16).await?;
+    timeout(WAIT, gate.wait_for_arrivals(next)).await?;
+    let imm = db
+        .inner
+        .state
+        .read()
+        .state()
+        .imm_memtable
+        .back()
+        .unwrap()
+        .clone();
+    let pending = imm.table().upload.pending.lock().clone();
+    let mut digest = blake3::Hasher::new();
+    for bytes in pending.upgrade().unwrap().iter() {
+        digest.update(bytes);
+    }
+    // Keep the first PUT blocked while we reach the memory limit.
+    for i in 16..33 {
+        timeout(WAIT, write(&db, A, i)).await??;
+    }
+    assert_eq!(
+        imm.table().local.as_ref().unwrap().file.digest,
+        digest.finalize()
+    );
+    assert!(db.spill_stats().unwrap().reused > 0);
+    assert_eq!(db.tenant(A).get(9u32.to_be_bytes()).await?.unwrap()[0], 9);
+    gate.release();
+    publish(&db).await?;
+    assert!(pending.upgrade().is_none());
+    assert_eq!(db.tenant(A).get(9u32.to_be_bytes()).await?.unwrap()[0], 9);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn encoder_progress_cannot_starve_spill() {
+    let upload = Upload::default();
+    let mut offset = 0;
+    let step = 256 << 10;
+    upload.advance(&mut offset, step);
+    let wait = upload.wait_for_encoder(false);
+    tokio::pin!(wait);
+    // Repeat the same prefix on a retry. Only new bytes should extend the wait.
+    assert!(futures::poll!(&mut wait).is_pending());
+    upload.advance(&mut 0, step);
+    tokio::time::advance(Duration::from_millis(16)).await;
+    assert!(futures::poll!(&mut wait).is_ready());
+
+    let wait = upload.wait_for_encoder(false);
+    tokio::pin!(wait);
+    for delay in [15, 50, 50, 50, 50] {
+        assert!(futures::poll!(&mut wait).is_pending());
+        upload.advance(&mut offset, step);
+        tokio::time::advance(Duration::from_millis(delay + 1)).await;
+    }
+    assert!(futures::poll!(&mut wait).is_ready());
+}
+
+#[tokio::test]
+async fn stalled_multipart_spills_a_whole_table() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut opts = settings(dir.path());
+    opts.l0_sst_size_bytes = 12 << 20;
+    opts.max_unflushed_bytes = 24 << 20;
+    opts.spill.as_mut().unwrap().max_bytes = 48 << 20;
+    let (db, store) = cell(opts).await?;
+    store.multipart_complete_gate.close();
+    for i in 0u32..25 {
+        let mut batch = WriteBatch::new();
+        batch
+            .tenant(A)
+            .put(&i.to_be_bytes(), Bytes::from(vec![i as u8; 1 << 20]))?;
+        let h = timeout(WAIT, db.write(batch)).await??;
+        db.flush().await?;
+        h.await_durable().await?;
+        if i == 11 {
+            timeout(WAIT, store.multipart_complete_gate.wait_for_arrivals(1)).await?;
+        }
+    }
+    let stats = db.spill_stats().unwrap();
+    assert!(stats.pending > 0);
+    assert_eq!(stats.reused, 0);
+    for i in [0u32, 11, 24] {
+        let page = db.tenant(A).get(i.to_be_bytes()).await?.unwrap();
+        assert_eq!(page.len(), 1 << 20);
+        assert_eq!(page[0], i as u8);
+    }
+    store.multipart_complete_gate.release();
+    publish(&db).await?;
+    assert_eq!(db.spill_stats().unwrap().pending, 0);
     db.close().await?;
     Ok(())
 }
