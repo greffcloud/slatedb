@@ -18,7 +18,8 @@ use super::tracker::TrackerMessage;
 use super::uploader::UploadedMemtable;
 use crate::batch_write::ReplayPoint;
 use crate::checkpoint::{
-    CheckpointCreateResult, CheckpointLifecycle, CheckpointRequest, CheckpointResult,
+    checkpoint_outcome_unknown, CheckpointCreateResult, CheckpointLifecycle, CheckpointRequest,
+    CheckpointResult, PrefixViewCommand,
 };
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
@@ -72,6 +73,8 @@ enum ManifestWriterCommand {
     PollManifest {
         done: Option<oneshot::Sender<Result<(), SlateDBError>>>,
     },
+    /// Reserve or publish a prefix view in the writer's manifest.
+    PrefixView(PrefixViewCommand),
     /// The WAL durable sequence advanced; retry any batch blocked on WAL durability.
     DurableSeqAdvanced,
     /// Advance `replay_after_wal_id` to a replay point whose memtables are in L0.
@@ -105,6 +108,7 @@ impl std::fmt::Debug for ManifestWriterCommand {
             }
             Self::LocalManifestAdvanced(_) => write!(f, "LocalManifestAdvanced"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
+            Self::PrefixView(command) => write!(f, "{command:?}"),
             Self::AdvanceReplayAfter { replay_point, .. } => {
                 write!(f, "AdvanceReplayAfter({replay_point:?})")
             }
@@ -248,6 +252,18 @@ impl ManifestWriter {
         )
     }
 
+    /// Enqueues a prefix view step; the result is delivered to the sender in `command`.
+    pub(crate) fn send_prefix_view(&self, command: PrefixViewCommand) -> Result<(), SlateDBError> {
+        self.commands_tx.send_or_handle_closed(
+            ManifestWriterCommand::PrefixView(command),
+            |message, err| {
+                if let ManifestWriterCommand::PrefixView(command) = message {
+                    command.fail(err.clone());
+                }
+            },
+        )
+    }
+
     /// Enqueues an advance of `replay_after_wal_id` to `replay_point`; the result is delivered
     /// to `sender` on completion. See [`ManifestWriterHandler::advance_replay_after`].
     pub(crate) fn send_advance_replay_after(
@@ -363,6 +379,9 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                     return Ok(());
                 }
                 self.refresh_manifest_progress(done).await?;
+            }
+            ManifestWriterCommand::PrefixView(command) => {
+                self.handle_prefix_view(command).await;
             }
             ManifestWriterCommand::LocalManifestAdvanced(version) => {
                 if !self.handoff_paused && version > self.manifest.manifest().0 {
@@ -555,6 +574,77 @@ impl ManifestWriterHandler {
             },
         );
         Ok(())
+    }
+
+    /// Runs a prefix view step on the writer's manifest and sends the result to the caller.
+    ///
+    /// A failed step does not stop the writer. If the step changed the manifest version, the
+    /// local state takes the new manifest at once. A fenced writer keeps its local state, and
+    /// its next manifest write fails.
+    async fn handle_prefix_view(&mut self, command: PrefixViewCommand) {
+        let version = self.manifest.manifest().0;
+        match command {
+            PrefixViewCommand::Reserve {
+                epoch,
+                floor,
+                ids,
+                retry,
+                sender,
+            } => {
+                let result = self
+                    .manifest
+                    .reserve_prefix_view(epoch, floor, &ids, retry)
+                    .await;
+                self.merge_prefix_view_manifest(version);
+                let _ = sender.send(result);
+            }
+            PrefixViewCommand::Publish {
+                epoch,
+                reservation,
+                ids,
+                view,
+                sender,
+            } => {
+                let id = view.id;
+                let result = match self
+                    .manifest
+                    .publish_prefix_view(epoch, &reservation, &ids, view)
+                    .await
+                {
+                    Ok(winner) => Ok(winner),
+                    Err(error) => self.prefix_view_outcome(id, error).await,
+                };
+                self.merge_prefix_view_manifest(version);
+                let _ = sender.send(result);
+            }
+        }
+    }
+
+    /// Finds the outcome of a failed publication. The store can fail after it accepts the
+    /// final manifest.
+    async fn prefix_view_outcome(
+        &mut self,
+        id: Uuid,
+        error: SlateDBError,
+    ) -> Result<u64, SlateDBError> {
+        // A fenced refresh still reads the latest manifest.
+        match self.manifest.refresh().await {
+            Ok(_) | Err(SlateDBError::Fenced) => {}
+            Err(_) => return Err(checkpoint_outcome_unknown(id)),
+        }
+        match self.manifest.active_prefix_view(id)? {
+            Some(winner) => Ok(winner),
+            None => Err(error),
+        }
+    }
+
+    fn merge_prefix_view_manifest(&self, version: u64) {
+        if self.manifest.manifest().0 == version {
+            return;
+        }
+        if let Ok(dirty) = self.manifest.prepare_dirty() {
+            self.merge_remote_manifest(dirty);
+        }
     }
 
     fn durable_checkpoint_cursor(&self) -> Result<CheckpointCursor, SlateDBError> {
@@ -1299,6 +1389,7 @@ impl ManifestWriterHandler {
             ManifestWriterCommand::PollManifest { done: Some(sender) } => {
                 self.pending_manifest_refreshes.push(sender);
             }
+            ManifestWriterCommand::PrefixView(command) => command.fail(error.clone()),
             ManifestWriterCommand::AdvanceReplayAfter { sender, .. } => {
                 let _ = sender.send(Err(error.clone()));
             }

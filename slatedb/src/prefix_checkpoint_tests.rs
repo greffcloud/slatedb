@@ -491,3 +491,138 @@ async fn gc_protects_the_upload_then_reclaims_an_interrupted_publication(
         .is_some());
     Ok(())
 }
+
+// A checkpoint uses the writer's manifest. It reads no manifest. It writes the reservation, the
+// view and the publication. The reservation and the publication each also check the GC boundary.
+#[tokio::test]
+async fn checkpoints_read_no_manifests() -> Result<(), Box<dyn std::error::Error>> {
+    use super::config::{FlushOptions, FlushType};
+    use crate::test_utils::{RequestCounts, RequestLog};
+
+    let log = Arc::new(RequestLog::new(Arc::new(InMemory::new())));
+    let db = Db::builder("src", log.clone())
+        .with_settings(super::Settings {
+            flush_interval: None,
+            manifest_poll_interval: Duration::from_secs(3600),
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    db.put(b"a", b"1").await?;
+    db.put(b"b", b"2").await?;
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    let check = |name: &str, calls: &RequestCounts, tables: usize| {
+        eprintln!("{name}: {calls}");
+        assert_eq!(calls.reads("manifest"), 0, "{name}: {calls}");
+        assert_eq!(calls.reads("prefix-views"), 0, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "manifest"), 2, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "prefix-views"), 1, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "compacted"), tables, "{name}: {calls}");
+        assert!(calls.count("GET", "gc") <= 2, "{name}: {calls}");
+    };
+
+    log.take();
+    let range = db
+        .create_range_checkpoint(
+            b"a".as_slice()..b"b".as_slice(),
+            &CheckpointOptions::default(),
+        )
+        .await?;
+    let state = db.checkpoint_state(range.id).await?;
+    check("clean range checkpoint", &log.take(), 0);
+    assert_eq!(state.manifest().l0().len(), 1);
+
+    let prefix = db.create_prefix_checkpoint(b"b", None).await?;
+    db.checkpoint_state(prefix.id).await?;
+    check("clean prefix checkpoint", &log.take(), 0);
+
+    // The checkpoint uploads the unflushed row of the range in a private table.
+    db.put(b"a", b"3").await?;
+    db.flush().await?;
+    log.take();
+    let dirty = db
+        .create_range_checkpoint(
+            b"a".as_slice()..b"b".as_slice(),
+            &CheckpointOptions::default(),
+        )
+        .await?;
+    let state = db.checkpoint_state(dirty.id).await?;
+    check("dirty range checkpoint", &log.take(), 1);
+    assert_eq!(state.manifest().l0().len(), 2);
+
+    // The writer's manifest holds the checkpoint. The next L0 commit has no version conflict.
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    let calls = log.take();
+    eprintln!("next memtable flush: {calls}");
+    assert_eq!(calls.reads("manifest"), 0, "{calls}");
+    assert!(calls.count("PUT", "manifest") >= 1, "{calls}");
+
+    db.close().await?;
+    let reader = DbReader::builder("src", log.clone())
+        .with_reader_mode(DbReaderMode::Checkpoint(dirty.id))
+        .build()
+        .await?;
+    assert_eq!(reader.get(b"a").await?.unwrap().as_ref(), b"3");
+    assert!(reader.get(b"b").await?.is_none());
+    reader.close().await?;
+    Ok(())
+}
+
+// The store writes the publication, but the writer gets an error. The writer reads the manifest,
+// finds the publication and returns it.
+#[tokio::test]
+async fn publication_with_a_lost_response_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::test_utils::RequestLog;
+
+    let log = Arc::new(RequestLog::new(Arc::new(InMemory::new())));
+    let db = Db::builder("src", log.clone())
+        .with_settings(super::Settings {
+            flush_interval: None,
+            manifest_poll_interval: Duration::from_secs(3600),
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    db.put(b"a", b"1").await?;
+    db.flush().await?;
+    log.take();
+    log.lose_put_response(&["prefix-views", "manifest"]);
+    let cp = db
+        .create_range_checkpoint(
+            b"a".as_slice()..b"b".as_slice(),
+            &CheckpointOptions::default(),
+        )
+        .await?;
+    let calls = log.take();
+    eprintln!("lost publication response: {calls}");
+    // Only the recovery reads the manifest. The publication is not written twice.
+    assert!(calls.reads("manifest") > 0, "{calls}");
+    assert_eq!(calls.count("PUT", "manifest"), 2, "{calls}");
+    let state = db.checkpoint_state(cp.id).await?;
+    assert_eq!(state.checkpoint().manifest_id, cp.manifest_id);
+    assert!(log.take().0.is_empty());
+    // The writer took the refreshed manifest. Its next commit succeeds.
+    db.put(b"b", b"2").await?;
+    db.flush_with_options(super::config::FlushOptions {
+        flush_type: super::config::FlushType::MemTable,
+    })
+    .await?;
+    db.close().await?;
+    let reader = DbReader::builder("src", log.clone())
+        .with_reader_mode(DbReaderMode::Checkpoint(cp.id))
+        .build()
+        .await?;
+    assert_eq!(reader.get(b"a").await?.unwrap().as_ref(), b"1");
+    reader.close().await?;
+    Ok(())
+}

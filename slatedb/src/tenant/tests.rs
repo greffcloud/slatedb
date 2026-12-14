@@ -335,16 +335,17 @@ async fn retry_after_reopen_returns_the_first_cut_and_never_shares_tokens_betwee
     assert!(admin.list_checkpoints(None).await?.is_empty());
     a.put(b"k", Bytes::from_static(b"before")).await?;
     flush(&db).await?;
-    // Both attempts must pass the initial lookup before either can reserve a manifest.
+    // Both attempts pass the initial lookup. The manifest writer then runs both reservations
+    // before either publication, so both attempts upload a view.
     let gate = &gated.put_opts_gate;
     gate.close();
-    let both = gate.arrivals() + 2;
+    let first = gate.arrivals() + 1;
     let (left, right, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             a.checkpoint_with_token(token, None),
             a.checkpoint_with_token(token, None),
             async {
-                gate.wait_for_arrivals(both).await;
+                gate.wait_for_arrivals(first).await;
                 gate.release();
             }
         )
@@ -354,6 +355,12 @@ async fn retry_after_reopen_returns_the_first_cut_and_never_shares_tokens_betwee
     assert_eq!(left.id, id);
     assert_eq!(left.manifest_id, right.manifest_id);
     assert_eq!(admin.list_checkpoints(None).await?.len(), 1);
+    let views = object_store::ObjectStore::list_with_delimiter(
+        objects.as_ref(),
+        Some(&"retries/prefix-views".into()),
+    )
+    .await?;
+    assert_eq!(views.objects.len(), 2);
     a.put(b"k", Bytes::from_static(b"after")).await?;
     db.close().await?;
     let db = Db::open("retries", objects.clone()).await?;

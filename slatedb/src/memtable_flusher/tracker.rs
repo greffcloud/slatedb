@@ -19,7 +19,7 @@ use log::debug;
 use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
 
 use crate::batch_write::ReplayPoint;
-use crate::checkpoint::CheckpointRequest;
+use crate::checkpoint::{CheckpointRequest, PrefixViewCommand};
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
 use crate::dispatcher::MessageHandler;
@@ -95,6 +95,8 @@ pub(crate) enum TrackerMessage {
     PollManifest {
         sender: oneshot::Sender<Result<(), SlateDBError>>,
     },
+    /// Run a prefix view step on the manifest writer's manifest.
+    PrefixView(PrefixViewCommand),
     /// Advance the manifest's `replay_after_wal_id` to a replay point whose memtables
     /// are in L0, and signal the caller when complete.
     AdvanceReplayAfter {
@@ -126,6 +128,7 @@ impl std::fmt::Debug for TrackerMessage {
             }
             Self::ManifestRefreshed => write!(f, "ManifestRefreshed"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
+            Self::PrefixView(command) => write!(f, "{command:?}"),
             Self::AdvanceReplayAfter { replay_point, .. } => {
                 write!(f, "AdvanceReplayAfter({replay_point:?})")
             }
@@ -219,6 +222,7 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
                 self.reconcile_and_dispatch().await
             }
             TrackerMessage::PollManifest { sender } => self.manifest_writer.send_poll(sender),
+            TrackerMessage::PrefixView(command) => self.manifest_writer.send_prefix_view(command),
             TrackerMessage::AdvanceReplayAfter {
                 replay_point,
                 sender,
@@ -480,6 +484,7 @@ impl FlushTracker {
                 TrackerMessage::PollManifest { sender } => {
                     let _ = sender.send(Err(err.clone()));
                 }
+                TrackerMessage::PrefixView(command) => command.fail(err.clone()),
                 TrackerMessage::AdvanceReplayAfter { sender, .. } => {
                     let _ = sender.send(Err(err.clone()));
                 }

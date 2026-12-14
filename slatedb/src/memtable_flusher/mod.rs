@@ -16,14 +16,15 @@ pub(crate) use tracker::MANIFEST_REFRESH_COUNT;
 
 use crate::batch_write::ReplayPoint;
 use crate::checkpoint::{
-    checkpoint_outcome_unknown, CheckpointHandle, CheckpointLifecycle, CheckpointRequest,
+    checkpoint_outcome_unknown, Checkpoint, CheckpointHandle, CheckpointLifecycle,
+    CheckpointRequest, PrefixViewCommand,
 };
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
 use crate::db_status::ClosedResultWriter;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
-use crate::manifest::store::FenceableManifest;
+use crate::manifest::store::{FenceableManifest, PrefixViewReservation};
 use crate::memtable_flusher::manifest_writer::ManifestWriter;
 use crate::memtable_flusher::tracker::FlushTracker;
 use crate::memtable_flusher::uploader::Uploader;
@@ -116,6 +117,51 @@ impl MemtableFlusher {
         self.messages_tx
             .send(TrackerMessage::PollManifest { sender: tx })?;
         rx.await.map_err(SlateDBError::ReadChannelError)?
+    }
+
+    /// Pins the manifest writer's current manifest for a prefix view, and returns that manifest.
+    ///
+    /// The writer runs the request after every L0 commit that it started before. If a previous
+    /// attempt already published `retry`, returns that publication instead.
+    pub(crate) async fn reserve_prefix_view(
+        &self,
+        epoch: u64,
+        floor: u64,
+        ids: smallvec::SmallVec<[Uuid; 1]>,
+        retry: Option<Uuid>,
+    ) -> Result<PrefixViewReservation, SlateDBError> {
+        let (sender, rx) = oneshot::channel();
+        self.messages_tx
+            .send(TrackerMessage::PrefixView(PrefixViewCommand::Reserve {
+                epoch,
+                floor,
+                ids,
+                retry,
+                sender,
+            }))?;
+        rx.await.map_err(SlateDBError::ReadChannelError)?
+    }
+
+    /// Publishes the prefix view `view` in place of the pins of `reservation`. Returns the
+    /// manifest ID of the published view. The local manifest holds the checkpoint on success.
+    pub(crate) async fn publish_prefix_view(
+        &self,
+        epoch: u64,
+        reservation: Checkpoint,
+        ids: smallvec::SmallVec<[Uuid; 1]>,
+        view: Checkpoint,
+    ) -> Result<u64, SlateDBError> {
+        let id = view.id;
+        let (sender, rx) = oneshot::channel();
+        self.messages_tx
+            .send(TrackerMessage::PrefixView(PrefixViewCommand::Publish {
+                epoch,
+                reservation,
+                ids,
+                view,
+                sender,
+            }))?;
+        rx.await.map_err(|_| checkpoint_outcome_unknown(id))?
     }
 
     /// Advances the manifest's `replay_after_wal_id` to `replay_point.wal_id` and waits until

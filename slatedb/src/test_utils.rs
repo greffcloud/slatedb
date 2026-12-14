@@ -2020,3 +2020,168 @@ impl ObjectStore for RecordingObjectStore {
         self.inner.copy_opts(from, to, options).await
     }
 }
+
+/// Records the operation and path of each object-store request.
+#[derive(Debug)]
+pub(crate) struct RequestLog {
+    inner: Arc<dyn ObjectStore>,
+    calls: parking_lot::Mutex<Vec<(&'static str, String)>>,
+    lost_response: parking_lot::Mutex<Vec<&'static str>>,
+}
+
+impl RequestLog {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            calls: parking_lot::Mutex::new(Vec::new()),
+            lost_response: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Loses the response of one PUT: the PUT writes its object, then fails without retries.
+    /// `dirs` lists the directories of the next PUTs, in order. The PUT that matches the last
+    /// directory loses its response.
+    pub(crate) fn lose_put_response(&self, dirs: &[&'static str]) {
+        *self.lost_response.lock() = dirs.to_vec();
+    }
+
+    fn push(&self, op: &'static str, location: Option<&Path>) {
+        let path = location.map(|p| p.to_string()).unwrap_or_default();
+        self.calls.lock().push((op, path));
+    }
+
+    /// Returns the recorded requests and clears the log.
+    pub(crate) fn take(&self) -> RequestCounts {
+        RequestCounts(std::mem::take(&mut *self.calls.lock()))
+    }
+}
+
+/// Requests from a [`RequestLog`].
+#[derive(Debug)]
+pub(crate) struct RequestCounts(pub(crate) Vec<(&'static str, String)>);
+
+impl RequestCounts {
+    /// Counts the requests with operation `op` in the database directory `dir`. The directory is
+    /// the second path component, for example `manifest` in `db/manifest/00001.manifest`.
+    pub(crate) fn count(&self, op: &str, dir: &str) -> usize {
+        self.0
+            .iter()
+            .filter(|(o, path)| *o == op && path.split('/').nth(1) == Some(dir))
+            .count()
+    }
+
+    /// Counts the reads (GET, HEAD and LIST) in the database directory `dir`.
+    pub(crate) fn reads(&self, dir: &str) -> usize {
+        ["GET", "HEAD", "LIST"]
+            .iter()
+            .map(|op| self.count(op, dir))
+            .sum()
+    }
+}
+
+impl fmt::Display for RequestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut counts = BTreeMap::<(String, &str), usize>::new();
+        for (op, path) in &self.0 {
+            let dir = path.split('/').nth(1).unwrap_or(path).to_string();
+            *counts.entry((dir, op)).or_default() += 1;
+        }
+        let parts: Vec<_> = counts
+            .iter()
+            .map(|((dir, op), n)| format!("{op} {dir}={n}"))
+            .collect();
+        write!(f, "{}", parts.join(", "))
+    }
+}
+
+impl fmt::Display for RequestLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RequestLog({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for RequestLog {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.push(if options.head { "HEAD" } else { "GET" }, Some(location));
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: OS_PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.push("PUT", Some(location));
+        let lose = {
+            let mut dirs = self.lost_response.lock();
+            let dir = location.as_ref().split('/').nth(1);
+            if dirs.first().is_some_and(|d| Some(*d) == dir) {
+                dirs.remove(0);
+                dirs.is_empty()
+            } else {
+                false
+            }
+        };
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if lose && result.is_ok() {
+            return Err(object_store::Error::Generic {
+                store: "RequestLog",
+                source: Box::new(slatedb_common::retry::NonRetryable(Box::new(
+                    std::io::Error::other("lost response"),
+                ))),
+            });
+        }
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.push("PUT", Some(location));
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.push("LIST", prefix);
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.push("LIST", prefix);
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.push("LIST", prefix);
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.push("COPY", Some(to));
+        self.inner.copy_opts(from, to, options).await
+    }
+}

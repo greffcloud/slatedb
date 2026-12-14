@@ -823,3 +823,79 @@ async fn namespace_transaction_pins_only_its_namespace() -> TestResult {
     db.close().await?;
     Ok(())
 }
+
+// A namespace checkpoint uses the writer's manifest and reads no manifest. A retry with the same
+// token reads and writes nothing.
+#[tokio::test]
+async fn namespace_checkpoint_reads_no_manifests() -> TestResult {
+    use crate::test_utils::{RequestCounts, RequestLog};
+
+    let log = Arc::new(RequestLog::new(Arc::new(InMemory::new())));
+    let db = Db::builder("src", log.clone())
+        .with_settings(Settings {
+            flush_interval: None,
+            manifest_poll_interval: Duration::from_secs(3600),
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let ns = db.namespace(7);
+    for day in [0, 5] {
+        ns.segment(day).put(b"key", OLD).await?;
+        db.main().segment(day).put(b"key", OLD).await?;
+    }
+    db.inner
+        .flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+    let check = |name: &str, calls: &RequestCounts, tables: usize| {
+        eprintln!("{name}: {calls}");
+        assert_eq!(calls.reads("manifest"), 0, "{name}: {calls}");
+        assert_eq!(calls.reads("prefix-views"), 0, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "manifest"), 2, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "prefix-views"), 1, "{name}: {calls}");
+        assert_eq!(calls.count("PUT", "compacted"), tables, "{name}: {calls}");
+        assert!(calls.count("GET", "gc") <= 2, "{name}: {calls}");
+    };
+
+    log.take();
+    let token = Uuid::new_v4();
+    let clean = ns.checkpoint_with_token(token, None).await?;
+    let state = db.inner.checkpoint_state(clean.id).await?;
+    check("clean namespace checkpoint", &log.take(), 0);
+    assert_eq!(state.manifest().segments().len(), 2);
+    let retry = ns.checkpoint_with_token(token, None).await?;
+    db.inner.checkpoint_state(retry.id).await?;
+    let calls = log.take();
+    eprintln!("retried namespace checkpoint: {calls}");
+    assert_eq!(retry.manifest_id, clean.manifest_id);
+    assert_eq!(calls.0.len(), 0, "{calls}");
+
+    // The checkpoint uploads one private table for each segment with unflushed rows.
+    for day in [0, 5] {
+        ns.segment(day).put(b"key", NEW).await?;
+    }
+    db.inner.flush().await?;
+    log.take();
+    let dirty = ns.checkpoint_with_token(Uuid::new_v4(), None).await?;
+    db.inner.checkpoint_state(dirty.id).await?;
+    check("dirty namespace checkpoint", &log.take(), 2);
+
+    db.close().await?;
+    let reader = DbReader::builder("src", log.clone())
+        .with_reader_mode(DbReaderMode::Checkpoint(dirty.id))
+        .build()
+        .await?;
+    for day in [0, 5] {
+        assert_eq!(
+            reader.namespace(7).segment(day).get(b"key").await?,
+            Some(NEW)
+        );
+        assert!(reader.main().segment(day).get(b"key").await?.is_none());
+    }
+    reader.close().await?;
+    Ok(())
+}

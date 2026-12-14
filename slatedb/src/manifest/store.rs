@@ -228,6 +228,223 @@ impl FenceableManifest {
     {
         Ok(self.inner.maybe_apply_update(mutator).await?)
     }
+
+    /// Returns the manifest ID of the published prefix view `id`, if the manifest holds it.
+    pub(crate) fn active_prefix_view(&self, id: Uuid) -> Result<Option<u64>, SlateDBError> {
+        active_prefix_view_in(&self.inner.object().core, self.clock.now(), id)
+    }
+
+    /// Pins the next manifest version and the prospective table IDs `ids` for a prefix view.
+    /// The pins expire after five minutes. Fails if the manifest is behind `floor`.
+    ///
+    /// The writer's manifest is usually the latest, so the reservation reads no manifest. A
+    /// version conflict refreshes the manifest and tries again. Each attempt checks the fence.
+    /// If a previous attempt already published `retry`, returns that publication and writes
+    /// nothing.
+    pub(crate) async fn reserve_prefix_view(
+        &mut self,
+        epoch: u64,
+        floor: u64,
+        ids: &[Uuid],
+        retry: Option<Uuid>,
+    ) -> Result<PrefixViewReservation, SlateDBError> {
+        let id = check_prefix_view_ids(ids)?;
+        let published = |manifest: &Self| match retry {
+            Some(retry) => manifest.active_prefix_view(retry),
+            None => Ok(None),
+        };
+        if let Some(manifest_id) = published(self)? {
+            return Ok(PrefixViewReservation::Published(manifest_id));
+        }
+        let clock = &self.clock;
+        self.inner
+            .maybe_apply_update(|fm| {
+                // A refresh can show the publication of a concurrent attempt.
+                if retry.is_some_and(|retry| fm.object().core.find_checkpoint(retry).is_some()) {
+                    return Ok(None);
+                }
+                reserve_prefix_view_update(fm, clock.as_ref(), epoch, floor, ids)
+            })
+            .await?;
+        if let Some(manifest_id) = published(self)? {
+            return Ok(PrefixViewReservation::Published(manifest_id));
+        }
+        let (version, base) = self.manifest();
+        Ok(PrefixViewReservation::Reserved {
+            reservation: reserved_prefix_view(&base.core, version, id)?,
+            base: Box::new(base.clone()),
+        })
+    }
+
+    /// Replaces the pins of `ids` with the checkpoint `view` in one manifest update. Each
+    /// attempt checks the fence and every pin. If a concurrent attempt already published the
+    /// same checkpoint ID, keeps that publication. Returns the published manifest ID.
+    pub(crate) async fn publish_prefix_view(
+        &mut self,
+        epoch: u64,
+        reservation: &Checkpoint,
+        ids: &[Uuid],
+        view: Checkpoint,
+    ) -> Result<u64, SlateDBError> {
+        check_prefix_view_publication(reservation, ids, &view)?;
+        let clock = &self.clock;
+        self.inner
+            .maybe_apply_update(|fm| {
+                publish_prefix_view_update(fm, clock.as_ref(), epoch, reservation, ids, &view)
+            })
+            .await?;
+        self.active_prefix_view(view.id)?
+            .ok_or(CheckpointMissing(view.id))
+    }
+}
+
+/// The result of a prefix view reservation in the writer's manifest.
+pub(crate) enum PrefixViewReservation {
+    /// A previous attempt with the same checkpoint ID published this prefix view manifest.
+    Published(u64),
+    /// The manifest `base` holds the new pins. `reservation` is the pin of the first ID.
+    Reserved {
+        reservation: Checkpoint,
+        base: Box<Manifest>,
+    },
+}
+
+impl std::fmt::Debug for PrefixViewReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Published(manifest_id) => write!(f, "Published({manifest_id})"),
+            Self::Reserved { reservation, .. } => {
+                write!(f, "Reserved({})", reservation.manifest_id)
+            }
+        }
+    }
+}
+
+/// Returns the manifest ID of the published prefix view `id`, if `core` holds it.
+pub(crate) fn active_prefix_view_in(
+    core: &ManifestCore,
+    now: chrono::DateTime<chrono::Utc>,
+    id: Uuid,
+) -> Result<Option<u64>, SlateDBError> {
+    let Some(cp) = core.find_checkpoint(id) else {
+        return Ok(None);
+    };
+    if cp.manifest_id & PREFIX_VIEW == 0 {
+        return Err(InvalidDBState);
+    }
+    if cp.expire_time.is_some_and(|end| end <= now) {
+        return Err(CheckpointMissing(id));
+    }
+    Ok(Some(cp.manifest_id))
+}
+
+/// The pin IDs must be sorted and unique. Returns the first ID.
+fn check_prefix_view_ids(ids: &[Uuid]) -> Result<Uuid, SlateDBError> {
+    let id = *ids.first().ok_or(InvalidDBState)?;
+    if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(InvalidDBState);
+    }
+    Ok(id)
+}
+
+/// Adds a temporary pin for each of `ids` to the next manifest version.
+fn reserve_prefix_view_update<O: TransactionalObject<Manifest>>(
+    sr: &O,
+    clock: &dyn SystemClock,
+    epoch: u64,
+    floor: u64,
+    ids: &[Uuid],
+) -> Result<Option<DirtyObject<Manifest>>, SlateDBError> {
+    if sr.object().writer_epoch != epoch {
+        return Err(SlateDBError::Fenced);
+    }
+    let mut dirty = sr.prepare_dirty()?;
+    let core = &mut dirty.value.core;
+    let manifest_id = u64::from(sr.id()).checked_add(1).ok_or(InvalidDBState)?;
+    if !core.initialized
+        || core.last_l0_seq < floor
+        || manifest_id >= PREFIX_VIEW
+        || core
+            .checkpoints
+            .iter()
+            .any(|pin| ids.binary_search(&pin.id).is_ok())
+    {
+        return Err(InvalidDBState);
+    }
+    let now = clock.now();
+    let expiry = crate::checkpoint::prefix_expiry(now, Duration::from_secs(300))?;
+    core.checkpoints.extend(ids.iter().map(|&id| Checkpoint {
+        id,
+        manifest_id,
+        create_time: now,
+        expire_time: Some(expiry),
+        name: Some(crate::checkpoint::PENDING_DELTA.to_owned()),
+    }));
+    Ok(Some(dirty))
+}
+
+/// Returns the pin `id` that the reservation wrote in manifest version `version`.
+fn reserved_prefix_view(
+    core: &ManifestCore,
+    version: u64,
+    id: Uuid,
+) -> Result<Checkpoint, SlateDBError> {
+    let cp = core.find_checkpoint(id).ok_or(CheckpointMissing(id))?;
+    if cp.manifest_id != version {
+        return Err(InvalidDBState);
+    }
+    Ok(cp.clone())
+}
+
+fn check_prefix_view_publication(
+    reservation: &Checkpoint,
+    ids: &[Uuid],
+    view: &Checkpoint,
+) -> Result<(), SlateDBError> {
+    if ids.first() != Some(&reservation.id)
+        || ids.binary_search(&view.id).is_ok()
+        || view.manifest_id != (reservation.manifest_id | PREFIX_VIEW)
+    {
+        return Err(InvalidDBState);
+    }
+    Ok(())
+}
+
+/// Replaces the temporary pins of `ids` with the checkpoint `view`.
+fn publish_prefix_view_update<O: TransactionalObject<Manifest>>(
+    sr: &O,
+    clock: &dyn SystemClock,
+    epoch: u64,
+    reservation: &Checkpoint,
+    ids: &[Uuid],
+    view: &Checkpoint,
+) -> Result<Option<DirtyObject<Manifest>>, SlateDBError> {
+    let mut dirty = sr.prepare_dirty()?;
+    if dirty.value.writer_epoch != epoch {
+        return Err(SlateDBError::Fenced);
+    }
+    let core = &mut dirty.value.core;
+    // Check every GC hold before making this view reachable. The update is atomic.
+    let now = clock.now();
+    let before = core.checkpoints.len();
+    core.checkpoints.retain(|pin| {
+        pin.manifest_id != reservation.manifest_id
+            || pin.name.as_deref() != Some(crate::checkpoint::PENDING_DELTA)
+            || pin.expire_time.is_some_and(|end| end <= now)
+            || ids.binary_search(&pin.id).is_err()
+    });
+    if before - core.checkpoints.len() != ids.len() {
+        return Err(CheckpointMissing(reservation.id));
+    }
+    // Concurrent retries can both reserve and upload. Keep the first winner.
+    // Removing the losing reservation lets GC collect its unreferenced view.
+    if core.find_checkpoint(view.id).is_none() {
+        if view.expire_time.is_some_and(|end| end <= clock.now()) {
+            return Err(CheckpointMissing(view.id));
+        }
+        core.checkpoints.push(view.clone());
+    }
+    Ok(Some(dirty))
 }
 
 // Represents the manifest stored in the object store. This type tracks the current
@@ -479,71 +696,31 @@ impl StoredManifest {
         Ok(new_checkpoint)
     }
 
+    #[cfg(test)]
     pub(crate) fn active_prefix_view(&self, id: Uuid) -> Result<Option<u64>, SlateDBError> {
-        let Some(cp) = self.db_state().find_checkpoint(id) else {
-            return Ok(None);
-        };
-        if cp.manifest_id & PREFIX_VIEW == 0 {
-            return Err(InvalidDBState);
-        }
-        if cp.expire_time.is_some_and(|end| end <= self.clock.now()) {
-            return Err(CheckpointMissing(id));
-        }
-        Ok(Some(cp.manifest_id))
+        active_prefix_view_in(self.db_state(), self.clock.now(), id)
     }
 
     /// Pin a unique ordinary version. Recheck the fence after every version conflict.
+    #[cfg(test)]
     pub(crate) async fn reserve_prefix_view(
         &mut self,
         epoch: u64,
         floor: u64,
         ids: &[Uuid],
     ) -> Result<Checkpoint, SlateDBError> {
-        let id = *ids.first().ok_or(InvalidDBState)?;
-        if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(InvalidDBState);
-        }
+        let id = check_prefix_view_ids(ids)?;
+        let clock = &self.clock;
         self.inner
             .maybe_apply_update(|sr| {
-                if sr.object().writer_epoch != epoch {
-                    return Err(SlateDBError::Fenced);
-                }
-                let mut dirty = sr.prepare_dirty()?;
-                let core = &mut dirty.value.core;
-                let manifest_id = u64::from(sr.id()).checked_add(1).ok_or(InvalidDBState)?;
-                if !core.initialized
-                    || core.last_l0_seq < floor
-                    || manifest_id >= PREFIX_VIEW
-                    || core
-                        .checkpoints
-                        .iter()
-                        .any(|pin| ids.binary_search(&pin.id).is_ok())
-                {
-                    return Err(InvalidDBState);
-                }
-                let now = self.clock.now();
-                let expiry = crate::checkpoint::prefix_expiry(now, Duration::from_secs(300))?;
-                core.checkpoints.extend(ids.iter().map(|&id| Checkpoint {
-                    id,
-                    manifest_id,
-                    create_time: now,
-                    expire_time: Some(expiry),
-                    name: Some(crate::checkpoint::PENDING_DELTA.to_owned()),
-                }));
-                Ok(Some(dirty))
+                reserve_prefix_view_update(sr, clock.as_ref(), epoch, floor, ids)
             })
             .await?;
-        let cp = self
-            .db_state()
-            .find_checkpoint(id)
-            .ok_or(CheckpointMissing(id))?;
-        if cp.manifest_id != self.id() {
-            return Err(InvalidDBState);
-        }
-        Ok(cp.clone())
+        reserved_prefix_view(self.db_state(), self.id(), id)
     }
 
     /// Check the writer and temporary pin on each publication attempt.
+    #[cfg(test)]
     pub(crate) async fn publish_prefix_view(
         &mut self,
         epoch: u64,
@@ -551,40 +728,11 @@ impl StoredManifest {
         ids: &[Uuid],
         view: Checkpoint,
     ) -> Result<u64, SlateDBError> {
-        if ids.first() != Some(&reservation.id)
-            || ids.binary_search(&view.id).is_ok()
-            || view.manifest_id != (reservation.manifest_id | PREFIX_VIEW)
-        {
-            return Err(InvalidDBState);
-        }
+        check_prefix_view_publication(reservation, ids, &view)?;
+        let clock = &self.clock;
         self.inner
             .maybe_apply_update(|sr| {
-                let mut dirty = sr.prepare_dirty()?;
-                if dirty.value.writer_epoch != epoch {
-                    return Err(SlateDBError::Fenced);
-                }
-                let core = &mut dirty.value.core;
-                // Check every GC hold before making this view reachable. The update is atomic.
-                let now = self.clock.now();
-                let before = core.checkpoints.len();
-                core.checkpoints.retain(|pin| {
-                    pin.manifest_id != reservation.manifest_id
-                        || pin.name.as_deref() != Some(crate::checkpoint::PENDING_DELTA)
-                        || pin.expire_time.is_some_and(|end| end <= now)
-                        || ids.binary_search(&pin.id).is_err()
-                });
-                if before - core.checkpoints.len() != ids.len() {
-                    return Err(CheckpointMissing(reservation.id));
-                }
-                // Concurrent retries can both reserve and upload. Keep the first winner.
-                // Removing the losing reservation lets GC collect its unreferenced view.
-                if core.find_checkpoint(view.id).is_none() {
-                    if view.expire_time.is_some_and(|end| end <= self.clock.now()) {
-                        return Err(CheckpointMissing(view.id));
-                    }
-                    core.checkpoints.push(view.clone());
-                }
-                Ok(Some(dirty))
+                publish_prefix_view_update(sr, clock.as_ref(), epoch, reservation, ids, &view)
             })
             .await?;
         self.active_prefix_view(view.id)?

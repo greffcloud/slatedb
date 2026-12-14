@@ -7,7 +7,7 @@ use crate::config::{CheckpointOptions, CheckpointScope};
 use crate::db::Db;
 use crate::error::SlateDBError;
 use crate::flatbuffer_types::FlatBufferManifestCodec;
-use crate::manifest::store::ManifestStore;
+use crate::manifest::store::{active_prefix_view_in, ManifestStore, PrefixViewReservation};
 use crate::manifest::{Manifest, ProjectionConfig, VersionedManifest};
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
@@ -165,6 +165,54 @@ pub(crate) struct CheckpointRequest {
     pub(crate) floor: Option<CheckpointCursor>,
     pub(crate) wait_for_l0: bool,
     pub(crate) lifecycle: CheckpointLifecycle,
+}
+
+/// A prefix view step that the manifest writer runs on its own manifest.
+///
+/// The writer holds the current manifest in memory. So these steps read no manifest unless
+/// another process changed it. The caller uploads tables and writes the view between the steps.
+pub(crate) enum PrefixViewCommand {
+    /// Pin the current manifest and the IDs of the prospective tables.
+    Reserve {
+        epoch: u64,
+        floor: u64,
+        ids: smallvec::SmallVec<[Uuid; 1]>,
+        retry: Option<Uuid>,
+        sender: oneshot::Sender<Result<PrefixViewReservation, SlateDBError>>,
+    },
+    /// Replace the pins with the checkpoint `view`.
+    Publish {
+        epoch: u64,
+        reservation: Checkpoint,
+        ids: smallvec::SmallVec<[Uuid; 1]>,
+        view: Checkpoint,
+        sender: oneshot::Sender<Result<u64, SlateDBError>>,
+    },
+}
+
+impl PrefixViewCommand {
+    /// Sends `error` to the caller. The writer did not run the step.
+    pub(crate) fn fail(self, error: SlateDBError) {
+        match self {
+            Self::Reserve { sender, .. } => {
+                let _ = sender.send(Err(error));
+            }
+            Self::Publish { sender, .. } => {
+                let _ = sender.send(Err(error));
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for PrefixViewCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reserve { floor, retry, .. } => {
+                write!(f, "ReservePrefixView(floor={floor}, retry={retry:?})")
+            }
+            Self::Publish { view, .. } => write!(f, "PublishPrefixView({})", view.id),
+        }
+    }
 }
 
 pub(crate) struct CheckpointLifecycle {
@@ -402,7 +450,6 @@ impl Db {
         independent: bool,
     ) -> Result<CheckpointCreateResult, crate::Error> {
         use crate::config::{FlushOptions, FlushType};
-        use crate::manifest::store::StoredManifest;
 
         self.inner.check_closed()?;
         if independent
@@ -431,41 +478,28 @@ impl Db {
         };
         let id = retry_id.unwrap_or_else(|| self.inner.rand.rng().gen_uuid());
         let floor = self.last_committed_seq();
-        let epoch = self.inner.state.read().state().manifest.value.writer_epoch;
-        let (_, store) = self
-            .inner
-            .checkpoint_manifests
-            .store
-            .get()
-            .ok_or(SlateDBError::InvalidDBState)?;
-        let mut writer =
-            StoredManifest::load(store.clone(), self.inner.system_clock.clone()).await?;
-        if writer.manifest().writer_epoch != epoch {
-            return Err(SlateDBError::Fenced.into());
-        }
-        if retry_id.is_some() {
-            if let Some(manifest_id) = writer.active_prefix_view(id)? {
-                // A previous attempt may have stopped before it refreshed local state.
-                self.refresh_manifest().await?;
-                return Ok(CheckpointCreateResult { id, manifest_id });
+        let (epoch, last_l0_seq) = {
+            let state = self.inner.state.read().state();
+            if let Some(id) = retry_id {
+                // The local manifest holds every publication of this writer.
+                let now = self.inner.system_clock.now();
+                if let Some(manifest_id) = active_prefix_view_in(state.core(), now, id)? {
+                    return Ok(CheckpointCreateResult { id, manifest_id });
+                }
             }
-        }
+            (state.manifest.value.writer_epoch, state.core().last_l0_seq)
+        };
         let delta = independent
             .then(|| Delta::capture(self, &config))
             .transpose()?;
         let floor = delta.as_ref().map_or(floor, |d| d.base);
-        if writer.db_state().last_l0_seq < floor {
-            if independent {
-                // The writer installs uploaded tables in memory just before its
-                // manifest commit. Wait for that commit without freezing more data.
-                self.refresh_manifest().await?;
-            } else {
-                self.flush_with_options(FlushOptions {
-                    flush_type: FlushType::MemTable,
-                })
-                .await?;
-            }
-            writer.refresh().await?;
+        // The manifest writer reserves after it commits the L0 tables that are in the local
+        // state. Only the rows in memtables must go to L0 first.
+        if !independent && last_l0_seq < floor {
+            self.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
         }
         // One manifest update pins the base and all prospective segment files. Even a clean
         // checkpoint needs one pin to keep its source files alive during publication.
@@ -481,50 +515,52 @@ impl Db {
             ));
         }
         ids.sort_unstable();
-        let reservation = writer.reserve_prefix_view(epoch, floor, &ids).await?;
-        let mut view = self.project_view(writer.manifest(), &config)?;
+        let flusher = self.inner.memtable_flusher();
+        let (reservation, base) = match flusher
+            .reserve_prefix_view(epoch, floor, ids.clone(), retry_id)
+            .await?
+        {
+            PrefixViewReservation::Published(manifest_id) => {
+                return Ok(CheckpointCreateResult { id, manifest_id })
+            }
+            PrefixViewReservation::Reserved { reservation, base } => (reservation, base),
+        };
+        let mut view = self.project_view(&base, &config)?;
+        drop(base);
         if let Some(delta) = delta {
             delta.attach(self, &mut view, &ids).await?;
         }
+        let (_, store) = self
+            .inner
+            .checkpoint_manifests
+            .store
+            .get()
+            .ok_or(SlateDBError::InvalidDBState)?;
         let manifest_id = store
             .write_prefix_view(reservation.manifest_id, &view)
             .await?;
         let now = self.inner.system_clock.now();
-        let view = Checkpoint {
+        let checkpoint = Checkpoint {
             id,
             manifest_id,
             create_time: now,
             expire_time: lifetime.map(|ttl| prefix_expiry(now, ttl)).transpose()?,
             name: options.name.clone(),
         };
-        let published_id = match writer
-            .publish_prefix_view(epoch, &reservation, &ids, view)
-            .await
-        {
-            Ok(winner) => winner,
-            Err(error) => {
-                // The store can fail after it accepts the final manifest.
-                writer
-                    .refresh()
-                    .await
-                    .map_err(|_| checkpoint_outcome_unknown(id))?;
-                match writer.active_prefix_view(id)? {
-                    Some(winner) => winner,
-                    None => return Err(error.into()),
-                }
-            }
-        };
-        // Only callers with a stable token can reuse a previous publication.
-        if retry_id.is_none() && published_id != manifest_id {
+        let published_id = flusher
+            .publish_prefix_view(epoch, reservation, ids, checkpoint)
+            .await?;
+        if published_id == manifest_id {
+            // `Db::checkpoint_state` then reads no objects.
+            self.inner.checkpoint_manifests.record(manifest_id, &view);
+        } else if retry_id.is_none() {
+            // Only callers with a stable token can reuse a previous publication.
             return Err(SlateDBError::InvalidDBState.into());
         }
-        let manifest_id = published_id;
-        // Publication is final. A concurrent close can only prevent the
-        // local writer from observing its new checkpoint.
-        if let Err(error) = self.refresh_manifest().await {
-            log::warn!("published prefix checkpoint {id}, local refresh failed: {error}");
-        }
-        Ok(CheckpointCreateResult { id, manifest_id })
+        Ok(CheckpointCreateResult {
+            id,
+            manifest_id: published_id,
+        })
     }
 
     /// Starts a checkpoint and returns a handle to it. With [`CheckpointScope::All`], the
